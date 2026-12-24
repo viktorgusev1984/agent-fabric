@@ -22,7 +22,7 @@ for (const r of state.runs) {
   }
   assert.equal(graphLinks(r).length,17);
 }
-assert.match(versions(), /Обучить из сессии Nessy CLI/);
+assert.match(versions(), /Обучить из сессии CLI/);
 const review = learningReview(state.preview);
 assert.match(review,/3 MR/);
 assert.match(review,/4 MR/);

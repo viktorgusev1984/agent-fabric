@@ -334,10 +334,10 @@ function learningReview(preview) {
 }
 
 function train() {
-  openDialog('Обучение из сессии Nessy CLI', `
+  openDialog('Обучение из сессии CLI', `
     <p>Для еженедельного отчёта ищем два правила в репликах владельца. Они определяют учёт ботов и название колонки календарных часов.</p>
     <label>Сессия JSON или JSONL<input type="file" name="session" required accept=".json,.jsonl"></label>
-    <small>Подойдёт журнал или экспорт. <a class="link" href="/api/examples/nessy/session" download>Скачать учебную сессию</a></small>
+    <small>Подойдёт журнал или экспорт. <a class="link" href="/api/examples/cli/session" download>Скачать учебную сессию</a></small>
     <label>Реплики владельца, от и до<input type="text" name="turns" placeholder="Все реплики" pattern="[1-9][0-9]*:[1-9][0-9]*"></label>
     <small>Например, 2:5. Нумерация с единицы, обе границы включены.</small>
     <label>Контрольная выборка JSON, необязательно<input type="file" name="sample" accept=".json"></label>
@@ -364,7 +364,7 @@ function train() {
 function versions() {
   return `<section class="card">
     <div class="cardhead row"><h2 class="fill">Версии агента</h2>
-      ${button('train',icon('doc')+'Обучить из сессии Nessy CLI')}${button('edit',icon('edit')+'Изменить правила','primary')}</div>
+      ${button('train',icon('doc')+'Обучить из сессии CLI')}${button('edit',icon('edit')+'Изменить правила','primary')}</div>
     ${state.releases.map(v => `<article class="item">
       <div class="row">${rev(v.version)}<strong>${esc(v.reason)}</strong><span class="fill"></span><span class="muted">${when(v.created_at)}</span>
         ${v.version === state.active ? '<span class="badge done"><i></i>Активна</span>' : button('activate',v.version < state.active ? 'Откатить к этой версии' : 'Активировать','',v.version)}</div>

@@ -1,4 +1,4 @@
-"""Contract, policy, privacy and cross-process tests for the Nessy adapter."""
+"""Contract, policy, privacy and cross-process tests for the CLI adapter."""
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
@@ -12,10 +12,10 @@ from openpyxl import load_workbook
 
 from engine import Conflict, Factory
 from learning import extract, learn
-from nessy_session import read_session
+from cli_session import read_session
 from releases import ROOT, candidate, read_example
 
-DEMO = (ROOT / 'examples/nessy-session.json').read_text(encoding='utf-8')
+DEMO = (ROOT / 'examples/cli-session.json').read_text(encoding='utf-8')
 TASK = 'Сделай отчёт по GitLab MR.'
 TOOL = 'mcp__agent-fabric__start_report'
 SECRET = 'SYNTHETIC_PRIVATE_TEXT'
@@ -213,7 +213,7 @@ class TrainingTests(unittest.TestCase):
                 self.assertNotIn(SECRET.encode(),path.read_bytes())
 
     def test_cli_round_trip(self):
-        path = ROOT / 'examples/nessy-session.json'
+        path = ROOT / 'examples/cli-session.json'
         cmd = [sys.executable,str(ROOT/'fabric.py'),'--home',str(self.root),'learn',str(path),
                '--turns','1:2','--sample',str(ROOT/'examples/s3.json')]
         result = json.loads(subprocess.check_output(cmd))

@@ -4,7 +4,7 @@ import unicodedata
 
 import pipeline
 from engine import Conflict, active, release
-from nessy_session import read_session
+from cli_session import read_session
 from releases import (TRACE, check_units, clean_header, compile_task, digest,
                       encode, evaluate, read_example, verify)
 
@@ -145,7 +145,7 @@ def learn(factory, text, *, turns=None, sample=None, approve=None):
     task = dict(agent="weekly-report", contract="mr_rows/v1", trace=TRACE, owner=owner, expected=expected)
     manifest = compile_task(task, sample)
     source.update(verified_reports=verified, sample=control_name)
-    manifest['learning'] = dict(adapter="nessy/v1", **source)
+    manifest['learning'] = dict(adapter="cli/v1", **source)
     # Bind approval to the exact input, selected turns, runtime and active version.
     token = digest(encode([base, digest(text.encode()), manifest]))
     result = dict(base=base, before=before, baseline=baseline, task=task, source=source,
@@ -155,7 +155,7 @@ def learn(factory, text, *, turns=None, sample=None, approve=None):
     if approve != token:
         raise Conflict("Изменились сессия, выборка или выпуск. Повторите предпросмотр")
     if result['changed']:
-        result['version'] = factory.revise(base, manifest, reason="Обучение из сессии Nessy CLI")
+        result['version'] = factory.revise(base, manifest, reason="Обучение из сессии CLI")
     else:
         with factory.tx(False) as db:
             if active(db) != base:
