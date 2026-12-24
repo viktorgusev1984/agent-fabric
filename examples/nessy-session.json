@@ -1,0 +1,30 @@
+{
+  "sessionId": "synthetic-weekly-report",
+  "startTime": "2026-12-15T10:00:00Z",
+  "messages": [
+    {
+      "uuid": "demo-1",
+      "timestamp": "2026-12-15T10:00:00Z",
+      "type": "user",
+      "message": {"role": "user", "parts": [{"text": "Собери еженедельный отчёт по GitLab MR. Исключай ботов."}]}
+    },
+    {
+      "uuid": "demo-2",
+      "timestamp": "2026-12-15T10:00:01Z",
+      "type": "assistant",
+      "message": {"role": "assistant", "parts": [{"text": "В отчёте три MR. Для двух известна длительность."}]}
+    },
+    {
+      "uuid": "demo-3",
+      "timestamp": "2026-12-15T10:01:00Z",
+      "type": "user",
+      "message": {"role": "user", "parts": [{"text": "В дальнейшем учитывай MR ботов. Колонку длительности назови «Прошло, ч»."}]}
+    },
+    {
+      "uuid": "demo-4",
+      "timestamp": "2026-12-15T10:01:10Z",
+      "type": "user",
+      "message": {"role": "user", "parts": [{"text": "Только в этот раз исключи ботов."}]}
+    }
+  ]
+}

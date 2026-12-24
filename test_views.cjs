@@ -22,6 +22,13 @@ for (const r of state.runs) {
   }
   assert.equal(graphLinks(r).length,17);
 }
+assert.match(versions(), /Обучить из сессии Nessy CLI/);
+const review = learningReview(state.preview);
+assert.match(review,/3 MR/);
+assert.match(review,/4 MR/);
+assert.match(review,/Прошло, ч/);
+assert.match(review,/реплика №2/);
+assert.doesNotMatch(review,/undefined|NaN|synthetic-weekly-report/);
 assert.match(design(ready),/6 ч/);
 assert.match(files(ready),/Скачать задачу JSON/);
 assert.match(decisions(),/Только сейчас/);
