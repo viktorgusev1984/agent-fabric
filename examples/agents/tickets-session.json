@@ -1,0 +1,9 @@
+{
+  "sessionId": "synthetic-ticket-summary",
+  "messages": [
+    {"type":"user","message":{"role":"user","parts":[{"text":"Бери на вход массив tickets. Оставляй только заявки с priority равным high и считай их по командам из поля team."}]}},
+    {"type":"assistant","message":{"role":"assistant","parts":[{"text":"Для одной команды нашлась одна срочная заявка."}]}},
+    {"type":"user","message":{"role":"user","parts":[{"text":"Всегда добавляй общее количество срочных заявок. Верни объект с полями by_team и total."}]}},
+    {"type":"user","message":{"role":"user","parts":[{"text":"Только в этот раз не показывай команду North."}]}}
+  ]
+}

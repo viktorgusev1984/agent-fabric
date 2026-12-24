@@ -1,4 +1,4 @@
-"""Read local Qwen-compatible Nessy transcripts without executing recorded actions."""
+"""Read local CLI transcripts without executing recorded actions."""
 from dataclasses import dataclass, field
 import json
 
@@ -12,6 +12,8 @@ REPORT_TOOLS = {"mcp__agent-fabric__start_report", "mcp__agent_fabric__start_rep
 class Turn:
     text: str
     observations: list = field(default_factory=list)
+    tools: list[str] = field(default_factory=list)
+    replies: list[str] = field(default_factory=list)
 
 
 def _unique(items):
@@ -163,8 +165,19 @@ def _turns(records):
         if current is None or _external(r):
             continue
         if r['type'] == 'assistant':
+            if r.get('provenance', 'assistant_output') != 'assistant_output':
+                continue
+            message = r.get('message')
+            if not isinstance(message, dict) or message.get('role') == 'thinking':
+                continue
+            if 'parts' not in message and isinstance(message.get('content'), str):
+                current.replies.append(message['content'])
             for p in _parts(r):
                 call = p.get('functionCall')
+                if isinstance(call, dict) and isinstance(call.get('name'), str):
+                    current.tools.append(call['name'])
+                elif set(p) == {'text'} and isinstance(p['text'], str):
+                    current.replies.append(p['text'])
                 if (isinstance(call, dict) and _identifier(call.get('id'))
                         and isinstance(call.get('name'), str) and call['name'] in REPORT_TOOLS):
                     calls[call['id']] = (call['name'], call.get('args'))
@@ -181,6 +194,9 @@ def _turns(records):
                 if call and call[0] == fn.get('name') and isinstance(response, dict) and 'error' not in response:
                     _observe(current, response.get('output', response), call[1])
         elif r['type'] == 'tool_call':
+            tool = r.get('toolCall')
+            if isinstance(tool, dict) and isinstance(tool.get('kind'), str):
+                current.tools.append(tool['kind'])
             _export_tool(r, current)
     if not turns:
         raise ValueError("В сессии нет доступных сообщений владельца")

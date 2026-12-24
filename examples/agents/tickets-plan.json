@@ -1,0 +1,15 @@
+{
+  "name": "Срочные заявки по командам",
+  "purpose": "Посчитать заявки высокого приоритета в переданном списке по каждой команде и в целом.",
+  "inputs": [
+    {"name":"tickets","type":"array","description":"Список заявок с полями priority и team"}
+  ],
+  "steps": [
+    {"id":"urgent","op":"filter","sources":["tickets"],"field":"priority","compare":"eq","value":"high","evidence":[1]},
+    {"id":"by_team","op":"group_count","sources":["urgent"],"field":"team","evidence":[1]},
+    {"id":"total","op":"count","sources":["urgent"],"evidence":[2]},
+    {"id":"summary","op":"bundle","sources":["by_team","total"],"evidence":[1,2]}
+  ],
+  "output":"summary",
+  "example":{"tickets":[{"team":"Alpha","priority":"high"},{"team":"Beta","priority":"low"}]}
+}

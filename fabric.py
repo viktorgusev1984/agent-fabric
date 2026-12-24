@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import agent_cli
 from engine import Conflict, Factory, LIMIT, load
 from releases import compile_task
 
@@ -28,13 +29,14 @@ def options():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--home", default=os.environ.get("FABRIC_HOME", ".fabric"), type=Path)
     sub = p.add_subparsers(dest="command", required=True)
+    agent_cli.commands(sub)
     serve = sub.add_parser("serve")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--demo", action="store_true")
     sub.add_parser("state")
     sub.add_parser("capture", help="Export the task of a completed run").add_argument("id")
     sub.add_parser("drain", help="Process the queue once, without the web UI")
-    training = sub.add_parser("learn", help="Preview or approve a weekly-report policy from a Nessy session")
+    training = sub.add_parser("learn", help="Preview or approve a weekly-report policy from a CLI session")
     training.add_argument("session", type=Path)
     training.add_argument("--turns", metavar="N:M", help="Inclusive owner turns, numbered from 1")
     training.add_argument("--sample", type=Path, help="Local GitLab or S3 snapshot")
@@ -82,6 +84,9 @@ def main(args):
                     proxy_headers=False, access_log=False)
         return 0
     f = Factory(args.home)
+    if cmd in ("generate", "agents", "trial", "publish", "invoke"):
+        output(agent_cli.dispatch(f, args))
+        return 0
     if cmd == "state":
         output(f.state())
         return 0

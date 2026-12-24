@@ -90,8 +90,8 @@ class HTTP(unittest.TestCase):
         self.call("/api/runs/unknown/task",code=404)
         self.call("/api/runs",{"example":"gitlab","header":"=42"},code=400)
 
-    def test_nessy_review_and_publish(self):
-        session = json.dumps(self.call('/api/examples/nessy/session'), ensure_ascii=False)
+    def test_cli_review_and_publish(self):
+        session = json.dumps(self.call('/api/examples/cli/session'), ensure_ascii=False)
         before = self.call('/api/state')
         data = dict(session=session, turns="1:3")
         review = self.call('/api/learning/preview', data)
@@ -106,7 +106,7 @@ class HTTP(unittest.TestCase):
         self.assertEqual(self.call('/api/learning/apply', data)['version'], 2)
         self.call('/api/learning/apply', data, code=409)
         state = self.call('/api/state')
-        self.assertEqual(state['releases'][0]['learning']['adapter'], 'nessy/v1')
+        self.assertEqual(state['releases'][0]['learning']['adapter'], 'cli/v1')
         self.assertNotIn('synthetic-weekly-report', json.dumps(state))
         rid = self.call('/api/runs', dict(example="s3", mode="auto"))['id']
         run = self.wait(rid, 'done')
@@ -120,6 +120,40 @@ class HTTP(unittest.TestCase):
         self.wait(rid,"waiting")
         state = self.call("/api/state")
         state['preview'] = self.call('/api/learning/preview',
-                                     dict(session=json.dumps(self.call('/api/examples/nessy/session'), ensure_ascii=False)))
+                                     dict(session=json.dumps(self.call('/api/examples/cli/session'), ensure_ascii=False)))
         subprocess.run(["node", str(ROOT / "test_views.cjs")], input=json.dumps(state),
                        check=True, text=True, timeout=10)
+
+    def test_agent_api(self):
+        files = ROOT / 'examples/agents'
+        self.assertIn(b'/agents.js', self.call('/agents'))
+        self.assertIn(b'href="/agents"', self.call('/'))
+        self.assertTrue(self.call('/agents.js'))
+        body = dict(name='urgent',session=(files / 'tickets-session.json').read_text())
+        preview = self.call('/api/agents/preview',body)
+        self.assertEqual(preview['source']['skipped'],[3])
+        draft = dict(**body, fingerprint=preview['fingerprint'])
+        url = '/api/agents/draft'
+        self.call(url,draft,code=400)
+        draft['response'] = (files / 'tickets-plan.json').read_text()
+        self.call(url,dict(**draft,send=True),code=400)
+        self.call(url,dict(**draft,provider={'base':'https://example.test'}),code=422)
+        self.call(url,dict(**draft,replies=True),code=409)
+        doc = self.call(url,draft)
+        pid = doc['id']
+        path = '/api/agents/' + pid
+        self.assertFalse(self.call(path)['active'])
+        self.call(path+'/publish',dict(approval='wrong'),code=409)
+        trial = self.call(path+'/trial',{})
+        self.call(path+'/publish',dict(approval=trial['approval']))
+        self.assertTrue(self.call('/api/agents')[0]['active'])
+        args = dict(name='urgent',inputs=json.loads((files/'tickets-input.json').read_text()))
+        self.call('/api/agents/invoke',args,code=422)
+        result = self.call('/api/agents/invoke',dict(**args, expected=pid))
+        self.assertEqual(result['result']['total'],3)
+        self.call(url,draft,code=409)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js for view unit tests")
+    def test_agent_view(self):
+        subprocess.run(["node", str(ROOT / 'test_agents.cjs'), str(self.port)],
+                       check=True, timeout=12)

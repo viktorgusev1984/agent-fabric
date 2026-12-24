@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+import agent_api
 from engine import Conflict, Factory, LIMIT
 from learning import learn
 from releases import ROOT, candidate, read_example
@@ -153,9 +154,9 @@ def create_app(root, demo=False):
         return learn(factory, body.session, turns=body.turns, sample=body.sample,
                      approve=body.approval)
 
-    @app.get("/api/examples/nessy/session")
+    @app.get("/api/examples/cli/session")
     def demo_session():
-        return FileResponse(ROOT / "examples/nessy-session.json", filename="nessy-session.json")
+        return FileResponse(ROOT / "examples/cli-session.json", filename="cli-session.json")
 
     @app.post("/api/releases")
     def revise(body: Revision):
@@ -189,4 +190,5 @@ def create_app(root, demo=False):
     def style():
         return FileResponse(ROOT / "web/app.css")
 
+    agent_api.attach(app, factory)
     return app

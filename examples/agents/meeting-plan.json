@@ -1,0 +1,14 @@
+{
+  "name":"Итоги встречи",
+  "purpose":"Собрать решения и открытые вопросы из текста встречи под заданным заголовком.",
+  "inputs":[
+    {"name":"notes","type":"text","description":"Текст встречи"},
+    {"name":"title","type":"text","description":"Заголовок итогового документа"}
+  ],
+  "steps":[
+    {"id":"summary","op":"llm","sources":["notes"],"instruction":"Кратко перечисли решения и открытые вопросы на русском. Не придумывай сроки.","returns":"text","evidence":[1]},
+    {"id":"report","op":"render","sources":["title","summary"],"template":"{{title}}\n{{summary}}","evidence":[2]}
+  ],
+  "output":"report",
+  "example":{"title":"Встреча редакции","notes":"Выпуск одобрен. Дата публикации пока открыта."}
+}

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Агенты · Agent Fabric</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/agents.js"></script>
+  <style>
+    .studio {display:grid; grid-template-columns:minmax(220px, 26%) minmax(0,1fr); gap:20px; align-items:start; padding-bottom:40px}
+    .studio .card {padding:22px; display:grid; gap:16px; overflow-wrap:anywhere; min-width:0; grid-template-columns:minmax(0,1fr)}
+    .studio label, #versions {display:grid; gap:6px; min-width:0}
+    #versions button {text-align:left; justify-content:start; white-space:pre-line}
+    #versions [aria-current=true] {border-color:var(--blue); background:#eef2ff}
+    .studio .check {display:flex; align-items:center; gap:8px}
+    .studio input {min-width:0}
+    .studio input[type=checkbox] {flex:none}
+    .studio textarea, .studio pre {border:1px solid var(--line); background:#f7f9fc; padding:14px; border-radius:8px; width:100%; overflow:auto; max-height:380px; white-space:pre-wrap; font:13px/1.6 monospace; margin:0; resize:vertical}
+    .studio summary {cursor:pointer; color:var(--blue); margin-bottom:8px}
+    #status {position:sticky; top:0; z-index:1; background:#fff; margin:12px 0; border-radius:8px; box-shadow:0 2px 6px #15243b12}
+    #status:not(:empty) {padding:12px}
+    #review {display:grid; gap:14px; grid-template-columns:minmax(0,1fr)}
+    #steps {padding-left:22px}
+    #steps li {padding:6px}
+    @media(max-width:760px){.studio {grid-template-columns: minmax(0,1fr)} .studio aside {max-height:300px; overflow:auto!important}}
+  </style>
+</head>
+<body>
+  <header class="mast"><div class="wrap row">
+    <a class="brand" href="/">Agent Fabric</a>
+    <a href="/" class="link">Отчёт по GitLab</a>
+  </div></header>
+  <main class="wrap">
+    <div class="intro row">
+      <div class="fill"><h1>Агенты из сессий CLI</h1>
+        <p>Выберите задачу в диалоге, проверьте предложенные шаги и испытайте агента на новых данных.</p>
+      </div>
+      <button id="new" class="primary">Создать агента</button>
+    </div>
+    <div id="status" role="status"></div>
+    <div class="studio">
+      <aside class="card"><h2>Версии агентов</h2><div id="versions"></div></aside>
+      <section id="create" class="card">
+        <h2>1. Выберите фрагмент сессии</h2>
+        <p>Файл откроется на локальном сервере. Перед отправкой модели проверьте, что в тексте нет конфиденциальных данных.</p>
+        <div class="row">
+          <label class="fill">Идентификатор агента<input id="name" placeholder="urgent" maxlength="48"></label>
+          <label>Реплики владельца<input id="turns" placeholder="1:5 или все"></label>
+        </div>
+        <label>Сессия CLI<input id="session" type="file" accept=".json,.jsonl"></label>
+        <label class="check"><input id="replies" type="checkbox">Добавить текст ответов ассистента</label>
+        <div><button id="preview" class="primary">Проверить фрагмент</button></div>
+        <section id="review" hidden>
+          <h2>2. Получите план</h2>
+          <p id="context"></p>
+          <pre id="selection"></pre>
+          <details><summary>Полный запрос для модели в CLI</summary><pre id="messages"></pre></details>
+          <p id="provider"></p>
+          <button class="primary" id="send">Отправить фрагмент модели</button>
+          <hr>
+          <p>Можно передать полный запрос своей модели и загрузить её ответ без Markdown.</p>
+          <label>Готовый план в JSON<input type="file" id="response" accept=".json"></label>
+          <button id="import">Проверить и сохранить план</button>
+        </section>
+      </section>
+      <section id="editor" class="card" hidden>
+        <h2 id="title"></h2>
+        <p id="description"></p>
+        <div><h3>Последовательность действий</h3><ol id="steps"></ol></div>
+        <details><summary>Инструкции, схема входов и полный план</summary><pre id="plan"></pre></details>
+        <label>Входные данные в JSON<textarea id="inputs" rows="8" spellcheck="false"></textarea></label>
+        <label id="permission" class="check"><input id="allow" type="checkbox"><span id="target"></span></label>
+        <div class="row">
+          <button id="run" class="primary"></button>
+          <button id="reset">Вернуть пример</button>
+        </div>
+        <div id="result" hidden><h3 id="timing"></h3><pre id="output"></pre></div>
+        <div><button id="publish" hidden>Подтвердить результат и активировать версию</button></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
