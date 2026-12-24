@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from engine import Conflict, Factory, LIMIT
+from learning import learn
 from releases import ROOT, candidate, read_example
 
 
@@ -24,6 +25,16 @@ class Submission(Body):
     payload: dict | None = None
     mode: Literal["ask", "auto"] = "ask"
     header: str | None = None
+
+
+class Training(Body):
+    session: str
+    turns: str | None = None
+    sample: dict | None = None
+
+
+class Approval(Training):
+    approval: str
 
 
 class Decision(Body):
@@ -132,6 +143,19 @@ def create_app(root, demo=False):
     @app.post("/api/runs/{rid}/replay")
     def replay(rid: str):
         return {"id": factory.enqueue(None, parent=rid)}
+
+    @app.post("/api/learning/preview")
+    def preview(body: Training):
+        return learn(factory, body.session, turns=body.turns, sample=body.sample)
+
+    @app.post("/api/learning/apply")
+    def apply_training(body: Approval):
+        return learn(factory, body.session, turns=body.turns, sample=body.sample,
+                     approve=body.approval)
+
+    @app.get("/api/examples/nessy/session")
+    def demo_session():
+        return FileResponse(ROOT / "examples/nessy-session.json", filename="nessy-session.json")
 
     @app.post("/api/releases")
     def revise(body: Revision):

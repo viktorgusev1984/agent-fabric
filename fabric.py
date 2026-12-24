@@ -34,6 +34,11 @@ def options():
     sub.add_parser("state")
     sub.add_parser("capture", help="Export the task of a completed run").add_argument("id")
     sub.add_parser("drain", help="Process the queue once, without the web UI")
+    training = sub.add_parser("learn", help="Preview or approve a weekly-report policy from a Nessy session")
+    training.add_argument("session", type=Path)
+    training.add_argument("--turns", metavar="N:M", help="Inclusive owner turns, numbered from 1")
+    training.add_argument("--sample", type=Path, help="Local GitLab or S3 snapshot")
+    training.add_argument("--apply", metavar="SHA256", help="Approve the exact preview")
     learn = sub.add_parser("build", help="Validate and activate a recorded weekly-report task")
     learn.add_argument("task")
     learn.add_argument("sample")
@@ -85,6 +90,21 @@ def main(args):
         return 0
     if cmd == "drain":
         drain(f)
+        return 0
+    if cmd == "learn":
+        from learning import learn
+        with args.session.open("rb") as stream:
+            raw = stream.read(LIMIT + 1)
+        if len(raw) > LIMIT:
+            raise ValueError("Сессия превышает 12 МиБ")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Нужен файл сессии в UTF-8") from None
+        sample = read(args.sample) if args.sample else None
+        if args.sample and not isinstance(sample, dict):
+            raise ValueError("Нужен контрольный пакет JSON")
+        output(learn(f, text, turns=args.turns, sample=sample, approve=args.apply))
         return 0
     if cmd == "build":
         base = f.state()["active"]

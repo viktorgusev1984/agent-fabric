@@ -313,13 +313,63 @@ function rules(v) {
   return `${v.exclude_bots ? 'Исключать' : 'Учитывать'} MR ботов · Колонка «${esc(v.header)}»`;
 }
 
+function learningInfo(source) {
+  const {first,last,skipped,evidence,verified_reports:count} = source;
+  const origin = k => evidence[k] ? 'реплика №' + evidence[k] : 'из базовой версии';
+  const skip = skipped.length ? ' Пропущено реплик — ' + skipped.length + '.' : '';
+  return `<p>Реплики владельца ${first}–${last}.${skip}
+    Фильтр ботов — ${origin('exclude_bots')}. Заголовок — ${origin('header')}.</p>
+    <p>${count ? 'Сверено результатов MCP — ' + count + '.' : 'Независимого результата MCP для сверки нет.'}</p>`;
+}
+
+function learningReview(preview) {
+  const {base,source,before,task,baseline,changed} = preview;
+  const numbers = m => `${num(m.merged_count)} MR · ${m.avg_hours == null ? 'нет среднего' : num(m.avg_hours) + ' ч'} · без данных ${m.missing_duration_count}`;
+  return `<p>Сравнение на ${source.sample === 'provided' ? 'вашей выборке' : 'встроенном примере GitLab'}.</p>
+    <div class="comparison"><h3>Сейчас · v${base}</h3><p>${rules(before)}</p><strong>${numbers(baseline)}</strong></div>
+    <div class="comparison proposed"><h3>${changed ? 'После выпуска' : 'Правила совпадают'}</h3>
+      <p>${rules(task.owner)}</p><strong>${numbers(task.expected)}</strong></div>
+    ${learningInfo(source)}
+    <p>Проверены расчёт, оба формата входа, пустая неделя и XLSX. Проверьте смысл колонки и фильтра. Остальные настройки останутся прежними.</p>`;
+}
+
+function train() {
+  openDialog('Обучение из сессии Nessy CLI', `
+    <p>Для еженедельного отчёта ищем два правила в репликах владельца. Они определяют учёт ботов и название колонки календарных часов.</p>
+    <label>Сессия JSON или JSONL<input type="file" name="session" required accept=".json,.jsonl"></label>
+    <small>Подойдёт журнал или экспорт. <a class="link" href="/api/examples/nessy/session" download>Скачать учебную сессию</a></small>
+    <label>Реплики владельца, от и до<input type="text" name="turns" placeholder="Все реплики" pattern="[1-9][0-9]*:[1-9][0-9]*"></label>
+    <small>Например, 2:5. Нумерация с единицы, обе границы включены.</small>
+    <label>Контрольная выборка JSON, необязательно<input type="file" name="sample" accept=".json"></label>
+    <small>Без файла используем встроенный пример. Сессия передаётся локальному серверу и не сохраняется. Лимит запроса 12 МиБ.</small>`,
+    'Сравнить правила', async form => {
+      const session = form.elements.session.files[0], sample = form.elements.sample.files[0];
+      if (!session || session.size + (sample?.size || 0) > 12*1024*1024) throw new Error('Проверьте размер файлов.');
+      const data = {session:await session.text(), turns:form.elements.turns.value.trim() || null};
+      if (sample) {
+        try {data.sample = JSON.parse(await sample.text());} catch {throw new Error('Проверьте JSON контрольной выборки.');}
+        if (!data.sample || typeof data.sample !== 'object' || Array.isArray(data.sample)) throw new Error('Нужен пакет GitLab или S3.');
+      }
+      const preview = await request('learning/preview',data);
+      if (!modal.open) return;
+      openDialog('Проверка правил', learningReview(preview), preview.changed ? 'Применить к новым запускам' : null,
+        async () => ({
+          result:await request('learning/apply',{...data,approval:preview.approval}),
+          section:'versions',message:'Версия проверена и активирована'
+        }));
+      return {stayOpen:true};
+    });
+}
+
 function versions() {
   return `<section class="card">
-    <div class="cardhead row"><h2 class="fill">Версии агента</h2>${button('edit',icon('edit')+'Изменить правила','primary')}</div>
+    <div class="cardhead row"><h2 class="fill">Версии агента</h2>
+      ${button('train',icon('doc')+'Обучить из сессии Nessy CLI')}${button('edit',icon('edit')+'Изменить правила','primary')}</div>
     ${state.releases.map(v => `<article class="item">
       <div class="row">${rev(v.version)}<strong>${esc(v.reason)}</strong><span class="fill"></span><span class="muted">${when(v.created_at)}</span>
         ${v.version === state.active ? '<span class="badge done"><i></i>Активна</span>' : button('activate',v.version < state.active ? 'Откатить к этой версии' : 'Активировать','',v.version)}</div>
       <p>${esc(v.description)}</p>
+      ${v.learning ? learningInfo(v.learning) : ''}
       <p>Контрольная выборка · ${num(v.checks.control.merged_count)} MR · ${num(v.checks.control.avg_hours)} ч в среднем · пропусков ${num(v.checks.control.missing_duration_count)}.</p>
       <small>${v.checks.sources_equal ? 'GitLab и S3 совпали.' : 'Источники расходятся.'} ${v.checks.empty ? 'Пустая неделя проверена.' : ''}</small>
     </article>`).join('')}
@@ -426,7 +476,9 @@ async function execute(work) {
   const submit = modal.querySelector('button[type=submit]');
   if (submit) submit.disabled = true;
   try {
-    const {result,section,message} = await work();
+    const outcome = await work();
+    if (!outcome || outcome.stayOpen) return;
+    const {result,section,message} = outcome;
     if (modal.open) modal.close();
     if (result.id) current = result.id;
     if (section) location.hash = section;
@@ -444,6 +496,9 @@ async function execute(work) {
   }
 }
 
+// Drop form closures (and the in-memory session) when review ends.
+modal.onclose = () => { if (!modal.open) modal.replaceChildren(); };
+
 document.addEventListener('change',event => {
   if (event.target.id === 'pick') {current = event.target.value; render();}
 });
@@ -455,6 +510,7 @@ document.addEventListener('click',event => {
     case 'refresh': refresh(true); break;
     case 'new': newRun(); break;
     case 'edit': edit(); break;
+    case 'train': train(); break;
     case 'close': modal.close(); break;
     case 'show': go(id,'runs'); break;
     case 'step': {

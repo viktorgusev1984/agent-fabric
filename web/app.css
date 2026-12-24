@@ -216,3 +216,7 @@ dialog .actions {justify-content:flex-end;gap:10px;padding:16px 24px;border-top:
   .local {display:none}
   .results {gap:10px}
 }
+
+.comparison {padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:#f8f9fb}
+.comparison p {margin:5px 0}
+.comparison.proposed {border-color:#b9dfcf;background:#f1fbf6}

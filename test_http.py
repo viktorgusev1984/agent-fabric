@@ -90,10 +90,36 @@ class HTTP(unittest.TestCase):
         self.call("/api/runs/unknown/task",code=404)
         self.call("/api/runs",{"example":"gitlab","header":"=42"},code=400)
 
+    def test_nessy_review_and_publish(self):
+        session = json.dumps(self.call('/api/examples/nessy/session'), ensure_ascii=False)
+        before = self.call('/api/state')
+        data = dict(session=session, turns="1:3")
+        review = self.call('/api/learning/preview', data)
+        self.assertEqual(self.call('/api/state'), before)
+        self.assertEqual(review['source']['skipped'], [3])
+        self.assertEqual(review['task']['expected']['merged_count'], 4)
+        self.call('/api/learning/apply', data, code=422)
+        self.call('/api/learning/preview', dict(session="/some/path"), code=400)
+        self.call('/api/learning/preview', dict(session=session, path='/tmp'), code=422)
+        data['approval'] = review['approval']
+        self.call('/api/learning/apply', dict(data, turns='1:2'), code=409)
+        self.assertEqual(self.call('/api/learning/apply', data)['version'], 2)
+        self.call('/api/learning/apply', data, code=409)
+        state = self.call('/api/state')
+        self.assertEqual(state['releases'][0]['learning']['adapter'], 'nessy/v1')
+        self.assertNotIn('synthetic-weekly-report', json.dumps(state))
+        rid = self.call('/api/runs', dict(example="s3", mode="auto"))['id']
+        run = self.wait(rid, 'done')
+        self.assertEqual(run['version'], 2)
+        self.assertEqual(run['header'], 'Прошло, ч')
+        self.assertEqual(run['metrics'], review['task']['expected'])
+
     @unittest.skipUnless(shutil.which("node"), "Node.js for view unit tests")
     def test_view_functions(self):
         rid = self.call("/api/runs",dict(example="empty",header="<draft>"))["id"]
         self.wait(rid,"waiting")
         state = self.call("/api/state")
+        state['preview'] = self.call('/api/learning/preview',
+                                     dict(session=json.dumps(self.call('/api/examples/nessy/session'), ensure_ascii=False)))
         subprocess.run(["node", str(ROOT / "test_views.cjs")], input=json.dumps(state),
                        check=True, text=True, timeout=10)

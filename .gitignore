@@ -13,3 +13,8 @@ __pycache__/
 *.db-wal
 *.log
 my-task.json
+# Private training inputs and local previews
+*.jsonl
+sessions/
+training-data/
+learn-preview.json
