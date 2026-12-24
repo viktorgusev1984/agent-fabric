@@ -1,0 +1,14 @@
+{
+  "source": "gitlab",
+  "period": "2026-W51",
+  "bot_ids": [
+    88
+  ],
+  "pages": [
+    {
+      "cursor": 1,
+      "next": null,
+      "items": []
+    }
+  ]
+}

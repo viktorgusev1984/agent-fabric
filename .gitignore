@@ -1,0 +1,15 @@
+.venv/
+.fabric/
+__pycache__/
+*.pyc
+.env
+*.xlsx
+.DS_Store
+.fabric-*/
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.log
+my-task.json

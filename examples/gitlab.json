@@ -1,0 +1,81 @@
+{
+  "source": "gitlab",
+  "period": "2026-W51",
+  "bot_ids": [
+    88
+  ],
+  "pages": [
+    {
+      "cursor": 1,
+      "next": 2,
+      "items": [
+        {
+          "project_id": 5,
+          "iid": 1,
+          "author": {
+            "id": 1
+          },
+          "draft": false,
+          "first_commit_at": "2026-12-15T00:00:00Z",
+          "merged_at": "2026-12-15T04:00:00Z"
+        },
+        {
+          "project_id": 5,
+          "iid": 2,
+          "author": {
+            "id": 1
+          },
+          "draft": false,
+          "first_commit_at": "2026-12-15T00:00:00Z",
+          "merged_at": "2026-12-15T08:00:00Z"
+        },
+        {
+          "project_id": 5,
+          "iid": 3,
+          "author": {
+            "id": 1
+          },
+          "draft": false,
+          "first_commit_at": null,
+          "merged_at": "2026-12-15T10:00:00Z"
+        }
+      ]
+    },
+    {
+      "cursor": 2,
+      "next": null,
+      "items": [
+        {
+          "project_id": 5,
+          "iid": 4,
+          "author": {
+            "id": 88
+          },
+          "draft": false,
+          "first_commit_at": "2026-12-15T00:00:00Z",
+          "merged_at": "2026-12-15T04:00:00Z"
+        },
+        {
+          "project_id": 5,
+          "iid": 5,
+          "author": {
+            "id": 1
+          },
+          "draft": true,
+          "first_commit_at": "2026-12-15T00:00:00Z",
+          "merged_at": "2026-12-15T05:00:00Z"
+        },
+        {
+          "project_id": 5,
+          "iid": 1,
+          "author": {
+            "id": 1
+          },
+          "draft": false,
+          "first_commit_at": "2026-12-15T00:00:00Z",
+          "merged_at": "2026-12-15T04:00:00Z"
+        }
+      ]
+    }
+  ]
+}

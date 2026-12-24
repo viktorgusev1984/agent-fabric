@@ -1,0 +1,36 @@
+{
+  "source": "s3",
+  "period": "2026-W51",
+  "manifest": {
+    "contract": "mr_rows/v1",
+    "version": "m1",
+    "parts": [
+      {
+        "key": "exports/2026-W51/part-01.jsonl",
+        "version": "v3",
+        "size": 329,
+        "sha256": "2558ea40625c82764cf90a72739ff106225120c5fe65515f25b21954b8b5830c",
+        "rows": 3
+      },
+      {
+        "key": "exports/2026-W51/part-02.jsonl",
+        "version": "v7",
+        "size": 201,
+        "sha256": "2ae8bd80861e18609ed042bd57619aef1d1192f7ce65a085fb5d0d5840b9491e",
+        "rows": 2
+      }
+    ]
+  },
+  "objects": [
+    {
+      "key": "exports/2026-W51/part-01.jsonl",
+      "version": "v3",
+      "jsonl": "{\"project\":5,\"mr\":2,\"draft\":false,\"bot\":false,\"first\":\"2026-12-15T00:00:00Z\",\"merged\":\"2026-12-15T08:00:00Z\"}\n{\"project\":5,\"mr\":1,\"draft\":false,\"bot\":false,\"first\":\"2026-12-15T00:00:00Z\",\"merged\":\"2026-12-15T04:00:00Z\"}\n{\"project\":5,\"mr\":5,\"draft\":true,\"bot\":false,\"first\":\"2026-12-15T00:00:00Z\",\"merged\":\"2026-12-15T05:00:00Z\"}\n"
+    },
+    {
+      "key": "exports/2026-W51/part-02.jsonl",
+      "version": "v7",
+      "jsonl": "{\"project\":5,\"mr\":4,\"draft\":false,\"bot\":true,\"first\":\"2026-12-15T00:00:00Z\",\"merged\":\"2026-12-15T04:00:00Z\"}\n{\"project\":5,\"mr\":3,\"draft\":false,\"bot\":false,\"first\":null,\"merged\":\"2026-12-15T10:00:00Z\"}\n"
+    }
+  ]
+}

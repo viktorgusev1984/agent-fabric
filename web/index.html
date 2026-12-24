@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Еженедельный отчёт по GitLab · Agent Fabric</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="mast">
+    <div class="wrap row">
+      <a class="brand row" href="#design" aria-label="Agent Fabric, главная">
+        <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <path d="M1 22 12 3h7L8 22H1Z" fill="#263cad"/>
+          <path d="M6 29 21 3h7L13 29H6Z" fill="#445ffd"/>
+          <path d="m18 29 8-14 4 7-4 7h-8Z" fill="#7694ff"/>
+        </svg>Agent Fabric
+      </a>
+      <span class="crumb">Агенты</span>
+      <div class="fill"></div>
+      <span class="local row"><i></i>Локальный режим</span>
+      <button id="refresh" class="square" title="Обновить данные" aria-label="Обновить данные" data-action="refresh"></button>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="intro row">
+      <div class="fill">
+        <h1>Еженедельный отчёт по GitLab</h1>
+        <p>Агент считает время от первого коммита до слияния MR и собирает отчёт в Excel.</p>
+      </div>
+      <button class="primary" data-action="new" id="start" disabled>Новый запуск</button>
+    </div>
+    <nav id="tabs" aria-label="Разделы агента"></nav>
+    <div id="view"><div class="card pad">Загружаем запуски…</div></div>
+  </main>
+  <dialog id="modal" aria-labelledby="modal-heading"></dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "agent": "weekly-report",
+  "contract": "mr_rows/v1",
+  "owner": {
+    "exclude_bots": true,
+    "header": "Длительность, ч"
+  },
+  "trace": ["normalize", "calculate", "summarize", "workbook", "deliver"],
+  "expected": {
+    "merged_count": 3,
+    "missing_duration_count": 1,
+    "avg_hours": 6
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "agent-fabric": {
+      "command": "/absolute/path/agent-fabric/.venv/bin/python",
+      "args": [
+        "/absolute/path/agent-fabric/mcp_server.py",
+        "--home",
+        "/absolute/path/agent-fabric/.fabric"
+      ]
+    }
+  }
+}
