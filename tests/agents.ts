@@ -65,8 +65,14 @@ async function click(id) {
   await click('preview');
   assert.equal(dom.review.hidden, false);
   assert.doesNotMatch(dom.selection.textContent, /North/);
-  dom.response.files = [new Blob([file('plan')])];
-  await click('import');
+  if (process.argv[3] === 'repair') {
+    assert.match(dom.provider.textContent, /До 3 запросов/);
+    await click('send');
+    assert.match(dom.status.textContent, /исправила план.*2/);
+  } else {
+    dom.response.files = [new Blob([file('plan')])];
+    await click('import');
+  }
   assert.equal(dom.steps.children.length, 4);
   assert.equal(dom.messages.textContent, '');
   await click('run');

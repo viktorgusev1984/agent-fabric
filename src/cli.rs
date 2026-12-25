@@ -84,11 +84,26 @@ enum Command {
         #[arg(long)]
         turns: Option<String>,
         #[arg(long)]
+        client: Option<String>,
+        #[arg(long)]
         include_replies: bool,
+        /// Отправить запрос с указанным в предпросмотре лимитом попыток
         #[arg(long, conflicts_with = "response")]
         send: bool,
         #[arg(long)]
         response: Option<PathBuf>,
+    },
+    /// Показать доступные локальные профили
+    Clients,
+    /// Экспортировать активную версию в новый проект выбранного CLI
+    Export {
+        id: String,
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long,default_value="skill",value_parser=["skill","agent","team"])]
+        mode: String,
     },
     Agents {
         id: Option<String>,
@@ -218,10 +233,14 @@ pub fn run() -> Result<i32> {
             session,
             turns,
             include_replies,
+            client,
             send,
             response,
         } => {
             let mut body = json!({"name":name,"session":read(session)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
+            if let Some(id) = client {
+                body["client"] = id.into()
+            }
             let review = catalog::handle(&f, "preview", "", &body)?;
             if send || !body["response"].is_null() {
                 body["fingerprint"] = review["fingerprint"].clone();
@@ -230,6 +249,13 @@ pub fn run() -> Result<i32> {
                 review
             }
         }
+        Export {
+            id,
+            client,
+            out,
+            mode,
+        } => package::export(&catalog("show", &id, V::Null)?, &client, &out, &mode)?,
+        Clients => harness::clients()?,
         Agents { id: Some(id) } => catalog("show", &id, V::Null)?,
         Agents { id: None } => catalog("list", "", V::Null)?,
         Trial {

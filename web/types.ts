@@ -62,6 +62,8 @@ export interface Review {
   approval: string;
 }
 export interface Provider {
+  client?: string;
+  kind?: string;
   model: string;
   base: string;
 }
@@ -73,6 +75,7 @@ export interface AgentSummary {
   active: boolean;
 }
 export interface Agent extends Omit<AgentSummary, 'title'> {
+  attempts?: number;
   base: number;
   runtime: Provider | null;
   generator: Provider | 'harness';
@@ -95,6 +98,7 @@ export interface Agent extends Omit<AgentSummary, 'title'> {
   };
 }
 export interface DraftSource {
+  client?: string;
   name: string;
   session: string;
   turns: string | null;
@@ -102,6 +106,7 @@ export interface DraftSource {
   fingerprint: string;
 }
 export interface Preview {
+  generation: { max_attempts: number; profile: string } | null;
   fingerprint: string;
   provider: Provider | null;
   messages: { content: string }[];

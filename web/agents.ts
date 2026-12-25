@@ -1,7 +1,7 @@
 import type { AgentSummary, Agent, DraftSource, Preview, Provider, Trial } from './types';
 const el = (id: string) => document.getElementById(id) as HTMLInputElement;
 const pretty = (data: unknown) => JSON.stringify(data, null, 2);
-const destination = (p: Provider) => p.model + ' · ' + p.base;
+const destination = (p: Provider) => (p.client ? p.client + " · " : "") + p.model + ' · ' + p.base;
 let source: DraftSource | null,
   current: Agent | null,
   approval: string | null | undefined,
@@ -118,6 +118,8 @@ async function openPlan(doc: Agent) {
   await list();
   if (!active && doc.revision !== doc.base)
     return 'Версия устарела. Для активации подготовьте новый план.';
+  if (doc.attempts && doc.attempts > 1)
+    return 'Модель исправила план. Попыток генерации — ' + doc.attempts + '. Проверьте результат.';
 }
 
 el('new').onclick = () =>
@@ -131,18 +133,19 @@ el('new').onclick = () =>
     el('create').hidden = false;
     await list();
   });
-for (const id of ['name', 'turns', 'session', 'replies']) el(id).oninput = forgetPreview;
+for (const id of ['name', 'turns', 'session', 'replies', 'client']) el(id).oninput = forgetPreview;
 
 el('preview').onclick = () =>
   action(async () => {
     forgetPreview();
     const request = {
+      ...(el("client").value ? { client: el("client").value } : {}),
       name: el('name').value.trim(),
       session: await read('session'),
       turns: el('turns').value.trim() || null,
       replies: el('replies').checked,
     };
-    const { fingerprint, provider, messages, source: meta } = await api<Preview>('/preview', request);
+    const { fingerprint, provider, generation, messages, source: meta } = await api<Preview>('/preview', request);
     source = { ...request, fingerprint };
     el('context').textContent =
       'Выбраны реплики ' +
@@ -150,7 +153,11 @@ el('preview').onclick = () =>
       (meta.skipped.length ? '. Пропущены как разовые ' + meta.skipped.join(', ') : '');
     el('selection').textContent = pretty(JSON.parse(messages[1].content));
     el('messages').textContent = pretty(messages);
-    el('provider').textContent = provider ? destination(provider) : 'Провайдер LLM не настроен.';
+    el('provider').textContent = provider && generation
+      ? destination(provider) + (generation.max_attempts > 1
+        ? `. До ${generation.max_attempts} запросов. При исправлении модель повторно получит фрагмент, ошибку и, если возможно, предыдущий план.`
+        : '. Один запрос без автоматических исправлений.')
+      : 'Провайдер LLM не настроен.';
     el('send').hidden = !provider;
     el('review').hidden = false;
   });
@@ -187,4 +194,21 @@ el('publish').onclick = () =>
     await openPlan(await api('/' + id));
     return 'Агент ' + name + ' активирован · v' + result.revision;
   });
-action(list);
+action(async () => {
+  await list();
+  const profiles = await api<{ default: string; clients: Provider[] }>('/clients');
+  for (const profile of profiles.clients) {
+    const option = document.createElement('option');
+    option.value = profile.client!;
+    option.textContent = option.value + ' · ' + profile.model;
+    el('client').append(option);
+  }
+  if (!profiles.clients.length) {
+    const option = document.createElement('option');
+    option.textContent = 'Импорт плана из файла';
+    option.value = '';
+    el('client').append(option);
+  } else {
+    el('client').value = profiles.default;
+  }
+});

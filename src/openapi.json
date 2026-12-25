@@ -817,6 +817,22 @@
           }
         }
       }
+    },
+    "/api/agents/clients": {
+      "get": {
+        "summary": "Clients",
+        "operationId": "agent_clients",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -941,6 +957,10 @@
               }
             ],
             "title": "Response"
+          },
+          "client": {
+            "type": "string",
+            "title": "Client"
           }
         },
         "additionalProperties": false,
@@ -1020,6 +1040,10 @@
             "type": "boolean",
             "title": "Replies",
             "default": false
+          },
+          "client": {
+            "type": "string",
+            "title": "Client"
           }
         },
         "additionalProperties": false,
