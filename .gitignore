@@ -1,7 +1,4 @@
-.venv/
 .fabric/
-__pycache__/
-*.pyc
 .env
 *.xlsx
 .DS_Store
@@ -20,3 +17,6 @@ sessions/
 training-data/
 learn-preview.json
 agent-data/
+/target/
+/node_modules/
+/dist/

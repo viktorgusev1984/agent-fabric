@@ -1,0 +1,291 @@
+//! Projection of a single owner branch. No recorded action is replayed.
+use super::*;
+
+#[derive(Default)]
+pub struct Turn {
+    pub owner: String,
+    pub tools: Vec<String>,
+    pub replies: Vec<String>,
+    pub observations: Vec<(Option<String>, V)>,
+}
+fn identifier(v: &V) -> Option<&str> {
+    v.as_str()
+        .filter(|s| (1..=256).contains(&s.chars().count()))
+}
+fn external(r: &V) -> bool {
+    [
+        "agentId",
+        "agentRunId",
+        "externalInputKind",
+        "author",
+        "backgroundTurn",
+    ]
+    .iter()
+    .any(|&k| !r[k].is_null())
+        || r.get("isSidechain").is_some_and(|x| x != false)
+}
+fn chain(records: &[V]) -> Result<Vec<&V>> {
+    let mut nodes = HashMap::new();
+    let mut tip = None;
+    for r in records {
+        let key = identifier(&r["uuid"]).context("Нет uuid")?;
+        let parent = r.get("parentUuid").context("Нет parentUuid")?;
+        ensure!(
+            (parent.is_null() || identifier(parent).is_some_and(|s| nodes.contains_key(s)))
+                && nodes.insert(key, r).is_none(),
+            "Нарушена цепочка uuid/parentUuid"
+        );
+        if !external(r) {
+            tip = Some(r)
+        }
+    }
+    let mut out = vec![];
+    while let Some(r) = tip {
+        if r["subtype"] == "session_clear" {
+            break;
+        }
+        out.push(r);
+        tip = r["parentUuid"].as_str().map(|k| nodes[k]);
+    }
+    out.reverse();
+    Ok(out)
+}
+fn parts(r: &V) -> Result<Vec<&V>> {
+    let Some(m) = r.get("message") else {
+        return Ok(vec![]);
+    };
+    ensure!(m.is_object(), "Ошибка message");
+    let Some(parts) = m.get("parts") else {
+        return Ok(vec![]);
+    };
+    Ok(list(parts)?
+        .iter()
+        .filter(|v| v.is_object() && (v["thought"].is_null() || v["thought"] == false))
+        .collect())
+}
+fn owner(r: &V) -> Result<String> {
+    let m = &r["message"];
+    ensure!(
+        m.is_object() && m.get("role").is_none_or(|v| v == "user"),
+        "Ожидается сообщение пользователя"
+    );
+    if !r["systemPayload"].is_null() {
+        let p = &r["systemPayload"];
+        return Ok(if p.get("mod").is_none() {
+            p["displayText"].as_str().unwrap_or_default()
+        } else {
+            ""
+        }
+        .into());
+    }
+    if m.get("parts").is_none() {
+        return Ok(m["content"].as_str().unwrap_or_default().into());
+    }
+    Ok(parts(r)?
+        .into_iter()
+        .filter(|p| {
+            ["functionCall", "functionResponse", "inlineData", "fileData"]
+                .iter()
+                .all(|k| p.get(*k).is_none())
+        })
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+fn is_report(name: &str) -> bool {
+    matches!(
+        name,
+        "mcp__agent-fabric__start_report" | "mcp__agent_fabric__start_report"
+    )
+}
+fn observe(t: &mut Turn, raw: &V, args: &V) {
+    let parsed;
+    let r = if let Some(s) = raw.as_str() {
+        if s.len() > 32768 {
+            return;
+        }
+        let Ok(v) = parse(s) else { return };
+        parsed = v;
+        &parsed
+    } else {
+        raw
+    };
+    if r["status"] == "done"
+        && exact(
+            &r["metrics"],
+            &["merged_count", "missing_duration_count", "avg_hours"],
+        )
+    {
+        let example = args["example"]
+            .as_str()
+            .filter(|s| matches!(*s, "gitlab" | "s3" | "empty"))
+            .map(str::to_owned);
+        t.observations.push((example, r["metrics"].clone()));
+    }
+}
+fn turns(records: Vec<&V>) -> Result<Vec<Turn>> {
+    let rejected: HashSet<_> = records
+        .iter()
+        .filter(|r| r["subtype"] == "input_rejected")
+        .filter_map(|r| identifier(&r["promptId"]))
+        .collect();
+    let mut out = Vec::new();
+    let mut current = false;
+    let mut calls = HashMap::new();
+    for r in records {
+        if r["type"] == "user" {
+            current = false;
+            calls.clear();
+            if external(r)
+                || !r["subtype"].is_null()
+                || r.get("provenance").is_some_and(|p| p != "real_user")
+                || identifier(&r["promptId"]).is_some_and(|id| rejected.contains(id))
+            {
+                continue;
+            }
+            let owner = owner(r)?;
+            if !owner.trim().is_empty() {
+                current = true;
+                out.push(Turn {
+                    owner,
+                    ..Default::default()
+                })
+            }
+            continue;
+        }
+        if !current || external(r) {
+            continue;
+        }
+        let t = out.last_mut().unwrap();
+        match r["type"].as_str() {
+            Some("assistant") => {
+                let m = &r["message"];
+                if r.get("provenance").is_some_and(|p| p != "assistant_output")
+                    || !m.is_object()
+                    || m["role"] == "thinking"
+                {
+                    continue;
+                }
+                if m.get("parts").is_none()
+                    && let Some(s) = m["content"].as_str()
+                {
+                    t.replies.push(s.into())
+                }
+                for p in parts(r)? {
+                    let c = &p["functionCall"];
+                    if let Some(name) = c["name"].as_str() {
+                        t.tools.push(name.into());
+                        if is_report(name)
+                            && let Some(id) = identifier(&c["id"])
+                        {
+                            calls.insert(id, (name, &c["args"]));
+                        }
+                    } else if exact(p, &["text"])
+                        && let Some(s) = p["text"].as_str()
+                    {
+                        t.replies.push(s.into())
+                    }
+                }
+            }
+            Some("tool_result") => {
+                if let Some(meta) = r.get("toolCallResult")
+                    && (!meta.is_object()
+                        || (!meta["error"].is_null() && meta["error"] != false)
+                        || meta.get("status").is_some_and(|s| s != "success"))
+                {
+                    continue;
+                }
+                for p in parts(r)? {
+                    let f = &p["functionResponse"];
+                    let resp = &f["response"];
+                    if let Some(id) = identifier(&f["id"])
+                        && let Some((name, args)) = calls.remove(id)
+                        && name == f["name"]
+                        && resp.is_object()
+                        && resp.get("error").is_none()
+                    {
+                        observe(t, resp.get("output").unwrap_or(resp), args)
+                    }
+                }
+            }
+            Some("tool_call") => {
+                let tool = &r["toolCall"];
+                if let Some(s) = tool["kind"].as_str() {
+                    t.tools.push(s.into())
+                }
+                if tool["status"] == "completed"
+                    && tool["title"]
+                        .as_str()
+                        .is_some_and(|s| is_report(s.split(':').next().unwrap()))
+                    && let Some(items) = tool["content"].as_array()
+                {
+                    for p in items {
+                        if p["content"]["type"] == "text" {
+                            observe(t, &p["content"]["text"], &tool["rawInput"])
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        !out.is_empty(),
+        "В сессии нет доступных сообщений владельца"
+    );
+    Ok(out)
+}
+pub fn read(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Vec<Turn>)> {
+    ensure!(raw.len() <= LIMIT, "Сессия превышает 12 МиБ");
+    let mut records = vec![];
+    if let Ok(doc) = parse(raw) {
+        records.push(doc)
+    } else {
+        for line in raw.lines().filter(|s| !s.trim().is_empty()) {
+            records.push(parse(line)?);
+            ensure!(records.len() <= 100000, "Слишком много записей");
+        }
+    }
+    let head = records.first().context("Нет записей")?;
+    let session = identifier(&head["sessionId"]).context("Нужна одна сессия с sessionId")?;
+    let (format, data) = if records.len() == 1 && head.get("messages").is_some() {
+        ("json", list(&head["messages"])?.as_slice())
+    } else if head["type"] == "session_metadata" {
+        ("jsonl", &records[1..])
+    } else {
+        ("journal", &records[..])
+    };
+    ensure!((1..=100000).contains(&data.len()), "Неверное число записей");
+    for r in data {
+        ensure!(
+            matches!(
+                r["type"].as_str(),
+                Some("user" | "assistant" | "system" | "tool_call" | "tool_result")
+            ) && r
+                .get("sessionId")
+                .map_or(format != "journal", |v| v == session),
+            "Смешаны сессии или неизвестен тип записи"
+        )
+    }
+    let mut messages = turns(if format == "journal" {
+        chain(data)?
+    } else {
+        data.iter().collect()
+    })?;
+    let (start, end) = if let Some(s) = spec {
+        ensure!(
+            re!("^[1-9][0-9]{0,5}:[1-9][0-9]{0,5}$").is_match(s),
+            "Нужен диапазон N:M"
+        );
+        let (a, b) = s.split_once(':').unwrap();
+        (a.parse::<usize>()?, b.parse::<usize>()?)
+    } else {
+        (1, messages.len())
+    };
+    ensure!(
+        start <= end && end <= messages.len(),
+        "В сессии доступно реплик владельца — {}",
+        messages.len()
+    );
+    Ok((format, start, messages.drain(start - 1..end).collect()))
+}

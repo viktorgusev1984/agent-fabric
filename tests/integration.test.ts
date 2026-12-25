@@ -1,0 +1,291 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const exec = promisify(execFile);
+const bin = './target/debug/fabric';
+const sample = (kind: string) => 'examples/agents/tickets-' + kind + '.json';
+const read = (path: string) => readFileSync(path, 'utf8');
+const env = { ...process.env, FABRIC_LLM_MODEL: '', FABRIC_LLM_API_KEY: '', FABRIC_LLM_BASE_URL: '' };
+function home(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'fabric-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+async function start(t: TestContext) {
+  const dir = home(t);
+  const proc = spawn(bin, ['--home', dir, 'serve', '--port', '0', '--demo'], { env });
+  t.after(async () => {
+    if (proc.exitCode === null) {
+      proc.kill();
+      await once(proc, 'exit');
+    }
+  });
+  const ready = await Promise.race([once(proc.stderr, 'data'), once(proc, 'exit')]);
+  const url = String(ready[0]).trim();
+  assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+  async function request(
+    path: string,
+    body?: unknown,
+    status = 200,
+    headers: Record<string, string> = {},
+  ) {
+    const res = await fetch(url + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json', origin: new URL(url).origin, ...headers },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const data = res.headers.get('content-type')?.includes('application/json')
+      ? await res.json()
+      : Buffer.from(await res.arrayBuffer());
+    assert.equal(res.status, status, JSON.stringify(data).slice(0, 200));
+    return data;
+  }
+  async function wait(id: string, status: string) {
+    for (let n = 0; n < 100; n++) {
+      const run = (await request('api/state')).runs.find((r: { id: string }) => r.id === id);
+      if (run?.status === status) return run;
+      await delay(50);
+    }
+    assert.fail('Timed out waiting for ' + status);
+  }
+  return { request, wait, url };
+}
+
+test('loopback API checks origin, content type and request schema', async (t) => {
+  const { request } = await start(t);
+  await request('api/runs', {}, 403, { origin: 'https://other.invalid' });
+  await request('api/runs', {}, 415, { 'content-type': 'text/plain' });
+  await request('api/runs', { example: 'gitlab', target: 'private' }, 422);
+  await request('api/runs', { example: 'gitlab', mode: 'invalid' }, 422);
+  await request('api/runs', {}, 400);
+  await request('api/runs', { example: 'gitlab', header: '=42' }, 400);
+  await request('api/runs/unknown/task', undefined, 404);
+  assert.ok((await request('openapi.json')).paths['/api/runs']);
+});
+test('decision, release, workbook download, rollback and replay', async (t) => {
+  const { request, wait } = await start(t);
+  for (const path of ['', 'app.css', 'app.js', 'agents', 'agents.js'])
+    assert.ok((await request(path)).length > 500);
+  const body = { base: 1, example: 's3', mode: 'ask', header: 'Прошло, ч' };
+  const create = () => request('api/runs', body, 200, { 'idempotency-key': 'once' });
+  const { id } = await create();
+  assert.equal((await create()).id, id);
+  await wait(id, 'waiting');
+  const path = 'api/runs/' + id;
+  await request(path + '/report', undefined, 409);
+  await request(path + '/decision', { action: 'always' });
+  await request(path + '/decision', { action: 'stop' }, 409);
+  const run = await wait(id, 'done');
+  assert.equal(
+    run.output_hash,
+    createHash('sha256')
+      .update(await request(path + '/report'))
+      .digest('hex'),
+  );
+  assert.equal((await request(path + '/task')).expected.avg_hours, 6);
+  await request('api/runs', body, 409);
+  await request('api/releases/1/activate', { base: 2 });
+  const replay = await request(path + '/replay', {});
+  await wait(replay.id, 'waiting');
+  await request('api/runs/' + replay.id + '/decision', { action: 'stop' });
+  await wait(replay.id, 'stopped');
+  await request('api/releases', { base: 1, exclude_bots: false, header: 'Итого, ч' });
+  const next = await request('api/runs', { payload: await request('api/examples/gitlab') });
+  assert.equal((await wait(next.id, 'done')).metrics.merged_count, 4);
+});
+test('learning preview is read only and approval is bound to the reviewed turns', async (t) => {
+  const { request, wait } = await start(t);
+  const body = { session: JSON.stringify(await request('api/examples/cli/session')), turns: '1:3' };
+  const before = await request('api/state');
+  const review = await request('api/learning/preview', body);
+  assert.deepEqual(await request('api/state'), before);
+  assert.deepEqual(review.source.skipped, [3]);
+  await request('api/learning/apply', body, 422);
+  const apply = { ...body, approval: review.approval };
+  await request('api/learning/apply', { ...apply, turns: '1:2' }, 409);
+  assert.equal((await request('api/learning/apply', apply)).version, 2);
+  await request('api/learning/apply', apply, 409);
+  const state = await request('api/state');
+  assert.equal(state.releases[0].learning.adapter, 'cli/v1');
+  assert.doesNotMatch(JSON.stringify(state), /synthetic-weekly-report/);
+  const run = await wait((await request('api/runs', { example: 's3' })).id, 'done');
+  assert.deepEqual(run.metrics, review.task.expected);
+  assert.equal(run.header, 'Прошло, ч');
+});
+test('report views escape headers and display both policy versions', async (t) => {
+  const { request, wait } = await start(t);
+  await wait((await request('api/runs', { example: 'empty', header: '<draft>' })).id, 'waiting');
+  const state = await request('api/state');
+  state.preview = await request('api/learning/preview', { session: read('examples/cli-session.json') });
+  execFileSync(process.execPath, ['tests/views.ts'], { input: JSON.stringify(state) });
+});
+test('agent studio imports, trials, publishes and invokes through the API', async (t) => {
+  const { url } = await start(t);
+  await exec(process.execPath, ['tests/agents.ts', new URL(url).port], { timeout: 15000 });
+});
+test('draft fingerprint, latest trial, pinned revision and idempotent activation', async (t) => {
+  const { request } = await start(t);
+  const body = { name: 'urgent', session: read(sample('session')) };
+  const { fingerprint, source } = await request('api/agents/preview', body);
+  assert.deepEqual(source.skipped, [3]);
+  const draft = { ...body, fingerprint, response: read(sample('plan')) };
+  const url = 'api/agents/draft';
+  await request(url, { ...draft, send: true }, 400);
+  await request(url, { ...draft, provider: {} }, 422);
+  await request(url, { ...draft, replies: true }, 409);
+  const { id } = await request(url, draft);
+  const path = 'api/agents/' + id;
+  const old = await request(path + '/trial', {});
+  const trial = await request(path + '/trial', {});
+  await request(path + '/publish', { approval: old.approval }, 409);
+  for (let n = 0; n < 2; n++)
+    assert.equal((await request(path + '/publish', { approval: trial.approval })).revision, 1);
+  assert.ok((await request(path)).active);
+  const args = { name: 'urgent', inputs: JSON.parse(read(sample('input'))) };
+  await request('api/agents/invoke', args, 422);
+  await request('api/agents/invoke', { ...args, expected: 'obsolete' }, 409);
+  assert.equal((await request('api/agents/invoke', { ...args, expected: id })).result.total, 3);
+  await request(url, draft, 409);
+});
+test('CLI round trip on new ticket data', async (t) => {
+  const dir = home(t);
+  const cli = (...args: string[]) =>
+    JSON.parse(execFileSync(bin, ['--home', dir, ...args], { env, encoding: 'utf8' }));
+  const args = ['generate', 'urgent', sample('session')];
+  assert.deepEqual(cli(...args).source.turns, [1, 2]);
+  const { id } = cli(...args, '--response', sample('plan'));
+  assert.equal(cli('agents')[0].id, id);
+  const { approval } = cli('trial', id);
+  cli('publish', id, '--approve', approval);
+  assert.equal(cli('invoke', 'urgent', sample('input'), '--expected', id).result.total, 3);
+});
+test('MCP stdio exposes limited results, deduplicates events and rejects owner actions', async (t) => {
+  const dir = home(t);
+  function call(method: string, params: unknown = {}) {
+    const line = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+    return JSON.parse(
+      execFileSync(bin, ['--home', dir, 'mcp'], { input: line + '\n', encoding: 'utf8', env }),
+    ).result;
+  }
+  assert.ok(call('initialize', { protocolVersion: '2025-06-18' }).capabilities.tools);
+  assert.equal(call('tools/list').tools.length, 4);
+  const args = {
+    name: 'start_report',
+    arguments: { example: 's3', header: 'Прошло, ч', event_key: 'e' },
+  };
+  const run = call('tools/call', args).structuredContent;
+  assert.equal(run.status, 'waiting');
+  assert.ok(!('header' in run));
+  assert.ok(call('tools/call', { name: 'decide' }).isError);
+  execFileSync(bin, ['--home', dir, 'decide', run.id, 'once'], { env });
+  const result = call('tools/call', args).structuredContent;
+  assert.equal(result.id, run.id);
+  assert.equal(result.metrics.avg_hours, 6);
+  assert.equal(call('tools/call', { name: 'agent_status' }).structuredContent.recent.length, 1);
+});
+test('local LLM generation, redaction, consent, model pin and render without recursion', async (t) => {
+  const dir = home(t);
+  const calls: any[] = [];
+  const answers = [read('examples/agents/meeting-plan.json'), 'Выбрали макет.', 'Дата открыта.'];
+  const http = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    calls.push({ path: req.url, key: req.headers.authorization, body: JSON.parse(raw) });
+    res.end(
+      JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: answers.shift() } }] }),
+    );
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  t.after(() => http.close());
+  const addr = http.address();
+  assert.ok(addr && typeof addr === 'object');
+  const settings = {
+    ...env,
+    FABRIC_LLM_BASE_URL: 'http://127.0.0.1:' + addr.port + '/v1',
+    FABRIC_LLM_API_KEY: 'test-only',
+    FABRIC_LLM_MODEL: 'local',
+  };
+  const cli = async (...args: string[]) =>
+    JSON.parse((await exec(bin, ['--home', dir, ...args], { env: settings })).stdout);
+  const args = ['generate', 'minutes', 'examples/agents/meeting-session.json'];
+  const preview = await cli(...args);
+  assert.equal(calls.length, 0);
+  const doc = await cli(...args, '--send');
+  assert.equal(calls[0].path, '/v1/chat/completions');
+  assert.equal(calls[0].key, 'Bearer test-only');
+  assert.deepEqual(calls[0].body.messages, preview.messages);
+  assert.doesNotMatch(JSON.stringify(doc), /test-only/);
+  await assert.rejects(cli('trial', doc.id));
+  const trial = await cli('trial', doc.id, '--send');
+  assert.equal(trial.result, 'Встреча редакции\nВыбрали макет.');
+  await cli('publish', doc.id, '--approve', trial.approval);
+  const input = join(dir, 'input.json');
+  writeFileSync(input, JSON.stringify({ title: '{{summary}}', notes: 'password=example' }));
+  const invoke = () => cli('invoke', 'minutes', input, '--send');
+  await assert.rejects(invoke());
+  writeFileSync(input, JSON.stringify({ title: '{{summary}}', notes: 'Ждём дату' }));
+  settings.FABRIC_LLM_MODEL = 'other';
+  await assert.rejects(invoke());
+  settings.FABRIC_LLM_MODEL = 'local';
+  assert.equal((await invoke()).result, '{{summary}}\nДата открыта.');
+  assert.equal(calls.length, 3);
+  assert.deepEqual(JSON.parse(calls[2].body.messages[1].content), { notes: 'Ждём дату' });
+});
+
+test('refusals, tool calls and truncated model responses never create drafts', async (t) => {
+  const dir = home(t);
+  const content = read(sample('plan'));
+  const replies = [
+    { finish_reason: 'length', message: { content } },
+    { finish_reason: 'stop', message: { content, refusal: 'refused' } },
+    { finish_reason: 'stop', message: { content, tool_calls: [{ name: 'write' }] } },
+  ];
+  const http = createServer((req, res) => {
+    req.resume();
+    res.end(JSON.stringify({ choices: [replies.shift()] }));
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  t.after(() => {
+    http.close();
+  });
+  const addr = http.address();
+  assert.ok(addr && typeof addr === 'object');
+  const settings = {
+    ...env,
+    FABRIC_LLM_MODEL: 'test',
+    FABRIC_LLM_BASE_URL: 'http://127.0.0.1:' + addr.port,
+  };
+  const generate = () =>
+    exec(bin, ['--home', dir, 'generate', 'urgent', sample('session'), '--send'], { env: settings });
+  for (let i = 0; i < 3; i++) await assert.rejects(generate(), /Неполный ответ модели/);
+  assert.equal(replies.length, 0);
+  assert.deepEqual(JSON.parse((await exec(bin, ['--home', dir, 'agents'], { env })).stdout), []);
+});
+
+test('reject remote HTTP, embedded credentials and query parameters before sending', async (t) => {
+  const dir = home(t);
+  for (const base of [
+    'http://example.invalid/v1',
+    'https://user:pass@example.invalid',
+    'https://example.invalid/?key=123',
+  ]) {
+    await assert.rejects(
+      exec(bin, ['--home', dir, 'generate', 'urgent', sample('session')], {
+        env: { ...env, FABRIC_LLM_MODEL: 'test', FABRIC_LLM_BASE_URL: base },
+      }),
+      /Требуется HTTPS/,
+    );
+  }
+});

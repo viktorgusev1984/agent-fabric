@@ -1,0 +1,114 @@
+export interface Metrics {
+  merged_count: number;
+  missing_duration_count: number;
+  avg_hours: number | null;
+}
+export interface Run {
+  id: string;
+  status: string;
+  step: string;
+  version: number;
+  source: 'gitlab' | 's3';
+  mode: 'auto' | 'ask';
+  parent: string | null;
+  header: string;
+  created_at: string;
+  updated_at: string;
+  deadline: string | null;
+  error: string | null;
+  summary: string | null;
+  period: string;
+  size: number | null;
+  metrics: Metrics | null;
+  input_hash: string;
+  output_hash: string | null;
+  decision: { action: string; published?: number; at: string } | null;
+  events: { at: string; step: string; message: string }[];
+  deliveries: { target: 'workspace' | 'archive'; status: string; at: string; error: string | null }[];
+}
+export interface Owner {
+  header: string;
+  exclude_bots: boolean;
+}
+export interface Evidence {
+  sample: string;
+  first: number;
+  last: number;
+  skipped: number[];
+  evidence: Record<string, number>;
+  verified_reports: number;
+}
+export interface Release extends Owner {
+  version: number;
+  reason: string;
+  created_at: string;
+  description: string;
+  graph: Record<string, string[]>;
+  learning?: Evidence;
+  checks: { control: Metrics; sources_equal: boolean; empty: boolean };
+}
+export interface State {
+  active: number;
+  releases: Release[];
+  runs: Run[];
+}
+export interface Review {
+  base: number;
+  source: Evidence;
+  before: Owner;
+  task: { owner: Owner; expected: Metrics };
+  baseline: Metrics;
+  changed: boolean;
+  approval: string;
+}
+export interface Provider {
+  model: string;
+  base: string;
+}
+export interface AgentSummary {
+  id: string;
+  title: string;
+  name: string;
+  revision: number;
+  active: boolean;
+}
+export interface Agent extends Omit<AgentSummary, 'title'> {
+  base: number;
+  runtime: Provider | null;
+  generator: Provider | 'harness';
+  source: unknown;
+  plan: {
+    example: object;
+    name: string;
+    purpose: string;
+    steps: {
+      field?: string;
+      compare?: string;
+      value?: unknown;
+      template?: string;
+      instruction?: string;
+      op: string;
+      sources: string[];
+      id: string;
+      evidence: number[];
+    }[];
+  };
+}
+export interface DraftSource {
+  name: string;
+  session: string;
+  turns: string | null;
+  replies: boolean;
+  fingerprint: string;
+}
+export interface Preview {
+  fingerprint: string;
+  provider: Provider | null;
+  messages: { content: string }[];
+  source: { turns: number[]; skipped: number[] };
+}
+export interface Trial {
+  elapsed_ms: number;
+  result: unknown;
+  approval?: string;
+}

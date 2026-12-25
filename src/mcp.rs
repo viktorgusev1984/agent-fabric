@@ -1,0 +1,123 @@
+//! JSON-RPC over stdio. The owner approves changes through the local UI or CLI.
+use super::*;
+use std::io::BufRead;
+fn tools() -> V {
+    let mut start = server::submission();
+    let properties = start["properties"].as_object_mut().unwrap();
+    properties.remove("base");
+    properties.insert("event_key".into(), json!({"type":"string","minLength":1}));
+    start["required"] = json!(["event_key"]);
+    let id = json!({"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"],"additionalProperties":false});
+    json!([
+ {"name":"agent_status","description":"Active weekly-report version and up to ten latest runs","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+ {"name":"start_report","description":"Run weekly-report with one example OR inline snapshot. Reuse event_key for retries.","inputSchema":start},
+ {"name":"report_status","description":"Get progress and aggregate metrics","inputSchema":id},
+ {"name":"retry_delivery","description":"Retry only unconfirmed local deliveries","inputSchema":id}])
+}
+fn call(f: &Factory, p: &V) -> Result<V> {
+    let name = text(&p["name"])?;
+    let spec = tools();
+    let tool = list(&spec)?
+        .iter()
+        .find(|t| t["name"] == name)
+        .context("Нет такого инструмента")?;
+    let empty = json!({});
+    let b = p.get("arguments").unwrap_or(&empty);
+    server::validate(b, &tool["inputSchema"])?;
+    let r = match name {
+        "agent_status" => {
+            let state = f.state()?;
+            let recent = list(&state["runs"])?
+                .iter()
+                .take(10)
+                .map(|r| fields(r, &["id", "status"]))
+                .collect::<Vec<_>>();
+            let m = list(&state["releases"])?
+                .iter()
+                .find(|v| v["version"] == state["active"])
+                .context("Нет выпуска")?;
+            return Ok(
+                json!({"version":state["active"],"exclude_bots":m["exclude_bots"],"recent":recent}),
+            );
+        }
+        "start_report" => {
+            let key = text(&b["event_key"])?;
+            ensure!(!key.trim().is_empty(), "Нужен ключ события");
+            f.process(&server::enqueue(f, b, Some(&format!("mcp:{key}")))?, false)?
+        }
+        "retry_delivery" => {
+            let id = text(&b["run_id"])?;
+            f.retry(id)?;
+            f.process(id, false)?
+        }
+        _ => engine::load(&f.db()?, text(&b["run_id"])?)?,
+    };
+    Ok(fields(
+        &r,
+        &[
+            "id",
+            "status",
+            "step",
+            "version",
+            "source",
+            "metrics",
+            "output_hash",
+            "deadline",
+        ],
+    ))
+}
+fn error(id: &V, code: i32, message: &str) -> V {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+fn reply(f: &Factory, r: &V) -> Option<V> {
+    let id = &r["id"];
+    if r["jsonrpc"] != "2.0" || !r["method"].is_string() {
+        return Some(error(id, -32600, "Invalid request"));
+    }
+    r.get("id")?;
+    let p = &r["params"];
+    let result = match r["method"].as_str()? {
+        "initialize" => {
+            let versions = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+            let v = p["protocolVersion"]
+                .as_str()
+                .filter(|v| versions.contains(v))
+                .unwrap_or("2025-11-25");
+            json!({"protocolVersion":v,"capabilities":{"tools":{}},"serverInfo":{"name":"Agent Fabric","version":env!("CARGO_PKG_VERSION")}})
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":tools()}),
+        "tools/call" => match call(f, p) {
+            Ok(v) => {
+                json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
+            }
+            Err(e) => json!({"content":[{"type":"text","text":e.to_string()}],"isError":true}),
+        },
+        _ => return Some(error(id, -32601, "Method not found")),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+pub fn serve(f: &Factory) -> Result<()> {
+    let mut stream = std::io::stdin().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut stream)
+            .take((LIMIT + 2049) as u64)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
+        }
+        ensure!(line.len() <= LIMIT + 2048, "Слишком большой запрос");
+        let response = match parse(std::str::from_utf8(&line)?) {
+            Ok(r) => reply(f, &r),
+            Err(_) => Some(error(&V::Null, -32700, "Parse error")),
+        };
+        if let Some(v) = response {
+            println!("{v}");
+            std::io::stdout().flush()?
+        }
+    }
+    Ok(())
+}
