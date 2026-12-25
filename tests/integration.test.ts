@@ -501,8 +501,39 @@ test('native CLI profiles repair through stdin and export approved versions as p
       assert.match(read(join(out, '.codex/agents/urgent-reviewer.toml')), /developer_instructions/);
       assert.doesNotMatch(skill, /team_create/);
     } else {
-      assert.match(read(join(out, '.qwen/agents/urgent-reviewer.md')), /name: urgent-reviewer/);
-      assert.match(skill, /team_create[\s\S]+task_create[\s\S]+send_message[\s\S]+team_delete/);
+      const role = read(join(out, '.qwen/agents/urgent-reviewer.md'));
+      assert.match(role, /name: urgent-reviewer/);
+      assert.match(role, /^tools: \[task_list, task_update, send_message\]$/m);
+      assert.match(role, /"to":"leader"[\s\S]*"status":"completed"[\s\S]*"message":"shutdown_approved"/);
+      assert.ok(skill.indexOf('explicit consent for two reviewers') >= 0);
+      assert.ok(skill.indexOf('explicit consent for two reviewers') < skill.indexOf('fabric invoke'));
+      const examples = [...skill.matchAll(/^   - (\{.*\})$/gm)].map(([, line]) => JSON.parse(line));
+      assert.deepEqual(examples.slice(0, 2).map(x => x.subject), ['Input contract', 'Output consistency']);
+      assert.deepEqual(examples.slice(2).map(x => x.name), ['input-check', 'output-check']);
+      for (const spawn of examples.slice(2)) {
+        assert.deepEqual(Object.keys(spawn).sort(), ['description', 'name', 'prompt', 'read_only', 'subagent_type']);
+        assert.equal(spawn.subagent_type, 'urgent-reviewer');
+        assert.equal(spawn.read_only, true);
+      }
+      assert.match(skill, /team_create[\s\S]+task_create[\s\S]+send_message[\s\S]+task_list/);
+      assert.match(skill, /partial failure[\s\S]+request_shutdown[\s\S]+shutdown_approved[\s\S]+team_delete` \{\}/);
+      assert.match(skill, /leave the team intact/);
+      assert.doesNotMatch(skill + role, /@ROLE@|Alpha|Бери на вход|North|synthetic-ticket|priority/);
     }
   }
+});
+
+test('Teams require an explicit capability and do not change standalone reviewers', (t) => {
+  const { dir, cli, profiles, save } = native(t);
+  const { id } = cli('generate', 'daily', sample('session'), '--response', sample('plan'));
+  cli('publish', id, '--approve', cli('trial', id).approval);
+  const out = join(dir, 'project');
+  const args = ['export', id, '--client', 'work', '--out', out, '--mode'];
+  profiles.clients.work.teams = false;
+  save();
+  assert.throws(() => cli(...args, 'team'), /Agent Teams/);
+  cli(...args, 'agent');
+  const role = read(join(out, '.qwen/agents/daily-reviewer.md'));
+  assert.match(role, /^tools: \[\]$/m);
+  assert.doesNotMatch(role + read(join(out, '.qwen/skills/fabric-daily/SKILL.md')), /team_create|task_update|send_message/);
 });
