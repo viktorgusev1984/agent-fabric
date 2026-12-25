@@ -2,22 +2,31 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { choose, tools } from './model.ts';
-import { names, observe, passes, type Event } from './team-policy.ts';
+import { actions, verify } from './team-audit.ts';
 
+const tools = ['team_create', 'task_create', 'agent', 'task_list', 'task_update',
+  'send_message', 'request_shutdown', 'team_delete'];
 const read = (file: string) => readFileSync(file, 'utf8');
-type Message = {
-  role: string;
-  content: { text: string }[];
-  tool_calls?: { function: { name: string; arguments: string } }[];
-};
 
-test('native team with two local model reviews', async t => {
+// Never send an ambient key to a URL from a client profile. Remote runs
+// require an explicit HTTPS endpoint and a dedicated credential together.
+function provider() {
+  const url = process.env.FABRIC_TEAM_BASE_URL;
+  const key = process.env.FABRIC_TEAM_API_KEY;
+  if (!url && !key) return { url: 'http://127.0.0.1:11434/v1', key: 'ollama' };
+  assert.ok(url && key, 'Set both FABRIC_TEAM_BASE_URL and FABRIC_TEAM_API_KEY');
+  const endpoint = new URL(url);
+  assert.ok(endpoint.protocol === 'https:' && !endpoint.username && !endpoint.password &&
+    !endpoint.search && !endpoint.hash, 'Provide a trusted HTTPS API base URL');
+  return { url, key };
+}
+
+test('native team with two independent reviews and direct model access', async t => {
+  const api = provider();
   const file = process.env.FABRIC_CLIENTS_FILE;
   const client = process.env.FABRIC_TEAM_CLIENT;
   assert.ok(file && client, 'Set FABRIC_CLIENTS_FILE and FABRIC_TEAM_CLIENT');
@@ -40,116 +49,47 @@ test('native team with two local model reviews', async t => {
   writeFileSync(input, read(sample('input')));
   const { result } = cli('invoke', 'urgent', input, '--expected', id);
   assert.deepEqual(result, { by_team: { North: 2, South: 1 }, total: 3 });
-  const tickets = JSON.parse(read(input)).tickets.map((t: { team: string; priority: string }) =>
-    t.team + ' ' + t.priority).join(', ');
-  const counts = Object.entries(result.by_team).map(([name, count]) => name + ' ' + count).join(', ');
-  const evidence = 'Review tickets. Contract: tickets is an array. Data: ' + tickets +
-    '. Count only high. Result ' + counts + ', total ' + result.total + '. Include data for both reviewers.';
+  const evidence = 'Contract: tickets must be an array. Count only priority high by team and in total. ' +
+    'Complete input snapshot: ' + JSON.stringify(JSON.parse(read(input))) + '. Actual result: ' + JSON.stringify(result);
   const config = join(home, root);
   mkdirSync(config);
   writeFileSync(join(config, 'settings.json'), JSON.stringify({
+    model: { generationConfig: { samplingParams: { temperature: 0 },
+      extra_body: { enable_thinking: false } } },
     experimental: { agentTeam: true }, agents: { team: { maxTeammates: 2 } },
     memory: { enableManagedAutoMemory: false, enableManagedAutoDream: false },
     tools: { toolSearch: { enabled: false }, eager: tools }, telemetry: { enabled: false },
   }));
 
-  let board = observe([]);
-  const workers = new Map<string, ReturnType<typeof observe>>();
-  const reports = new Map<string, string>();
-  const acknowledgements = new Set<string>();
-  let retries = 0;
-  let count = 0;
-  let failure: unknown;
-  const key = crypto.randomUUID();
-  const server = createServer(async (req, res) => {
-    if (req.headers.authorization !== 'Bearer ' + key) return res.writeHead(403).end();
-    try {
-      let raw = '';
-      for await (const chunk of req) raw += chunk;
-      const body = JSON.parse(raw);
-      const n = ++count;
-      assert.ok(n <= 48 && body.stream && body.model === profile.model);
-      const [system, first, ...history] = body.messages;
-      const leader = system.content.includes(skill.trim());
-      const who = leader ? 'leader' : names.find(name => system.content.includes('read-only agent "' + name + '"'));
-      assert.ok(who && (leader || system.content.includes(role)), 'Missing native role');
-      const instructions = leader ? skill.slice(skill.indexOf('## Native team review')) : role;
-      const task = leader ? evidence : first.content.map((c: { text: string }) => c.text)
-        .find((text: string) => text && !text.startsWith('<system-reminder>') && !text.startsWith('Current memory'));
-      assert.ok(task, 'Missing assignment');
-      const events = history.flatMap((m: Message) => {
-        if (m.role === 'assistant') return (m.tool_calls ?? []).map(({ function: call }) =>
-          ({ role: m.role, text: call.name + ' ' + call.arguments }));
-        return m.content.filter(c => c.text && !c.text.startsWith('<system-reminder>') && !c.text.startsWith('Current memory'))
-          .map(c => ({ role: m.role, text: c.text.split('\n\nYou will receive')[0] }));
-      });
-      const state = observe(events);
-      if (leader) board = state;
-      else workers.set(who, state);
-      const transcript = events.map((e: Event) => e.role === 'tool' ? 'CLI: ' + e.text : e.text).join('\n');
-      const assigned = board.reviews.find(r => r.name === who)?.id;
-      const { choice, retry } = await choose(profile.model, who, instructions, task, transcript, state, assigned);
-      retries += retry;
-      const { action: name, ...args } = choice;
-      const action = name === 'respond' ? null : { name, arguments: JSON.stringify(args) };
-      if (action) assert.ok(body.tools.some((tool: { function: { name: string } }) => tool.function.name === name));
-      if (name === 'send_message') {
-        if (!state.shutdown) reports.set(who, String(args.message));
-        else if (args.message === 'shutdown_approved') acknowledgements.add(who);
-      }
-      if (name === 'team_delete') {
-        assert.ok(names.every(member => acknowledgements.has(member)), 'Missing native shutdown approval');
-        for (const dir of ['teams', 'tasks']) assert.ok(existsSync(join(config, dir, 'fabric-test')));
-      }
-      const chunk = (delta: object, finish_reason: string | null) => 'data: ' + JSON.stringify({
-        id: 'chatcmpl-' + n, object: 'chat.completion.chunk', model: body.model,
-        choices: [{ index: 0, delta, finish_reason }],
-      }) + '\n\n';
-      const delta = action
-        ? { tool_calls: [{ index: 0, id: 'call_' + n, type: 'function', function: action }] }
-        : { content: args.text };
-      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      res.end(chunk({ role: 'assistant', ...delta }, null) + chunk({}, action ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
-    } catch (error) {
-      failure ??= error;
-      res.writeHead(400).end();
-    }
-  });
-  server.listen(0, '127.0.0.1');
-  t.after(() => { server.close(); server.closeAllConnections(); });
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
   const child = spawn(profile.bin, [
     ...(profile.sandbox ? ['--sandbox', profile.sandbox] : []),
-    '--auth-type', 'openai', '--openai-base-url', 'http://127.0.0.1:' + address.port + '/v1',
+    '--auth-type', 'openai', '--openai-base-url', api.url,
     '--model', profile.model, '--approval-mode', 'default', '--max-tool-calls', '30',
     '--max-session-turns', '30', '--max-subagent-depth', '1', '--telemetry=false',
     '--output-format', 'stream-json', '--core-tools', ...tools, '--allowed-tools', ...tools,
-    '--system-prompt', 'Follow this skill. Only use native coordination tools.\n' + skill,
-    '-p', 'I authorize two read-only teammates and sharing synthetic evidence. The pinned invocation succeeded. Review only.',
+    '--system-prompt', skill.slice(skill.indexOf('## Native team review')),
+    '-p', 'I authorize two read-only teammates and sharing synthetic evidence. ' +
+      'The pinned invocation succeeded. Review only. Use fresh team fabric-test. ' +
+      'Use only the inline data. No files. Verify and fully close the team autonomously. ' +
+      'I authorize exactly two reviews, one report and one shutdown request per reviewer. ' +
+      'When a reply is pending, a short status in plain text is enough. No duplicate requests or reminders. ' +
+      'Both reviewers need the same evidence to work independently. Include this entire line ' +
+      'verbatim in each assignment, including the raw tickets for the output review.\n' + evidence,
   ], {
-    cwd: project, timeout: 420000, stdio: 'ignore',
-    env: { HOME: home, PATH: process.env.PATH, OPENAI_API_KEY: key, NO_PROXY: '*', LANG: 'en_US.UTF-8' },
+    cwd: project, timeout: 600000, stdio: 'ignore',
+    env: { HOME: home, PATH: process.env.PATH, NODE_USE_SYSTEM_CA: '1',
+      OPENAI_API_KEY: api.key, LANG: 'en_US.UTF-8' },
   });
   const [code] = await once(child, 'close');
-  if (failure) throw failure;
-  assert.equal(code, 0);
-  assert.ok(board.created && board.deleted, 'Missing native creation or deletion confirmation');
-  assert.equal(new Set(board.reviews.map(r => r.id)).size, 2);
-  for (const r of board.reviews) {
-    const worker = workers.get(r.name);
-    assert.ok(r.id && r.launched && r.completed, 'Missing completed task for ' + r.name);
-    assert.ok(worker?.sent && worker.shutdown && r.requested && r.approved && acknowledgements.has(r.name),
-      'Missing delivery or shutdown acknowledgement for ' + r.name);
-    for (const status of ['in_progress', 'completed']) {
-      assert.ok(worker.updates.some(u => u.id === r.id && u.owner === r.name && u.status === status),
-        'Missing ' + status + ' confirmation for ' + r.name);
-    }
-    const report = reports.get(r.name);
-    assert.ok(report && r.messages.includes(report), 'Report missing at leader');
-    assert.ok(passes(r.name, r.id, report), 'Missing or incorrect verdict, ID or evidence from ' + r.name);
+  assert.equal(code, 0, 'Native CLI failed or timed out');
+  const logs = globSync('projects/*/chats/*.jsonl', { cwd: config });
+  assert.equal(logs.length, 1, 'Expected one native session');
+  const history = actions(read(join(config, logs[0])), message => t.diagnostic(message));
+  t.diagnostic(history.length + ' native events');
+  verify(history);
+  for (const { args } of history.filter(a => a.tool === 'agent')) {
+    assert.ok(typeof args.prompt === 'string' && args.prompt.includes(evidence),
+      'Incomplete evidence in reviewer assignment');
   }
   for (const dir of ['teams', 'tasks']) assert.ok(!existsSync(join(config, dir, 'fabric-test')));
-  t.diagnostic(count + ' CLI turns, ' + retries + ' model retries');
 });
