@@ -158,6 +158,8 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "agents", "draft"] => "Draft",
         ["api", "agents", "invoke"] => "Invoke",
         ["api", "agents", _, "trial"] => "Trial",
+        ["api", "agents", _, "verify"] => "Verify",
+        ["api", "agents", _, "rollback"] => "Rollback",
         ["api", "agents", _, "publish"] => "Publish",
         _ => return Err(absent("Команда не найдена")),
     };

@@ -14,6 +14,7 @@ const exec = promisify(execFile);
 const bin = './target/debug/fabric';
 const sample = (kind: string) => 'examples/agents/tickets-' + kind + '.json';
 const read = (path: string) => readFileSync(path, 'utf8');
+const checks = () => ({ suite: JSON.parse(read(sample('checks'))) });
 const env: NodeJS.ProcessEnv = { ...process.env, FABRIC_LLM_MODEL: '', FABRIC_LLM_API_KEY: '', FABRIC_LLM_BASE_URL: '' };
 delete env.FABRIC_GENERATION_PROFILE;
 delete env.FABRIC_CLIENTS_FILE;
@@ -32,8 +33,19 @@ async function start(t: TestContext, serverEnv = env) {
       await once(proc, 'exit');
     }
   });
-  const ready = await Promise.race([once(proc.stderr, 'data'), once(proc, 'exit')]);
-  const url = String(ready[0]).trim();
+  // The listening URL can span several stderr chunks, including the final slash.
+  let line = '';
+  const ready = new Promise<string>(resolve => {
+    function append(chunk: Buffer) {
+      line += chunk.toString();
+      if (line.includes('\n')) {
+        proc.stderr.off('data', append);
+        resolve(line.split('\n', 1)[0].trim());
+      }
+    }
+    proc.stderr.on('data', append);
+  });
+  const url = await Promise.race([ready, once(proc, 'exit').then(() => assert.fail('Server exited before startup'))]);
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
   async function request(
     path: string,
@@ -148,8 +160,8 @@ test('draft fingerprint, latest trial, pinned revision and idempotent activation
   await request(url, { ...draft, replies: true }, 409);
   const { id } = await request(url, draft);
   const path = 'api/agents/' + id;
-  const old = await request(path + '/trial', {});
-  const trial = await request(path + '/trial', {});
+  const old = await request(path + '/verify', checks());
+  const trial = await request(path + '/verify', checks());
   await request(path + '/publish', { approval: old.approval }, 409);
   for (let n = 0; n < 2; n++)
     assert.equal((await request(path + '/publish', { approval: trial.approval })).revision, 1);
@@ -166,14 +178,14 @@ test('a failed trial revokes an earlier approval until the next successful trial
   const { fingerprint } = await request('api/agents/preview', source);
   const { id } = await request('api/agents/draft', { ...source, fingerprint, response: read(sample('plan')) });
   const path = 'api/agents/' + id;
-  const first = await request(path + '/trial', {});
+  const first = await request(path + '/verify', checks());
   await request(path + '/trial', { inputs: { tickets: 'private-test-value' } }, 400);
   await request(path + '/publish', { approval: first.approval }, 409);
   const plan = await request(path);
   assert.equal(plan.active, false);
   assert.doesNotMatch(JSON.stringify(plan), /private-test-value/);
   assert.deepEqual(plan.trials.map(a => [a.status, a.run]), [['failed', null], ['succeeded', first.run]]);
-  const next = await request(path + '/trial', { inputs: JSON.parse(read(sample('input'))) });
+  const next = await request(path + '/verify', checks());
   assert.equal((await request(path + '/publish', { approval: next.approval })).revision, 1);
 });
 test('CLI round trip on new ticket data', async (t) => {
@@ -184,7 +196,7 @@ test('CLI round trip on new ticket data', async (t) => {
   assert.deepEqual(cli(...args).source.turns, [1, 2]);
   const { id } = cli(...args, '--response', sample('plan'));
   assert.equal(cli('agents')[0].id, id);
-  const { approval } = cli('trial', id);
+  const { approval } = cli('verify', id, sample('checks'));
   cli('publish', id, '--approve', approval);
   assert.equal(cli('invoke', 'urgent', sample('input'), '--expected', id).result.total, 3);
 });
@@ -246,9 +258,14 @@ test('local LLM generation, redaction, consent, model pin and render without rec
   assert.deepEqual(calls[0].body.messages, preview.messages);
   assert.doesNotMatch(JSON.stringify(doc), /test-only/);
   await assert.rejects(cli('trial', doc.id));
-  const trial = await cli('trial', doc.id, '--send');
-  assert.equal(trial.result, 'Встреча редакции\nВыбрали макет.');
-  await cli('publish', doc.id, '--approve', trial.approval);
+  const suite = join(dir,'checks.json');
+  const spec = JSON.parse(read('examples/agents/meeting-checks.json'));
+  spec.cases[0].text.any = ['Выбрали','выбрали'];
+  writeFileSync(suite, JSON.stringify(spec));
+  const trial = await cli('verify', doc.id, suite, '--send');
+  assert.equal(trial.cases[0].actual, 'Встреча редакции\nВыбрали макет.');
+  await assert.rejects(cli('publish', doc.id, '--approve', trial.approval));
+  await cli('publish', doc.id, '--approve', trial.approval, '--review');
   const input = join(dir, 'input.json');
   writeFileSync(input, JSON.stringify({ title: '{{summary}}', notes: 'password=example' }));
   const invoke = () => cli('invoke', 'minutes', input, '--send');
@@ -345,7 +362,16 @@ test('a late model response cannot supersede a newer trial', { timeout: 15000 },
   const { answers, cli, http } = await generationFixture(t);
   const { id } = await cli('generate', 'minutes', 'examples/agents/meeting-session.json',
     '--response', 'examples/agents/meeting-plan.json');
-  const trial = () => cli('trial', id, '--send');
+  const suite = join(home(t),'checks.json');
+  writeFileSync(suite, JSON.stringify({ cases: [{inputs:{title:'Title',notes:'Notes'},
+    text:{all:['Title'],any:['First','Late','Latest'],review:false}}]}));
+  const trial = async () => {
+    try { return await cli('verify', id, suite, '--send'); }
+    catch (e: any) {
+      if(e.code !== 2) throw e;
+      return JSON.parse(e.stdout);
+    }
+  };
   const publish = approval => cli('publish', id, '--approve', approval);
   answers.push('First');
   const first = await trial();
@@ -359,12 +385,12 @@ test('a late model response cannot supersede a newer trial', { timeout: 15000 },
     assert.equal((await cli('agents', id)).trials[0].status, 'pending');
     await assert.rejects(publish(first.approval), /последнего пробного запуска/);
     latest = await trial();
-    assert.match(latest.result, /Latest/);
+    assert.match(latest.cases[0].actual, /Latest/);
   } finally {
     release('Late');
   }
   const late = await slow;
-  assert.match(late.result, /Late/);
+  assert.match(late.cases[0].actual, /Late/);
   assert.ok(!late.approval);
   const plan = await cli('agents', id);
   assert.deepEqual(plan.trials.map(a => a.run), [latest.run, late.run, first.run]);
@@ -533,7 +559,7 @@ test('native CLI profiles repair through stdin and export approved versions as p
     const out = join(dir, client);
     const exportArgs = ['export', draft.id, '--client', client, '--out', out];
     assert.throws(() => cli(...exportArgs), /активную версию/);
-    const run = cli('trial', draft.id);
+    const run = cli('verify', draft.id, sample('checks'));
     cli('publish', draft.id, '--approve', run.approval);
     if (client === 'code') assert.throws(() => cli(...exportArgs, '--mode', 'team'), /Agent Teams/);
     const mode = client === 'code' ? 'agent' : 'team';
@@ -577,7 +603,7 @@ test('native CLI profiles repair through stdin and export approved versions as p
 test('Teams require an explicit capability and do not change standalone reviewers', (t) => {
   const { dir, cli, profiles, save } = native(t);
   const { id } = cli('generate', 'daily', sample('session'), '--response', sample('plan'));
-  cli('publish', id, '--approve', cli('trial', id).approval);
+  cli('publish', id, '--approve', cli('verify', id, sample('checks')).approval);
   const out = join(dir, 'project');
   const args = ['export', id, '--client', 'work', '--out', out, '--mode'];
   profiles.clients.work.teams = false;
@@ -587,4 +613,115 @@ test('Teams require an explicit capability and do not change standalone reviewer
   const role = read(join(out, '.qwen/agents/daily-reviewer.md'));
   assert.match(role, /^tools: \[\]$/m);
   assert.doesNotMatch(role + read(join(out, '.qwen/skills/fabric-daily/SKILL.md')), /team_create|task_update|send_message/);
+});
+
+test('release requires a full independent suite, including failures and subsequent trials', async t => {
+  const {request} = await start(t);
+  const source = { name:'urgent', session:read(sample('session')) };
+  const { fingerprint } = await request('api/agents/preview',source);
+  const { id, plan } = await request('api/agents/draft',{...source,fingerprint,response:read(sample('plan'))});
+  const path = 'api/agents/' + id;
+  assert.equal((await request(path + '/trial', {})).approval, undefined);
+  const first = await request(path + '/verify',checks());
+  assert.equal(first.passed,true);
+  const bad = checks();
+  bad.suite.cases[1].expected.total = 1;
+  const failed = await request(path + '/verify',bad);
+  assert.equal(failed.cases[0].passed,true);
+  assert.deepEqual(failed.cases[1].differences, [{path:'/total', kind:'different'}]);
+  assert.equal(failed.cases[1].expected.total,1);
+  assert.equal(failed.cases[1].actual.total,0);
+  assert.equal(failed.approval,undefined);
+  await request(path + '/publish',{approval:first.approval},409);
+  const one = checks().suite.cases[0];
+  for (const cases of [[],[one,one],[{inputs:plan.example,expected:1}],
+      [{inputs:one.inputs}], [{...one,optional:true}], [{...one,expected:'password=hidden'}],
+      [{inputs:one.inputs,text:{all:[],any:[],review:false}}],Array(11).fill(one)]) {
+    await request(path + '/verify',{suite:{cases}},400);
+  }
+  const last = await request(path + '/verify',checks());
+  await request(path+'/trial',{inputs:one.inputs});
+  await request(path+'/publish',{approval:last.approval},409);
+  const info = await request(path);
+  assert.equal(info.active,false);
+  assert.doesNotMatch(JSON.stringify(info),/hidden|North|South|West/);
+});
+
+test('rollback requires current checks, an activated target and the observed revision', async t => {
+  const {request} = await start(t);
+  const draft = async (label:string) => {
+    const source = {name:'urgent',session:read(sample('session'))};
+    const {fingerprint} = await request('api/agents/preview',source);
+    const {id} = await request('api/agents/draft',{...source,fingerprint,response:read(sample('plan')).replace('Срочные',label)});
+    return 'api/agents/' + id;
+  };
+  const publish = async (path:string) => {
+    const {approval} = await request(path+'/verify',checks());
+    await request(path+'/publish',{approval});
+    return approval;
+  };
+  const orphan = await draft('Unused');
+  const first = await draft('First');
+  const old = await publish(first);
+  const second = await draft('Second');
+  await publish(second);
+  const rollback = (path:string,approval:string,base:number,status=409) =>
+    request(path+'/rollback',{approval,base},status);
+  await rollback(first,old,2);
+  await rollback(orphan,(await request(orphan+'/verify',checks())).approval,2);
+  const subset = checks();
+  subset.suite.cases.pop();
+  await rollback(first,(await request(first+'/verify',subset)).approval,2);
+  const {approval} = await request(first+'/verify',checks());
+  await rollback(first,approval,1);
+  assert.equal((await request(second)).active,true);
+  assert.equal((await rollback(first,approval,2,200)).revision,3);
+  await rollback(first,approval,2);
+  const history = (await request(first)).history;
+  assert.deepEqual(history.map((h:any)=>[h.revision,h.rollback]),[[3,true],[2,false],[1,false]]);
+  assert.equal(history[0].id,history[2].id);
+  await request('api/agents/invoke',{name:'urgent',expected:history[1].id,inputs:checks().suite.cases[0].inputs},409);
+});
+
+test('repair gets no held-out values and checks the new immutable candidate from scratch', async t => {
+  const {calls,answers,cli,send} = await generationFixture(t);
+  const correct = read(sample('plan'));
+  answers.push(correct.replace('"high"','"low"'),correct);
+  const {id} = await send();
+  const args = ['verify',id,sample('checks'),'--repairs'];
+  await assert.rejects(cli(...args,'3','--send'));
+  await assert.rejects(cli(...args,'1'));
+  assert.equal(calls.length,1);
+  const report = await cli(...args,'1','--send');
+  assert.equal(calls.length,2);
+  assert.doesNotMatch(JSON.stringify(calls[1]),/North|South|West|Бери на вход/);
+  assert.equal(report.previous.length,1);
+  assert.equal(report.previous[0].id,id);
+  assert.equal(report.previous[0].passed,false);
+  assert.equal(report.previous[0].suite,report.suite);
+  assert.equal(report.passed,true);
+  assert.equal(report.cases.length,2);
+  assert.notEqual(report.id,id);
+  assert.equal((await cli('agents',id)).plan.steps[0].value,'low');
+  assert.equal((await cli('agents',report.id)).parent,id);
+  await assert.rejects(cli('publish',id,'--approve',report.approval));
+  await cli('publish',report.id,'--approve',report.approval);
+});
+
+test('repair budget stops a wrong candidate and blocks an added model step', async t => {
+  const {calls,answers,cli,send} = await generationFixture(t);
+  const plan = JSON.parse(read(sample('plan')));
+  plan.steps[0].value='low';
+  answers.push(JSON.stringify(plan));
+  const {id} = await send();
+  plan.steps[0].value='medium';
+  answers.push(JSON.stringify(plan));
+  const verify = () => cli('verify',id,sample('checks'),'--repairs','1','--send');
+  await assert.rejects(verify(), (e:any) => e.code === 2 && JSON.parse(e.stdout).previous.length === 1);
+  plan.steps.push({op:'llm',id:'extra',returns:'text',sources:['summary'],instruction:'Explain',evidence:[1]});
+  plan.output='extra';
+  answers.push(JSON.stringify(plan));
+  await assert.rejects(verify(), (e:any) => e.code === 2 && /права модели/.test(JSON.parse(e.stdout).repair_error));
+  assert.equal(calls.length,3);
+  assert.equal((await cli('agents')).length,2);
 });

@@ -605,7 +605,7 @@ fn templates_are_bounded_and_do_not_rescan() -> Result<()> {
     Ok(())
 }
 #[test]
-fn legacy_trial_approval_expires_when_a_new_attempt_starts() -> Result<()> {
+fn legacy_trial_needs_independent_checks_and_interruptions_revoke_them() -> Result<()> {
     let (dir, f) = fixture();
     let mut b = json!({"name":"urgent","session":TICKETS,"response":PLAN});
     b["fingerprint"] = catalog::handle(&f, "preview", "", &b)?["fingerprint"].clone();
@@ -619,7 +619,9 @@ fn legacy_trial_approval_expires_when_a_new_attempt_starts() -> Result<()> {
     let plan = catalog::handle(&f, "show", id, &V::Null)?;
     assert_eq!(plan["runs"][0]["id"], first["run"]);
     assert_eq!(plan["trials"], json!([]));
-    catalog::handle(&f, "publish", id, &first)?;
+    let legacy = json!({"approval":hash(&json!([first["run"],id,1,plan["runs"][0]["input_hash"],plan["runs"][0]["result_hash"]]))});
+    assert!(catalog::handle(&f, "publish", id, &legacy).is_err());
+    let first = catalog::handle(&f, "verify", id, &ticket_checks())?;
 
     // Simulate interruption immediately after admission, before a result.
     f.db()?.execute(
@@ -628,8 +630,49 @@ fn legacy_trial_approval_expires_when_a_new_attempt_starts() -> Result<()> {
     )?;
     let f = Factory::open(dir.path().into())?;
     assert!(catalog::handle(&f, "publish", id, &first).is_err());
-    let next = catalog::handle(&f, "trial", id, &V::Null)?;
+    let next = catalog::handle(&f, "verify", id, &ticket_checks())?;
     assert_eq!(catalog::handle(&f, "publish", id, &next)?["revision"], 1);
+    Ok(())
+}
+#[test]
+fn migrated_head_can_be_restored_only_after_fresh_checks() -> Result<()> {
+    let (dir, f) = fixture();
+    let mut b = json!({"name":"urgent","session":TICKETS,"response":PLAN});
+    b["fingerprint"] = catalog::handle(&f, "preview", "", &b)?["fingerprint"].clone();
+    let original = catalog::handle(&f, "draft", "", &b)?;
+    let id = text(&original["id"])?;
+    let db = f.db()?;
+    db.execute_batch(
+        "DROP TABLE agent_checks; DROP TABLE agent_activations; PRAGMA user_version=0;",
+    )?;
+    db.execute("INSERT INTO agent_heads VALUES ('urgent',4,?)", [id])?;
+    let f = Factory::open(dir.path().into())?;
+    let call = |action: &str, pid: &str, body: &V| catalog::handle(&f, action, pid, body);
+    let history = call("show", id, &V::Null)?;
+    assert_eq!(history["history"][0]["revision"], 4);
+    assert_eq!(history["history"][0]["suite"], V::Null);
+    b["fingerprint"] = call("preview", "", &b)?["fingerprint"].clone();
+    let new = call("draft", "", &b)?;
+    let next = text(&new["id"])?;
+    let proof = call("verify", next, &ticket_checks())?;
+    assert_eq!(call("publish", next, &proof)?["revision"], 5);
+    assert!(
+        call(
+            "rollback",
+            id,
+            &json!({"base":5,"approval":proof["approval"]})
+        )
+        .is_err()
+    );
+    let fresh = call("verify", id, &ticket_checks())?;
+    assert_eq!(
+        call(
+            "rollback",
+            id,
+            &json!({"base":5,"approval":fresh["approval"]})
+        )?["revision"],
+        6
+    );
     Ok(())
 }
 #[test]
@@ -643,8 +686,8 @@ fn plan_integrity_and_concurrent_drafts() -> Result<()> {
     let other = call("draft", "", &b)?;
     let id = text(&a["id"])?;
     let old = text(&other["id"])?;
-    let first = call("trial", id, &V::Null)?;
-    let second = call("trial", old, &V::Null)?;
+    let first = call("verify", id, &ticket_checks())?;
+    let second = call("verify", old, &ticket_checks())?;
     call("publish", id, &first)?;
     assert!(call("publish", old, &second).is_err());
     f.db()?.execute(
@@ -706,4 +749,8 @@ fn migrate_does_not_consume_inflight_work() -> Result<()> {
     assert!(f.worker().is_err());
     assert_eq!(engine::load(&f.db()?, &id)?["status"], "queued");
     Ok(())
+}
+
+fn ticket_checks() -> V {
+    json!({"suite":parse(include_str!("../examples/agents/tickets-checks.json")).unwrap()})
 }

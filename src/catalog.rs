@@ -133,15 +133,28 @@ fn show(db: &Connection, id: &str) -> Result<V> {
     d["active"] = (active == id).into();
     d["runs"] = runs.into();
     let mut stmt = db.prepare(
-        "SELECT id,started,status,run_id FROM agent_trials WHERE plan_id=? ORDER BY id DESC LIMIT 10",
+        "SELECT t.id,started,status,run_id,suite_hash,case_count,failures
+         FROM agent_trials t LEFT JOIN agent_checks ON attempt=t.id
+         WHERE plan_id=? ORDER BY t.id DESC LIMIT 10",
     )?;
     let trials = stmt.query_map([id], |r| {
         Ok(json!({
             "id": r.get::<_, i64>(0)?, "started": r.get::<_, String>(1)?,
-            "status": r.get::<_, String>(2)?, "run": r.get::<_, Option<i64>>(3)?
+            "status": r.get::<_, String>(2)?, "run": r.get::<_, Option<i64>>(3)?,
+            "suite":r.get::<_,Option<String>>(4)?, "cases":r.get::<_,Option<i64>>(5)?,
+            "failures":r.get::<_,Option<i64>>(6)?
         }))
     })?;
     d["trials"] = trials.collect::<rusqlite::Result<Vec<_>>>()?.into();
+    let mut stmt = db.prepare(
+        "SELECT revision,plan_id,created,rollback,suite_hash
+      FROM agent_activations LEFT JOIN agent_checks USING(attempt) WHERE name=? ORDER BY revision DESC",
+    )?;
+    let history=stmt.query_map([name(&d)?],|r|Ok(json!({
+        "revision":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,"created":r.get::<_,Option<String>>(2)?,
+        "rollback":r.get::<_,bool>(3)?,"suite":r.get::<_,Option<String>>(4)?
+    })))?;
+    d["history"] = history.collect::<rusqlite::Result<Vec<_>>>()?.into();
     Ok(d)
 }
 fn listing(db: &Connection) -> Result<V> {
@@ -164,111 +177,264 @@ fn check_model(d: &V) -> Result<()> {
     }
     Ok(())
 }
-fn execute(db: &Connection, id: &str, b: &V, trial: bool) -> Result<V> {
-    if !trial {
-        let (rev, active) = head(db, name(b)?)?;
-        if active.is_empty() {
-            return Err(absent("У агента нет активной версии"));
-        }
-        if !b["expected"].is_null() && b["expected"] != active {
-            return Err(conflict("Активная версия изменилась"));
-        }
-        let d = load(db, &active)?;
-        let mut out = run(db, &active, &d, b, None)?;
-        out["revision"] = rev.into();
-        return Ok(out);
-    }
-
-    // Commit admission before validation or model I/O. A process crash leaves
-    // this attempt pending, so a previous approval cannot become valid again.
-    let d = load(db, id)?;
-    db.execute(
-        "INSERT INTO agent_trials(plan_id,started,status) VALUES(?,?,'pending')",
-        params![id, now()],
-    )?;
-    let attempt = db.last_insert_rowid();
-    let result = run(db, id, &d, b, Some(attempt));
-    if result.is_err() {
-        db.execute(
-            "UPDATE agent_trials SET status='failed' WHERE id=? AND status='pending'",
-            [attempt],
-        )?;
-    }
-    result
-}
-fn run(db: &Connection, id: &str, d: &V, b: &V, attempt: Option<i64>) -> Result<V> {
-    let plan = &d["plan"];
-    let calls = plan::validate(plan, &d["source"]["turns"])?;
+fn ready(d: &V, b: &V) -> Result<()> {
+    let calls = plan::validate(&d["plan"], &d["source"]["turns"])?;
     ensure!(
         !calls || (b["send"] == true && !d["runtime"].is_null()),
         "Подтвердите отправку данных провайдеру"
     );
-    check_model(d)?;
-    let trial = attempt.is_some();
-    let inputs = if trial && b["inputs"].is_null() {
-        &plan["example"]
+    check_model(d)
+}
+
+fn begin(db: &Connection, id: &str) -> Result<i64> {
+    db.execute(
+        "INSERT INTO agent_trials(plan_id,started,status) VALUES(?,?,'pending')",
+        params![id, now()],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+fn complete(db: &Connection, attempt: i64, run: Option<i64>) -> Result<()> {
+    let status = if run.is_some() { "succeeded" } else { "failed" };
+    ensure!(
+        db.execute(
+            "UPDATE agent_trials SET status=?,run_id=? WHERE id=? AND status='pending'",
+            params![status, run, attempt]
+        )? == 1,
+        "Проба уже завершена"
+    );
+    Ok(())
+}
+fn record(
+    db: &Connection,
+    id: &str,
+    trial: bool,
+    input: &V,
+    result: &V,
+    elapsed: i64,
+) -> Result<i64> {
+    db.execute("INSERT INTO agent_runs(plan_id,trial,input_hash,result_hash,created,elapsed_ms) VALUES(?,?,?,?,?,?)",
+        params![id,trial,hash(input),hash(result),now(),elapsed])?;
+    Ok(db.last_insert_rowid())
+}
+
+fn execute(db: &Connection, id: &str, b: &V, trial: bool) -> Result<V> {
+    let (rev, active) = if trial {
+        (0, id.to_owned())
     } else {
-        &b["inputs"]
+        head(db, name(b)?)?
     };
-    let start = std::time::Instant::now();
-    let mut out = plan::execute(plan, inputs, &d["runtime"])?;
-    let elapsed = start.elapsed().as_millis() as i64;
-    let (ih, rh) = (hash(inputs), hash(&out["result"]));
-    let tx = engine::transaction(db)?;
-    tx.execute("INSERT INTO agent_runs(plan_id,trial,input_hash,result_hash,created,elapsed_ms) VALUES(?,?,?,?,?,?)",params![id,trial,ih,rh,now(),elapsed])?;
-    let rid = tx.last_insert_rowid();
-    if let Some(attempt) = attempt {
-        ensure!(tx.execute(
-            "UPDATE agent_trials SET status='succeeded',run_id=? WHERE id=? AND status='pending'",
-            params![rid, attempt],
-        )? == 1, "Не найдена начатая проба");
-        let latest: i64 = tx.query_row(
-            "SELECT MAX(id) FROM agent_trials WHERE plan_id=?",
-            [id],
-            |row| row.get(0),
-        )?;
-        if latest == attempt {
-            out["approval"] = hash(&json!([rid, id, 1, ih, rh])).into();
+    if active.is_empty() {
+        return Err(absent("У агента нет активной версии"));
+    }
+    if !trial && !b["expected"].is_null() && b["expected"] != active {
+        return Err(conflict("Активная версия изменилась"));
+    }
+    let d = load(db, &active)?;
+    let attempt = trial.then(|| begin(db, id)).transpose()?;
+    let result = (|| {
+        ready(&d, b)?;
+        let inputs = if trial && b["inputs"].is_null() {
+            &d["plan"]["example"]
+        } else {
+            &b["inputs"]
+        };
+        let start = std::time::Instant::now();
+        let mut out = plan::execute(&d["plan"], inputs, &d["runtime"])?;
+        let elapsed = start.elapsed().as_millis() as i64;
+        let tx = engine::transaction(db)?;
+        let run = record(&tx, &active, trial, inputs, &out["result"], elapsed)?;
+        if let Some(a) = attempt {
+            complete(&tx, a, Some(run))?;
+        } else {
+            out["revision"] = rev.into();
         }
+        tx.commit()?;
+        out["id"] = json!(active);
+        out["run"] = run.into();
+        out["elapsed_ms"] = elapsed.into();
+        Ok(out)
+    })();
+    if result.is_err()
+        && let Some(a) = attempt
+    {
+        complete(db, a, None)?;
+    }
+    result
+}
+
+fn latest(db: &Connection, id: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT COALESCE(MAX(id),0) FROM agent_trials WHERE plan_id=?",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+// Only a full, successful check at the current tip of the trial log can authorize release.
+fn proof(db: &Connection, id: &str) -> Result<V> {
+    let attempt = latest(db, id)?;
+    let row = db
+        .query_row(
+            "SELECT c.base,c.suite_hash,c.report_hash,c.review,t.run_id
+        FROM agent_checks c JOIN agent_trials t ON t.id=c.attempt
+        JOIN agent_runs r ON r.id=t.run_id AND r.plan_id=t.plan_id
+        WHERE c.attempt=? AND t.status='succeeded' AND c.failures=0 AND c.case_count>0
+        AND r.input_hash=c.suite_hash AND r.result_hash=c.report_hash AND r.trial=1",
+            [attempt],
+            |r| {
+                Ok(
+                    json!({"base":r.get::<_,i64>(0)?,"suite":r.get::<_,String>(1)?,
+            "report":r.get::<_,String>(2)?,"review":r.get::<_,bool>(3)?,"run":r.get::<_,i64>(4)?,
+            "id":id,"attempt":attempt}),
+                )
+            },
+        )
+        .optional()?;
+    row.ok_or_else(|| {
+        conflict("Нужен успешный результат последнего пробного запуска с независимыми проверками")
+    })
+}
+
+fn verify_once(db: &Connection, id: &str, d: &V, b: &V, attempt: i64) -> Result<V> {
+    let suite = &b["suite"];
+    ready(d, b)?;
+    checks::validate(&d["plan"], suite)?;
+    let base = head(db, name(d)?)?.0;
+    let start = std::time::Instant::now();
+    let mut report = checks::evaluate(d, suite)?;
+    let elapsed = start.elapsed().as_millis() as i64;
+    let tx = engine::transaction(db)?;
+    let passed = report["passed"] == true;
+    let run = passed
+        .then(|| record(&tx, id, true, suite, &report, elapsed))
+        .transpose()?;
+    complete(&tx, attempt, run)?;
+    tx.execute(
+        "INSERT INTO agent_checks(attempt,base,suite_hash,report_hash,case_count,failures,review)
+         VALUES(?,?,?,?,?,?,?)",
+        params![
+            attempt,
+            base,
+            hash(suite),
+            hash(&report),
+            list(&report["cases"])?.len(),
+            report["failures"].as_i64(),
+            report["review"].as_bool()
+        ],
+    )?;
+    let current = latest(&tx, id)? == attempt && head(&tx, name(d)?)?.0 == base;
+    if current && passed {
+        report["approval"] = hash(&proof(&tx, id)?).into();
     }
     tx.commit()?;
-    out["id"] = id.into();
-    out["run"] = rid.into();
-    out["elapsed_ms"] = elapsed.into();
-    Ok(out)
+    report["id"] = json!(id);
+    report["suite"] = hash(suite).into();
+    report["run"] = json!(run);
+    report["elapsed_ms"] = elapsed.into();
+    report["current"] = current.into();
+    Ok(report)
 }
-fn publish(db: &Connection, id: &str, b: &V) -> Result<V> {
+
+fn verify(db: &Connection, id: &str, b: &V) -> Result<V> {
+    let mut doc = load(db, id)?;
+    let mut pid = id.to_owned();
+    let mut previous = Vec::new();
+    let mut attempt = begin(db, id)?;
+    let budget = b.get("repairs").map_or(Some(0), V::as_u64);
+    if !matches!(budget, Some(0..=2))
+        || (budget != Some(0) && (b["send"] != true || !doc["generator"].is_object()))
+    {
+        complete(db, attempt, None)?;
+        bail!("Для исправлений нужен сгенерированный план, согласие на отправку и лимит 0–2");
+    }
+    loop {
+        let mut report = match verify_once(db, &pid, &doc, b, attempt) {
+            Ok(r) => r,
+            Err(e) => {
+                complete(db, attempt, None)?;
+                return Err(e);
+            }
+        };
+        if report["passed"] == true
+            || report["current"] != true
+            || previous.len() as u64 >= budget.unwrap()
+        {
+            report["previous"] = previous.into();
+            return Ok(report);
+        }
+        // Never mutate the reviewed plan or substitute a new suite during correction.
+        let candidate = (|| -> Result<(String, i64)> {
+            ensure!(
+                head(db, name(&doc)?)?.0 == doc["base"],
+                "Можно исправлять только актуальный черновик"
+            );
+            let fixed = checks::repair(&doc, &report)?;
+            checks::validate(&fixed, &b["suite"])?;
+            doc["plan"] = fixed;
+            doc["parent"] = json!(pid);
+            doc["repair_of"] = json!(attempt);
+            let next = hash(&doc);
+            let tx = engine::transaction(db)?;
+            ensure!(
+                latest(&tx, &pid)? == attempt && head(&tx, name(&doc)?)?.0 == doc["base"],
+                "Проверка устарела"
+            );
+            tx.execute(
+                "INSERT INTO agent_plans VALUES (?,?,?,?)",
+                params![next, name(&doc)?, serde_json::to_vec(&doc)?, now()],
+            )?;
+            let a = begin(&tx, &next)?;
+            tx.commit()?;
+            Ok((next, a))
+        })();
+        match candidate {
+            Ok(next) => {
+                previous.push(report);
+                (pid, attempt) = next;
+            }
+            Err(e) => {
+                report["repair_error"] = e.to_string().into();
+                report["previous"] = previous.into();
+                return Ok(report);
+            }
+        }
+    }
+}
+
+fn activate(db: &Connection, id: &str, b: &V, rollback: bool) -> Result<V> {
     let tx = engine::transaction(db)?;
     let doc = load(&tx, id)?;
     let name = name(&doc)?;
     let (mut rev, active) = head(&tx, name)?;
-    // Only plans with no recorded attempts can use a pre-upgrade trial.
-    // A pending or failed attempt has a NULL run_id and authorizes nothing.
-    let approval = tx
-        .query_row(
-            "SELECT id,input_hash,result_hash FROM agent_runs
-         WHERE plan_id=?1 AND trial=1 AND (
-           NOT EXISTS (SELECT 1 FROM agent_trials WHERE plan_id=?1)
-           OR id=(SELECT run_id FROM agent_trials WHERE plan_id=?1 ORDER BY id DESC LIMIT 1)
-         ) ORDER BY id DESC LIMIT 1",
-            [id],
-            |r| {
-                let trial: i64 = r.get(0)?;
-                let input: String = r.get(1)?;
-                let result: String = r.get(2)?;
-                Ok(hash(&json!([trial, id, 1, input, result])))
-            },
-        )
-        .optional()?;
-    if approval.is_none() || approval.as_deref() != b["approval"].as_str() {
-        return Err(conflict("Проверьте результат последнего пробного запуска"));
+    let checked = proof(&tx, id)?;
+    if b["approval"] != hash(&checked) || (checked["review"] == true && b["review"] != true) {
+        return Err(conflict(
+            "Подтвердите актуальный результат проверки и ручную оценку текста",
+        ));
+    }
+    if rollback {
+        if b["base"] != rev || active == id || checked["base"] != rev {
+            return Err(conflict("Активная версия изменилась"));
+        }
+        let allowed=tx.prepare("SELECT 1 FROM agent_activations a JOIN agent_checks c USING(attempt)
+            WHERE a.name=?1 AND revision=?2 AND a.plan_id=?3 AND c.suite_hash=?4
+            AND EXISTS(SELECT 1 FROM agent_activations WHERE name=?1 AND plan_id=?5 AND revision<?2)")?
+            .exists(params![name,rev,active,text(&checked["suite"])?,id])?;
+        if !allowed
+            || checks::inputs(&load(&tx, &active)?["plan"])? != checks::inputs(&doc["plan"])?
+        {
+            return Err(conflict(
+                "Для отката нужна ранее активная версия, совместимые входы и контрольный набор текущего выпуска",
+            ));
+        }
+    } else if active != id && (doc["base"] != rev || checked["base"] != rev) {
+        return Err(conflict("Черновик устарел"));
     }
     if active != id {
-        if doc["base"] != rev {
-            return Err(conflict("Черновик устарел"));
-        }
         check_model(&doc)?;
         rev += 1;
+        tx.execute("INSERT INTO agent_activations(name,revision,plan_id,attempt,created,rollback) VALUES(?,?,?,?,?,?)",
+            params![name,rev,id,checked["attempt"].as_i64(),now(),rollback])?;
         tx.execute(
             "INSERT OR REPLACE INTO agent_heads VALUES(?,?,?)",
             params![name, rev, id],
@@ -277,6 +443,7 @@ fn publish(db: &Connection, id: &str, b: &V) -> Result<V> {
     tx.commit()?;
     Ok(json!({"id":id,"name":name,"revision":rev}))
 }
+
 pub fn handle(f: &Factory, action: &str, id: &str, b: &V) -> Result<V> {
     let db = f.db()?;
     match action {
@@ -284,7 +451,8 @@ pub fn handle(f: &Factory, action: &str, id: &str, b: &V) -> Result<V> {
         "show" => show(&db, id),
         "preview" => preview(&db, b),
         "draft" => draft(&db, b),
-        "publish" => publish(&db, id, b),
+        "publish" | "rollback" => activate(&db, id, b, action == "rollback"),
+        "verify" => verify(&db, id, b),
         "invoke" | "trial" => execute(&db, id, b, action == "trial"),
         _ => Err(absent("Команда не найдена")),
     }

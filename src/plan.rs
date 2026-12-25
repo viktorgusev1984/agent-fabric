@@ -2,7 +2,7 @@ use super::*;
 const MAX: usize = 128 * 1024;
 const SLOT: &str = r"\{\{([a-z][a-z0-9_]{0,47})\}\}";
 
-fn bounded(data: &V, max: usize) -> Result<()> {
+pub fn bounded(data: &V, max: usize) -> Result<()> {
     fn depth(v: &V, n: usize) -> bool {
         n <= 16
             && match v {
@@ -17,7 +17,7 @@ fn bounded(data: &V, max: usize) -> Result<()> {
     );
     Ok(())
 }
-fn check_inputs(plan: &V, data: &V) -> Result<()> {
+pub fn check_inputs(plan: &V, data: &V) -> Result<()> {
     bounded(data, MAX)?;
     let inputs = list(&plan["inputs"])?;
     ensure!(

@@ -67,6 +67,7 @@ mod releases;
 mod workbook;
 use engine::Factory;
 mod catalog;
+mod checks;
 mod cli;
 mod generation;
 mod gitlab;

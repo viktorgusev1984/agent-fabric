@@ -1,0 +1,20 @@
+{
+  "cases": [
+    {
+      "inputs": {
+        "tickets": [
+          {"team":"North","priority":"high"},
+          {"team":"North","priority":"low"},
+          {"team":"South","priority":"high"},
+          {"team":"West","priority":"low"},
+          {"team":"North","priority":"high"}
+        ]
+      },
+      "expected": {"by_team":{"North":2,"South":1},"total":3}
+    },
+    {
+      "inputs": {"tickets":[{"team":"West","priority":"low"}]},
+      "expected": {"by_team":{},"total":0}
+    }
+  ]
+}

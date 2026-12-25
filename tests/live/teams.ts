@@ -37,7 +37,7 @@ test('native team with two independent reviews and direct model access', async t
     ['--home', join(home, 'catalog'), ...args], { encoding: 'utf8', stdio: 'pipe' }));
   const sample = (name: string) => 'examples/agents/tickets-' + name + '.json';
   const { id } = cli('generate', 'urgent', sample('session'), '--response', sample('plan'));
-  cli('publish', id, '--approve', cli('trial', id).approval);
+  cli('publish', id, '--approve', cli('verify', id, sample('checks')).approval);
   cli('export', id, '--mode', 'team', '--out', project, '--client', client);
   const profile = JSON.parse(read(file)).clients[client];
   assert.ok(profile.kind === 'qwen-code' && profile.teams);
