@@ -11,8 +11,15 @@ fn tools() -> V {
     json!([
  {"name":"agent_status","description":"Active weekly-report version and up to ten latest runs","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
  {"name":"start_report","description":"Run weekly-report with one example OR inline snapshot. Reuse event_key for retries.","inputSchema":start},
+ {"name":"goal_status","description":"Read goal outcome and budget, without inputs or decision credentials","inputSchema":id},
  {"name":"report_status","description":"Get progress and aggregate metrics","inputSchema":id},
  {"name":"retry_delivery","description":"Retry only unconfirmed local deliveries","inputSchema":id}])
+}
+pub(crate) fn report_status(f: &Factory, id: &str) -> Result<V> {
+    call(
+        f,
+        &json!({"name":"report_status","arguments":{"run_id":id}}),
+    )
 }
 fn call(f: &Factory, p: &V) -> Result<V> {
     let name = text(&p["name"])?;
@@ -39,6 +46,21 @@ fn call(f: &Factory, p: &V) -> Result<V> {
             return Ok(
                 json!({"version":state["active"],"exclude_bots":m["exclude_bots"],"recent":recent}),
             );
+        }
+        "goal_status" => {
+            return Ok(fields(
+                &goals::history(f, Some(text(&b["run_id"])?))?,
+                &[
+                    "id",
+                    "status",
+                    "code",
+                    "agent",
+                    "version",
+                    "spent",
+                    "deadline",
+                    "output_hash",
+                ],
+            ));
         }
         "start_report" => {
             let key = text(&b["event_key"])?;

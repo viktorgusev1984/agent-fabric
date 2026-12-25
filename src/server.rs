@@ -136,6 +136,8 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
         }
         ["api", "agents"] => catalog::handle(f, "list", "", &V::Null)?,
         ["api", "agents", "clients"] => harness::clients()?,
+        ["api", "agents", "goals"] => goals::history(f, None)?,
+        ["api", "agents", "goals", id] => goals::history(f, Some(id))?,
         ["api", "agents", id] => catalog::handle(f, "show", id, &V::Null)?,
         _ => return Err(absent("Страница не найдена")),
     };
@@ -156,6 +158,7 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "releases", _, "activate"] => "Base",
         ["api", "agents", "preview"] => "Preview",
         ["api", "agents", "draft"] => "Draft",
+        ["api", "agents", "goals"] => "Goal",
         ["api", "agents", "invoke"] => "Invoke",
         ["api", "agents", _, "trial"] => "Trial",
         ["api", "agents", _, "verify"] => "Verify",
@@ -184,6 +187,7 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
                 json!({"version":f.revise(b["base"].as_i64().unwrap(),&manifest,"Решение владельца")?}),
             )
         }
+        ["api", "agents", "goals"] => goals::start(f, b),
         ["api", "agents", action] => catalog::handle(f, action, "", b),
         ["api", "agents", id, action] => catalog::handle(f, action, id, b),
         _ => Err(absent("Команда не найдена")),

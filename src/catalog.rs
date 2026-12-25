@@ -8,7 +8,7 @@ fn name(b: &V) -> Result<&str> {
     );
     Ok(s)
 }
-fn head(db: &Connection, name: &str) -> Result<(i64, String)> {
+pub(crate) fn head(db: &Connection, name: &str) -> Result<(i64, String)> {
     Ok(db
         .query_row(
             "SELECT revision,plan_id FROM agent_heads WHERE name=?",
@@ -18,7 +18,7 @@ fn head(db: &Connection, name: &str) -> Result<(i64, String)> {
         .optional()?
         .unwrap_or_default())
 }
-fn load(db: &Connection, id: &str) -> Result<V> {
+pub(crate) fn load(db: &Connection, id: &str) -> Result<V> {
     let raw: Vec<u8> = db
         .query_row("SELECT doc FROM agent_plans WHERE id=?", [id], |r| r.get(0))
         .optional()?

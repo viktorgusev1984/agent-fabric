@@ -31,3 +31,8 @@ CREATE TABLE IF NOT EXISTS agent_trials (
   CHECK((status = 'succeeded') = (run_id IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS agent_trial_plan ON agent_trials(plan_id, id);
+
+-- Goal history stores decisions and digests, never source snapshots or prompts.
+CREATE TABLE IF NOT EXISTS goal_runs (
+  id TEXT PRIMARY KEY, status TEXT NOT NULL, doc BLOB NOT NULL
+);

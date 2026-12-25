@@ -26,6 +26,10 @@
     #comparisons section {border-left:3px solid #197443; padding-left:12px; min-width:0}
     #comparisons .failed {border-color:#b33434}
     #comparisons pre {margin:6px 0 12px}
+    #goals {grid-column:1/-1}
+    #goals section {display:grid; gap:12px; min-width:0}
+    #goalChoices, #recentGoals {display:flex; flex-wrap:wrap; gap:8px}
+    #goalLog {max-height:300px; overflow:auto}
     #steps {padding-left:22px}
     #steps li {padding:6px}
     @media(max-width:760px){.studio {grid-template-columns: minmax(0,1fr)} .studio aside {max-height:300px; overflow:auto!important}}
@@ -45,6 +49,23 @@
     </div>
     <div id="status" role="status"></div>
     <div class="studio">
+      <div class="card" id="goals">
+        <details>
+          <summary>Автономная цель и журнал решений</summary>
+          <section>
+            <p>Откройте активного агента для шаблона с его входами. Без выбранного агента доступен пример пустой недели. Сверьте права, эталон, адресатов и бюджет.</p>
+            <label>Профиль выбора в шаблоне<select id="goalClient"><option value="">Только правила и решения владельца</option></select></label>
+            <div class="row"><button id="goalTemplate">Заполнить шаблон</button><button id="goalHistory">Последние запуски</button></div>
+            <div id="recentGoals"></div>
+            <label>Цель и снимки данных в JSON<textarea id="goalSpec" rows="12"></textarea></label>
+            <label class="check"><input id="goalSend" type="checkbox">Разрешить передачу цели и описаний для выбора, а также данных шагов модели плана</label>
+            <div><button id="goalStart" class="primary">Выполнить цель</button></div>
+            <strong id="goalState" role="status"></strong>
+            <div id="goalLog"></div><div id="goalChoices"></div>
+            <pre id="goalResult" hidden></pre>
+          </section>
+        </details>
+      </div>
       <aside class="card"><h2>Версии агентов</h2><div id="versions"></div></aside>
       <section id="create" class="card">
         <h2>1. Выберите фрагмент сессии</h2>

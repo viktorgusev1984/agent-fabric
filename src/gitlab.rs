@@ -36,17 +36,26 @@ fn more(h: &HeaderMap, page: usize, size: usize) -> Result<bool> {
     }
     Ok(next.map_or(size >= 100, |s| !s.is_empty()))
 }
-struct Reader {
+type Guard<'a> = std::cell::RefCell<&'a mut dyn FnMut() -> Result<Duration>>;
+struct Reader<'a> {
+    guard: Option<Guard<'a>>,
     client: Client,
     token: String,
 }
-impl Reader {
+impl Reader<'_> {
     fn read(&self, url: &Url) -> Result<(HeaderMap, Vec<V>)> {
-        for attempt in 0..3 {
+        // Goal runs reserve each HTTP request and handle fallback themselves.
+        let retries = if self.guard.is_some() { 0 } else { 2 };
+        for attempt in 0..=retries {
+            let timeout = match &self.guard {
+                Some(guard) => guard.borrow_mut()()?.min(Duration::from_secs(20)),
+                None => Duration::from_secs(20),
+            };
             let mut wait = 1 << attempt;
             if let Ok(resp) = self
                 .client
                 .get(url.clone())
+                .timeout(timeout)
                 .header("PRIVATE-TOKEN", &self.token)
                 .header("Accept", "application/json")
                 .send()
@@ -61,7 +70,7 @@ impl Reader {
                     return Ok((headers, data));
                 }
                 ensure!(
-                    matches!(code, 408 | 429 | 500 | 502 | 503 | 504) && attempt < 2,
+                    matches!(code, 408 | 429 | 500 | 502 | 503 | 504) && attempt < retries,
                     "GitLab HTTP {code}"
                 );
                 if let Some(delay) = resp.headers().get("retry-after") {
@@ -73,7 +82,7 @@ impl Reader {
                     wait = wait.max(delay.parse()?);
                 }
             }
-            if attempt < 2 {
+            if attempt < retries {
                 std::thread::sleep(Duration::from_secs(wait))
             }
         }
@@ -164,8 +173,24 @@ pub fn fetch(base: &str, group: &str, period: &str, bots: Vec<u64>) -> Result<V>
     collect(&reader(token)?, &api, group, period, bots)
 }
 
-fn reader(token: String) -> Result<Reader> {
+pub fn fetch_guarded(
+    base: &str,
+    group: &str,
+    period: &str,
+    bots: Vec<u64>,
+    mut guard: impl FnMut() -> Result<Duration>,
+) -> Result<V> {
+    let api = endpoint(base, group)?;
+    let token = std::env::var("GITLAB_TOKEN").unwrap_or_default();
+    ensure!(re!("^[!-~]+$").is_match(&token), "Проверьте GITLAB_TOKEN");
+    let mut r = reader(token)?;
+    r.guard = Some(std::cell::RefCell::new(&mut guard));
+    collect(&r, &api, group, period, bots)
+}
+
+fn reader<'a>(token: String) -> Result<Reader<'a>> {
     let reader = Reader {
+        guard: None,
         token,
         client: Client::builder()
             .timeout(Duration::from_secs(20))
@@ -307,6 +332,16 @@ mod tests {
         });
         let result = collect(&reader, &api, "team/sub", "2026-W51", vec![88, 88]);
         Ok((result, server.join().unwrap()?))
+    }
+
+    #[test]
+    fn guarded_page_checks_permission_before_dispatch() -> Result<()> {
+        let mut guard = || -> Result<Duration> { bail!("revoked") };
+        let mut r = reader("test".into())?;
+        r.guard = Some(std::cell::RefCell::new(&mut guard));
+        let err = r.read(&Url::parse("http://127.0.0.1:1/")?).unwrap_err();
+        assert_eq!(err.to_string(), "revoked");
+        Ok(())
     }
 
     #[test]
