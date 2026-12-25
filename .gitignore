@@ -5,6 +5,7 @@ __pycache__/
 .env
 *.xlsx
 .DS_Store
+.idea/
 .fabric-*/
 .env.*
 !.env.example
