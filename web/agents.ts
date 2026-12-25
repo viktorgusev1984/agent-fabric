@@ -1,10 +1,11 @@
-import type { AgentSummary, Agent, DraftSource, Preview, Provider, Trial } from './types';
+import type { AgentSummary, Agent, DraftSource, Preview, Provider, Trial, CheckReport } from './types';
 const el = (id: string) => document.getElementById(id) as HTMLInputElement;
 const pretty = (data: unknown) => JSON.stringify(data, null, 2);
 const destination = (p: Provider) => (p.client ? p.client + " · " : "") + p.model + ' · ' + p.base;
 let source: DraftSource | null,
   current: Agent | null,
   approval: string | null | undefined,
+  rollback = false,
   busy = false;
 
 async function api<T>(path = '', data?: unknown): Promise<T> {
@@ -15,7 +16,7 @@ async function api<T>(path = '', data?: unknown): Promise<T> {
       : {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
+          body: typeof data === 'string' ? data : JSON.stringify(data),
         },
   );
   const result = await res.json();
@@ -56,8 +57,15 @@ function forgetPreview() {
   el('response').value = '';
 }
 
-function clearResult() {
+function clearChecks() {
   approval = null;
+  el('publish').hidden = el('manual').hidden = true;
+  el('reviewed').checked = false;
+  el('comparisons').replaceChildren();
+}
+
+function clearResult() {
+  clearChecks();
   el('publish').hidden = el('result').hidden = true;
   el('output').textContent = '';
   el('allow').checked = false;
@@ -115,8 +123,37 @@ async function openPlan(doc: Agent) {
     ? 'Разрешаю передачу данных шагов llm в ' + destination(runtime)
     : '';
   el('run').textContent = active ? 'Запустить v' + doc.revision : 'Пробный запуск';
+  rollback = !active && doc.history.some(row => row.id === doc.id);
+  el('verification').hidden = active || (!rollback && doc.revision !== doc.base);
+  el('verifyTitle').textContent = rollback ? 'Проверка перед откатом' : 'Проверка перед активацией';
+  el('verifyHelp').textContent = rollback
+    ? 'Загрузите контрольный набор текущего выпуска. После проверки можно вернуть этот план для будущих запусков.'
+    : 'Укажите от 1 до 10 новых примеров. Каждый обязателен. Для шагов модели разрешите передачу входов выше. Эталоны проверяются локально.';
+  el('publish').textContent = rollback ? 'Подтвердить откат с v' + doc.revision : 'Подтвердить результат и активировать версию';
+  el('suiteFile').value = el('suite').value = '';
+  el('repairs').value = '0';
+  el('repairAllow').checked = false;
+  el('repairConsent').hidden = true;
+  el('budget').hidden = rollback || doc.generator === 'harness';
+  if (doc.generator !== 'harness')
+    el('repairLabel').textContent = 'Разрешаю отправить план и типы ошибок в ' + destination(doc.generator) +
+      ' и повторить все проверки на исправленном плане.';
+  el('history').replaceChildren();
+  if (doc.history.length) {
+    const title = document.createElement('h3');
+    title.textContent = 'История активаций';
+    el('history').append(title);
+    for (const row of doc.history) {
+      const item = document.createElement('button');
+      item.textContent = 'v' + row.revision + (row.rollback ? ' · Откат' : '') + ' · ' + row.id.slice(0, 8)
+        + (row.created && row.suite ? ' · ' + row.created.slice(0, 10) + ' · Набор ' + row.suite.slice(0, 8)
+          : ' · До обновления');
+      item.onclick = () => action(async () => openPlan(await api('/' + row.id)));
+      el('history').append(item);
+    }
+  }
   await list();
-  if (!active && doc.revision !== doc.base)
+  if (!active && !rollback && doc.revision !== doc.base)
     return 'Версия устарела. Для активации подготовьте новый план.';
   if (!active && doc.trials[0]?.status === 'failed')
     return 'Последняя проба завершилась ошибкой. Для активации повторите пробный запуск.';
@@ -187,16 +224,84 @@ el('run').onclick = () =>
     el('result').hidden = false;
     el('timing').textContent = 'Результат · ' + r.elapsed_ms + ' мс';
     el('output').textContent = pretty(r.result);
-    approval = r.approval;
-    el('publish').hidden = active || current.revision !== current.base || !approval;
-    if (!active && !approval)
-      return 'Уже начата более новая проба. Этот результат нельзя использовать для активации.';
+    if (!active) return 'Пробный запуск завершён. Для выпуска проверьте независимые примеры.';
   });
+el('suiteFile').onchange = () => action(async () => {
+  clearChecks();
+  el('suite').value = '';
+  el('suite').value = await read('suiteFile');
+});
+el('suite').oninput = clearChecks;
+el('repairs').onchange = () => {
+  clearChecks();
+  el('repairConsent').hidden = el('repairs').value === '0';
+  el('repairAllow').checked = false;
+};
+
+function comparisons(report: CheckReport) {
+  for (const [i, attempt] of [...report.previous, report].entries()) {
+    const group = document.createElement('details');
+    group.open = attempt === report;
+    const label = document.createElement('summary');
+    label.textContent = 'Попытка ' + (i + 1) + ' · ' + (attempt.cases.length - attempt.failures)
+      + ' из ' + attempt.cases.length + ' пройдено';
+    group.append(label);
+    for (const [n, example] of attempt.cases.entries()) {
+      const row = document.createElement('section');
+      row.className = example.passed ? 'passed' : 'failed';
+      const title = document.createElement('h4');
+      title.textContent = 'Пример ' + (n + 1) + (example.passed ? ' · Совпадает' : ' · Есть расхождения');
+      row.append(title);
+      for (const [name, value] of [['Ожидалось', example.expected], ['Получено', example.actual],
+        ['Расхождения', example.differences]] as const) {
+        const heading = document.createElement('strong');
+        heading.textContent = name;
+        const pre = document.createElement('pre');
+        pre.textContent = pretty(value);
+        row.append(heading);
+        row.append(pre);
+      }
+      group.append(row);
+    }
+    el('comparisons').append(group);
+  }
+}
+
+el('verify').onclick = () => action(async () => {
+  if (!current) return;
+  clearChecks();
+  const repairs = Number(el('repairs').value);
+  if (repairs && !el('repairAllow').checked) throw new Error('Подтвердите отправку плана для исправления.');
+  if (current.runtime && !el('allow').checked) throw new Error('Подтвердите передачу контрольных входов модели.');
+  const suite = el('suite').value;
+  const send = !!repairs || !!current.runtime;
+  el('allow').checked = el('repairAllow').checked = false;
+  // Validate one JSON value, then preserve duplicate keys and number literals for the strict server parser.
+  JSON.parse(suite);
+  const report = await api<CheckReport>('/' + current.id + '/verify',
+    `{"suite":${suite},"repairs":${repairs},"send":${send}}`);
+  if (report.id !== current.id) {
+    await openPlan(await api('/' + report.id));
+    el('suite').value = suite;
+  }
+  comparisons(report);
+  if (!report.current) throw new Error('За время проверки началась другая проба или сменилась версия.');
+  if (!report.passed || !report.approval) throw new Error(report.repair_error || 'Есть расхождения. Выпуск заблокирован.');
+  if (rollback && report.suite !== current.history[0]?.suite)
+    throw new Error('Для отката загрузите набор активной версии.');
+  approval = report.approval;
+  el('manual').hidden = !report.review;
+  el('publish').hidden = false;
+  return report.previous.length ? 'Проверки пройдены. Изучите новый план перед активацией.' : 'Все проверки пройдены.';
+});
 el('publish').onclick = () =>
   action(async () => {
     if (!current || !approval) return;
-    const { id, name } = current;
-    const result = await api<{ revision: number }>('/' + id + '/publish', { approval }).catch(error => {
+    const { id, name, revision } = current;
+    const review = el('reviewed').checked;
+    if (!el('manual').hidden && !review) throw new Error('Подтвердите ручную проверку текста.');
+    const path = '/' + id + (rollback ? '/rollback' : '/publish');
+    const result = await api<{ revision: number }>(path, { approval, review, ...(rollback ? { base: revision } : {}) }).catch(error => {
       approval = null;
       el('publish').hidden = true;
       throw error;

@@ -21,6 +21,11 @@
     #status {position:sticky; top:0; z-index:1; background:#fff; margin:12px 0; border-radius:8px; box-shadow:0 2px 6px #15243b12}
     #status:not(:empty) {padding:12px}
     #review {display:grid; gap:14px; grid-template-columns:minmax(0,1fr)}
+    #verification, #comparisons, #history {display:grid; gap:12px; min-width:0}
+    #verification {border-top:1px solid var(--line); padding-top:18px}
+    #comparisons section {border-left:3px solid #197443; padding-left:12px; min-width:0}
+    #comparisons .failed {border-color:#b33434}
+    #comparisons pre {margin:6px 0 12px}
     #steps {padding-left:22px}
     #steps li {padding:6px}
     @media(max-width:760px){.studio {grid-template-columns: minmax(0,1fr)} .studio aside {max-height:300px; overflow:auto!important}}
@@ -77,7 +82,21 @@
           <button id="reset">Вернуть пример</button>
         </div>
         <div id="result" hidden><h3 id="timing"></h3><pre id="output"></pre></div>
-        <div><button id="publish" hidden>Подтвердить результат и активировать версию</button></div>
+        <section id="verification">
+          <h3 id="verifyTitle">Проверка перед активацией</h3>
+          <p id="verifyHelp"></p>
+          <label>Контрольный набор JSON<input type="file" id="suiteFile" accept=".json"></label>
+          <label>Независимые входы и ожидаемые результаты<textarea id="suite" rows="7" spellcheck="false" placeholder='{"cases":[{"inputs":{"values":[2,3]},"expected":5}]}'></textarea></label>
+          <label id="budget">Исправления плана при расхождении<select id="repairs">
+            <option value="0">Без исправлений</option><option value="1">До 1 запроса</option><option value="2">До 2 запросов</option>
+          </select></label>
+          <label id="repairConsent" class="check"><input id="repairAllow" type="checkbox"><span id="repairLabel"></span></label>
+          <div><button id="verify" class="primary">Проверить все примеры</button></div>
+          <div id="comparisons"></div>
+          <label id="manual" class="check" hidden><input id="reviewed" type="checkbox">Проверил текст и подтверждаю его содержание</label>
+          <div><button id="publish" hidden>Подтвердить результат и активировать версию</button></div>
+        </section>
+        <div id="history"></div>
       </section>
     </div>
   </main>

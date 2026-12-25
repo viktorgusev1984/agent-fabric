@@ -75,6 +75,7 @@ export interface AgentSummary {
   active: boolean;
 }
 export interface Agent extends Omit<AgentSummary, 'title'> {
+  history: { revision: number; id: string; created: string | null; rollback: boolean; suite: string | null }[];
   trials: { id: number; status: 'pending' | 'failed' | 'succeeded'; run: number | null; started: string }[];
   attempts?: number;
   base: number;
@@ -116,5 +117,16 @@ export interface Preview {
 export interface Trial {
   elapsed_ms: number;
   result: unknown;
+}
+export interface CheckReport {
+  id: string;
+  suite: string;
+  current: boolean;
+  passed: boolean;
+  failures: number;
+  review: boolean;
   approval?: string;
+  repair_error?: string;
+  cases: { passed: boolean; expected: unknown; actual: unknown; differences: unknown[] }[];
+  previous: Omit<CheckReport, 'previous'>[];
 }

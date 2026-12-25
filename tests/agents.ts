@@ -76,7 +76,18 @@ async function click(id) {
   assert.equal(dom.steps.children.length, 4);
   assert.equal(dom.messages.textContent, '');
   await click('run');
+  assert.equal(dom.publish.hidden, true);
+  dom.suite.value = file('checks').replace('"total":3', '"total":0,"total":3');
+  await dom.verify.onclick();
+  assert.equal(dom.status.className, 'danger');
+  assert.equal(dom.publish.hidden, true);
+  dom.suite.value = file('checks');
+  await click('verify');
   assert.equal(dom.publish.hidden, false);
+  assert.equal(dom.comparisons.children[0].children.length, 3);
+  dom.suite.oninput();
+  assert.equal(dom.publish.hidden, true);
+  await click('verify');
   // Another client starts a trial that fails after this tab received approval.
   const id = JSON.parse(dom.plan.textContent).id;
   const failed = await context.fetch('/api/agents/' + id + '/trial', {
@@ -92,13 +103,36 @@ async function click(id) {
   dom.inputs.value = file('input');
   dom.inputs.oninput();
   assert.equal(dom.publish.hidden, true);
-  await click('run');
+  dom.suite.value = file('checks').replace('"total":3', '"total":0');
+  await dom.verify.onclick();
+  assert.equal(dom.publish.hidden, true);
+  assert.equal(dom.comparisons.children[0].children[1].className, 'failed');
+  dom.suite.value = file('checks');
+  await click('verify');
   await click('publish');
   assert.match(dom.run.textContent, /v1/);
   dom.inputs.value = file('input');
   dom.inputs.oninput();
   await click('run');
   assert.equal(JSON.parse(dom.output.textContent).total, 3);
+  assert.equal(dom.history.children.length, 2);
+  await click('new');
+  dom.session.files = [new Blob([file('session')])];
+  dom.name.value = 'urgent';
+  await click('preview');
+  dom.response.files = [new Blob([file('plan')])];
+  await click('import');
+  dom.suite.value = file('checks');
+  await click('verify');
+  await click('publish');
+  assert.match(dom.run.textContent, /v2/);
+  await dom.history.children[2].onclick();
+  assert.match(dom.verifyTitle.textContent, /откатом/);
+  dom.suite.value = file('checks');
+  await click('verify');
+  await click('publish');
+  assert.match(dom.run.textContent, /v3/);
+  assert.match(dom.history.children[1].textContent, /Откат/);
   assert.equal(dom.publish.hidden, true);
 })().catch((err) => {
   console.error(err);

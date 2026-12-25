@@ -833,6 +833,100 @@
           }
         }
       }
+    },
+    "/api/agents/{pid}/verify": {
+      "post": {
+        "summary": "Verify",
+        "operationId": "verify_api_agents__pid__verify_post",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Verify"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/{pid}/rollback": {
+      "post": {
+        "summary": "Rollback",
+        "operationId": "rollback_api_agents__pid__rollback_post",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Rollback"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1059,6 +1153,10 @@
           "approval": {
             "type": "string",
             "title": "Approval"
+          },
+          "review": {
+            "type": "boolean",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -1258,6 +1356,112 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "Rollback": {
+        "properties": {
+          "approval": {
+            "type": "string",
+            "title": "Approval"
+          },
+          "review": {
+            "type": "boolean",
+            "default": false
+          },
+          "base": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "approval",
+          "base"
+        ],
+        "title": "Rollback"
+      },
+      "Verify": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "suite"
+        ],
+        "properties": {
+          "send": {
+            "type": "boolean",
+            "default": false
+          },
+          "repairs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2,
+            "default": 0
+          },
+          "suite": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "cases"
+            ],
+            "properties": {
+              "cases": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "inputs": {
+                      "type": "object"
+                    },
+                    "expected": {},
+                    "text": {
+                      "type": "object",
+                      "properties": {
+                        "all": {
+                          "type": "array",
+                          "minItems": 1,
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "any": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "review": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "all",
+                        "any",
+                        "review"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "oneOf": [
+                    {
+                      "required": [
+                        "inputs",
+                        "expected"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "inputs",
+                        "text"
+                      ]
+                    }
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
       }
     }
   }

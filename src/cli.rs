@@ -114,7 +114,28 @@ enum Command {
         #[arg(long)]
         send: bool,
     },
+    /// Проверить на независимом наборе. При расхождениях код выхода 2
+    Verify {
+        id: String,
+        suite: PathBuf,
+        #[arg(long)]
+        send: bool,
+        #[arg(long, default_value_t = 0)]
+        repairs: u8,
+    },
+    /// Вернуть проверенную ранее активную версию
+    Rollback {
+        id: String,
+        #[arg(long)]
+        base: i64,
+        #[arg(long)]
+        approve: String,
+        #[arg(long)]
+        review: bool,
+    },
     Publish {
+        #[arg(long)]
+        review: bool,
         id: String,
         #[arg(long)]
         approve: String,
@@ -267,7 +288,37 @@ pub fn run() -> Result<i32> {
             &id,
             json!({"inputs":file.map(|p|provider::object(&read(p)?)).transpose()?,"send":send}),
         )?,
-        Publish { id, approve } => catalog("publish", &id, json!({"approval":approve}))?,
+        Verify {
+            id,
+            suite,
+            send,
+            repairs,
+        } => {
+            let report = catalog(
+                "verify",
+                &id,
+                json!({"suite":input(suite)?,"send":send,"repairs":repairs}),
+            )?;
+            if report["approval"].is_null() {
+                code = 2;
+            }
+            report
+        }
+        Rollback {
+            id,
+            base,
+            approve,
+            review,
+        } => catalog(
+            "rollback",
+            &id,
+            json!({"base":base,"approval":approve,"review":review}),
+        )?,
+        Publish {
+            id,
+            approve,
+            review,
+        } => catalog("publish", &id, json!({"approval":approve,"review":review}))?,
         Invoke {
             name,
             input: file,

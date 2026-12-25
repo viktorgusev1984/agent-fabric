@@ -128,6 +128,9 @@ impl Factory {
         let db = f.db()?;
         db.execute_batch(include_str!("schema.sql"))?;
         let tx = transaction(&db)?;
+        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 0 {
+            tx.execute_batch(include_str!("checks.sql"))?;
+        }
         if !tx.prepare("SELECT 1 FROM current")?.exists([])? {
             publish(
                 &tx,
