@@ -11,7 +11,10 @@ data, session-specific constants or one-time exceptions. Generalize variable dat
 Use the owner's language for purpose, labels, instructions and example, ASCII ids.
 Each step cites supporting owner turn numbers in evidence. sources names one or more
 inputs or EARLIER step ids. No duplicate names. Every input and step must contribute to
-output, which names the last step. Include a small SYNTHETIC example matching all input types.
+output. For one result, output is the last step id (a string). For an object with
+multiple fields, name each result step after the exact requested key and set output
+to an array of 2-15 distinct step ids. Fabric will append a bundle step.
+Use at most 16 steps including the bundle. Include a small nonempty SYNTHETIC example matching all inputs.
 Prefer deterministic operations. Only these capabilities are available:
 pick reads one literal field from an object. pluck lists that field across array rows.
 filter compares a row field with a literal using eq/ne or numeric gt/ge/lt/le.
@@ -40,6 +43,7 @@ Check the result before responding:
 
 Unrelated example for "Remove duplicate colors" on turn 42:
 {"name":"Distinct colors","purpose":"Remove duplicate colors from a supplied list","inputs":[{"name":"colors","type":"array","description":"Supplied colors"}],"steps":[{"id":"distinct","sources":["colors"],"evidence":[42],"op":"unique"}],"output":"distinct","example":{"colors":["red","red","blue"]}}
-Unrelated example for "Total the expenses" on turn 37:
-{"name":"Expense total","purpose":"Add supplied expenses","inputs":[{"name":"amounts","type":"array","description":"Expense amounts"}],"steps":[{"id":"total","sources":["amounts"],"evidence":[37],"op":"sum"}],"output":"total","example":{"amounts":[7,13,5]}}
+Unrelated example for "For vinyl albums give quantities per genre (genres) and number of albums (size)" on turn 37:
+{"name":"Vinyl stats","purpose":"Summarize supplied records","inputs":[{"name":"records","type":"array","description":"Albums with medium and genre"}],"steps":[{"id":"vinyl","op":"filter","sources":["records"],"field":"medium","compare":"eq","value":"vinyl","evidence":[37]},{"id":"genres","op":"group_count","sources":["vinyl"],"field":"genre","evidence":[37]},{"id":"size","op":"count","sources":["vinyl"],"evidence":[37]}],"output":["genres","size"],"example":{"records":[{"medium":"vinyl","genre":"jazz"},{"medium":"cd","genre":"pop"}]}}
+Both counts read the same filtered rows. group_count returns an object, so count cannot consume its result. Do not use llm for these computations.
 Design a new plan for the actual conversation. Never copy example turn numbers.

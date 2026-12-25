@@ -435,6 +435,52 @@ test('repair checks the example, retains only the last candidate and preserves t
   assert.equal(again.id, draft.id);
 });
 
+test('corrections identify the rejected field and compile multiple outputs without changing their meaning', async t => {
+  const { calls, answers, send, cli } = await generationFixture(t);
+  const proposal = JSON.parse(read(sample('plan')));
+  proposal.steps.pop();
+  proposal.output = ['by_team', 'total'];
+  proposal.steps[0].id = 'result';
+  proposal.steps[1].sources = proposal.steps[2].sources = ['result'];
+  const broken = structuredClone(proposal);
+  delete broken.steps[0].compare;
+  answers.push(JSON.stringify(broken), JSON.stringify(proposal));
+  const draft = await send();
+  assert.match(calls[1].messages.at(-1).content, /steps\[0\].*compare/);
+  assert.equal(draft.attempts, 2);
+  assert.equal(draft.plan.output, 'result_1');
+  assert.deepEqual(draft.plan.steps.at(-1), {
+    id: 'result_1', sources: proposal.output, op: 'bundle', evidence: [1, 2],
+  });
+  assert.equal((await cli('verify', draft.id, sample('checks'))).passed, true);
+});
+
+test('manual proposals reject ambiguous outputs, invalid evidence and unused steps', t => {
+  const dir = home(t);
+  const proposal = JSON.parse(read(sample('plan')));
+  proposal.steps.pop();
+  const file = join(dir, 'response.json');
+  function submit(output: unknown) {
+    writeFileSync(file, JSON.stringify({ ...proposal, output }));
+    return JSON.parse(execFileSync(bin, ['--home', dir, 'generate', 'urgent', sample('session'), '--response', file],
+      { env, encoding: 'utf8', stdio: 'pipe' }));
+  }
+  for (const invalid of [[], ['total'], ['total', 'total'], ['total', 'tickets'], ['total', 1], ['total', 'missing']])
+    assert.throws(() => submit(invalid), /output/);
+  assert.throws(() => submit(['urgent', 'total']), /вести к последнему/);
+  const keys = ['by_team', 'total'];
+  assert.equal(submit(keys).plan.output, 'result');
+  proposal.steps[1].evidence = [999];
+  assert.throws(() => submit(keys), /Реплика вне выборки/);
+  proposal.steps[1].evidence = [1];
+  while (proposal.steps.length < 16) {
+    const id = 'copy_' + proposal.steps.length;
+    proposal.steps.push({ id, op: 'unique', sources: ['urgent'], evidence: [1] });
+    keys.push(id);
+  }
+  assert.throws(() => submit(keys), /финального шага/);
+});
+
 test('malformed JSON can be regenerated without echoing unparsed content', async (t) => {
   const { calls, answers, send } = await generationFixture(t);
   answers.push('{"name":"bad-value","name":"duplicate"}', read(sample('plan')));
@@ -528,6 +574,40 @@ if (args[0]==='exec') {
 `, { mode: 0o700 });
   return { dir, profiles, save, settings, cli };
 }
+
+test('native authentication is opt-in, bound to preview and keeps the safe CLI flags', t => {
+  const { cli, profiles, save, settings } = native(t);
+  const args = ['generate', 'urgent', sample('session')];
+  const local = cli(...args);
+  Object.assign(profiles.clients.work, { auth_type: 'account' });
+  save();
+  const preview = cli(...args);
+  assert.notEqual(local.provider.binding, preview.provider.binding);
+  assert.match(preview.provider.base, /внешнему/);
+  assert.equal(preview.generation.max_attempts, 1);
+  writeFileSync(profiles.clients.work.bin, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+require('fs').readFileSync(0);
+if (args[args.indexOf('--auth-type')+1] !== 'account' || args.includes('--openai-base-url') ||
+    !args.includes('--safe-mode') || args[args.indexOf('--max-tool-calls')+1] !== '0' ||
+    process.env.OPENAI_API_KEY || process.env.FABRIC_LLM_API_KEY ||
+    process.env.HOME !== ${JSON.stringify(settings.HOME)}) process.exit(1);
+console.log(JSON.stringify([{type:'system',model:'local'}, {type:'assistant',message:{model:'local'}},
+  {type:'result',subtype:'success',is_error:false,result:${JSON.stringify(read(sample('plan')))},stats:{tools:{totalCalls:0}}}]));
+`);
+  assert.equal(cli(...args, '--send').attempts, 1);
+  Object.assign(profiles.clients.work, { auth_type: 'other' });
+  save();
+  const changed = cli(...args);
+  assert.notEqual(changed.fingerprint, preview.fingerprint);
+  Object.assign(profiles.clients.work, { auth_type: '--unsafe' });
+  save();
+  assert.throws(() => cli(...args), /профиль клиента/);
+  Object.assign(profiles.clients.work, { auth_type: 'account' });
+  Object.assign(profiles.clients.code, { auth_type: 'account' });
+  save();
+  assert.throws(() => cli(...args), /профиль клиента/);
+});
 
 test('the studio lists IDs only and binds the reviewed client and settings', async (t) => {
   const { dir, settings, profiles, save } = native(t);
@@ -686,7 +766,9 @@ test('rollback requires current checks, an activated target and the observed rev
 test('repair gets no held-out values and checks the new immutable candidate from scratch', async t => {
   const {calls,answers,cli,send} = await generationFixture(t);
   const correct = read(sample('plan'));
-  answers.push(correct.replace('"high"','"low"'),correct);
+  const repaired = JSON.parse(correct);
+  repaired.output = repaired.steps.pop().sources;
+  answers.push(correct.replace('"high"','"low"'), JSON.stringify(repaired));
   const {id} = await send();
   const args = ['verify',id,sample('checks'),'--repairs'];
   await assert.rejects(cli(...args,'3','--send'));
@@ -703,7 +785,10 @@ test('repair gets no held-out values and checks the new immutable candidate from
   assert.equal(report.cases.length,2);
   assert.notEqual(report.id,id);
   assert.equal((await cli('agents',id)).plan.steps[0].value,'low');
-  assert.equal((await cli('agents',report.id)).parent,id);
+  const replacement = await cli('agents', report.id);
+  assert.equal(replacement.parent, id);
+  assert.equal(replacement.plan.steps.at(-1).op, 'bundle');
+  assert.equal(replacement.plan.output, 'result');
   await assert.rejects(cli('publish',id,'--approve',report.approval));
   await cli('publish',report.id,'--approve',report.approval);
 });

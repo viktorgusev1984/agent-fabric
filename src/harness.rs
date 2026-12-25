@@ -17,6 +17,9 @@ struct Client {
     kind: String,
     bin: PathBuf,
     model: String,
+    // Preserve existing bindings when upgrading a local-only profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_type: Option<String>,
     #[serde(default)]
     sandbox: Option<String>,
     #[serde(default)]
@@ -27,8 +30,13 @@ struct Client {
 impl Client {
     fn describe(&self, id: &str) -> Result<V> {
         let binding = hash(&serde_json::to_value(self)?);
+        let base = if self.auth_type.is_some() {
+            "Учётная запись CLI · возможна отправка внешнему провайдеру"
+        } else {
+            BASE
+        };
         Ok(
-            json!({"client":id,"kind":self.kind,"model":self.model,"base":BASE,"binding":binding,"teams":self.teams}),
+            json!({"client":id,"kind":self.kind,"model":self.model,"base":base,"binding":binding,"teams":self.teams}),
         )
     }
 }
@@ -52,9 +60,16 @@ fn registry() -> Result<Registry> {
                 && c.bin.is_absolute()
                 && re!("^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$").is_match(&c.model)
                 && match c.kind.as_str() {
-                    "codex" => c.sandbox.is_none() && c.project_dir.is_none() && !c.teams,
+                    "codex" =>
+                        c.auth_type.is_none()
+                            && c.sandbox.is_none()
+                            && c.project_dir.is_none()
+                            && !c.teams,
                     "qwen-code" =>
-                        matches!(c.sandbox.as_deref(), None | Some("bash"))
+                        c.auth_type
+                            .as_deref()
+                            .is_none_or(|a| re!("^[a-z][a-z0-9-]{0,47}$").is_match(a))
+                            && matches!(c.sandbox.as_deref(), None | Some("bash"))
                             && c.project_dir
                                 .as_deref()
                                 .is_none_or(|d| re!(r"^\.[a-z][a-z0-9-]{0,47}$").is_match(d)),
@@ -92,7 +107,7 @@ pub fn select(id: Option<&str>) -> Result<V> {
         .describe(id)
 }
 
-fn answer(kind: &str, raw: &str) -> Result<String> {
+fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
     let fail = "Неполный ответ клиента или вызов инструментов";
     let mut answer = None;
     if kind == "qwen-code" {
@@ -105,6 +120,19 @@ fn answer(kind: &str, raw: &str) -> Result<String> {
                 && result["stats"]["tools"]["totalCalls"] == 0,
             "{fail}"
         );
+        if let Some(model) = pinned {
+            // A client may silently resolve an alias or substitute another model.
+            let events = list(&events)?;
+            ensure!(
+                events.len() >= 3
+                    && events[0]["type"] == "system"
+                    && events[0]["model"] == model
+                    && events[1..events.len() - 1]
+                        .iter()
+                        .all(|e| e["type"] == "assistant" && e["message"]["model"] == model),
+                "Клиент не подтвердил выбранную модель. Укажите точное имя из событий CLI"
+            );
+        }
         answer = result["result"].as_str().map(str::to_owned);
     } else {
         let mut complete = false;
@@ -146,10 +174,19 @@ pub fn request(config: &V, messages: &V, object: bool) -> Result<String> {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir.path())
         .env("CODEX_HOME", dir.path())
-        .env("OPENAI_API_KEY", "local")
-        .env("NO_PROXY", "*")
         .env("NO_COLOR", "1")
         .current_dir(dir.path());
+    if c.auth_type.is_some() {
+        // Only a trusted, explicitly configured native profile uses the logged-in CLI.
+        // Never forward the parent environment or read credentials in Fabric.
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .context("Для авторизации CLI нужен домашний каталог")?;
+        cmd.env("HOME", home).env("NODE_USE_SYSTEM_CA", "1");
+    } else {
+        cmd.env("OPENAI_API_KEY", "local").env("NO_PROXY", "*");
+    }
     let format = if object {
         "Return only JSON without markdown."
     } else {
@@ -180,12 +217,13 @@ pub fn request(config: &V, messages: &V, object: bool) -> Result<String> {
         if let Some(s) = &c.sandbox {
             cmd.args(["--sandbox", s]);
         }
+        cmd.arg("--safe-mode");
+        if let Some(auth) = &c.auth_type {
+            cmd.args(["--auth-type", auth]);
+        } else {
+            cmd.args(["--auth-type", "openai", "--openai-base-url", BASE]);
+        }
         cmd.args([
-            "--safe-mode",
-            "--auth-type",
-            "openai",
-            "--openai-base-url",
-            BASE,
             "--model",
             &c.model,
             "--max-tool-calls",
@@ -240,8 +278,11 @@ pub fn request(config: &V, messages: &V, object: bool) -> Result<String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     output.rewind()?;
-    answer(&c.kind, &read_limited(output, MAX as usize)?)
-        .map_err(|_| anyhow!("Неполный ответ клиента или вызов инструментов"))
+    answer(
+        &c.kind,
+        &read_limited(output, MAX as usize)?,
+        c.auth_type.as_ref().map(|_| c.model.as_str()),
+    )
 }
 
 pub fn project(id: &str) -> Result<(String, bool, bool)> {
@@ -265,17 +306,36 @@ pub fn project(id: &str) -> Result<(String, bool, bool)> {
 mod tests {
     use super::*;
     #[test]
+    fn native_account_requires_consistent_model_metadata() {
+        let answer_for = |events: V| answer("qwen-code", &events.to_string(), Some("chosen"));
+        let system = json!({"type":"system","model":"chosen"});
+        let reply = json!({"type":"assistant","message":{"model":"chosen"}});
+        let result = json!({"type":"result","subtype":"success","result":"ok","is_error":false,"stats":{"tools":{"totalCalls":0}}});
+        assert_eq!(answer_for(json!([system, reply, result])).unwrap(), "ok");
+        assert!(answer_for(json!([system, result])).is_err());
+        assert!(answer_for(json!([system,reply,{"type":"tool"},result])).is_err());
+        assert!(answer_for(json!([reply, result])).is_err());
+        assert!(
+            answer_for(
+                json!([system,reply,{"type":"assistant","message":{"model":"other"}},result])
+            )
+            .is_err()
+        );
+        assert!(answer_for(json!([{"type":"system","model":"other"},reply,result])).is_err());
+    }
+    #[test]
     fn reject_tools_and_incomplete_turns() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#;
-        assert!(answer("codex", message).is_err());
+        assert!(answer("codex", message, None).is_err());
         let tool = r#"{"type":"item.started","item":{"type":"command_execution"}}"#;
         assert!(
             answer(
                 "codex",
-                &format!("{tool}\n{message}\n{{\"type\":\"turn.completed\"}}")
+                &format!("{tool}\n{message}\n{{\"type\":\"turn.completed\"}}"),
+                None
             )
             .is_err()
         );
-        assert!(answer("qwen-code",r#"[{"type":"result","subtype":"success","result":"ok","is_error":false,"stats":{"tools":{"totalCalls":1}}}]"#).is_err());
+        assert!(answer("qwen-code",r#"[{"type":"result","subtype":"success","result":"ok","is_error":false,"stats":{"tools":{"totalCalls":1}}}]"#, None).is_err());
     }
 }
