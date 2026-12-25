@@ -160,6 +160,22 @@ test('draft fingerprint, latest trial, pinned revision and idempotent activation
   assert.equal((await request('api/agents/invoke', { ...args, expected: id })).result.total, 3);
   await request(url, draft, 409);
 });
+test('a failed trial revokes an earlier approval until the next successful trial', async t => {
+  const { request } = await start(t);
+  const source = { name: 'urgent', session: read(sample('session')) };
+  const { fingerprint } = await request('api/agents/preview', source);
+  const { id } = await request('api/agents/draft', { ...source, fingerprint, response: read(sample('plan')) });
+  const path = 'api/agents/' + id;
+  const first = await request(path + '/trial', {});
+  await request(path + '/trial', { inputs: { tickets: 'private-test-value' } }, 400);
+  await request(path + '/publish', { approval: first.approval }, 409);
+  const plan = await request(path);
+  assert.equal(plan.active, false);
+  assert.doesNotMatch(JSON.stringify(plan), /private-test-value/);
+  assert.deepEqual(plan.trials.map(a => [a.status, a.run]), [['failed', null], ['succeeded', first.run]]);
+  const next = await request(path + '/trial', { inputs: JSON.parse(read(sample('input'))) });
+  assert.equal((await request(path + '/publish', { approval: next.approval })).revision, 1);
+});
 test('CLI round trip on new ticket data', async (t) => {
   const dir = home(t);
   const cli = (...args: string[]) =>
@@ -296,12 +312,12 @@ test('reject remote HTTP, embedded credentials and query parameters before sendi
 async function generationFixture(t: TestContext) {
   const dir = home(t);
   const calls: any[] = [];
-  const answers: (string | number)[] = [];
+  const answers: (string | number | Promise<string>)[] = [];
   const http = createServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
     calls.push(JSON.parse(raw));
-    const content = answers.shift();
+    const content = await answers.shift();
     if (typeof content !== 'string') {
       res.writeHead(content ?? 500).end();
       return;
@@ -322,8 +338,38 @@ async function generationFixture(t: TestContext) {
     JSON.parse((await exec(bin, ['--home', dir, ...args], { env: settings })).stdout);
   const args = ['generate', 'urgent', sample('session')];
   const send = () => cli(...args, '--send');
-  return { calls, answers, settings, cli, args, send };
+  return { calls, answers, settings, cli, args, send, http };
 }
+
+test('a late model response cannot supersede a newer trial', { timeout: 15000 }, async t => {
+  const { answers, cli, http } = await generationFixture(t);
+  const { id } = await cli('generate', 'minutes', 'examples/agents/meeting-session.json',
+    '--response', 'examples/agents/meeting-plan.json');
+  const trial = () => cli('trial', id, '--send');
+  const publish = approval => cli('publish', id, '--approve', approval);
+  answers.push('First');
+  const first = await trial();
+  let release!: (value: string) => void;
+  answers.push(new Promise<string>(resolve => { release = resolve; }), 'Latest');
+  const requested = once(http, 'request');
+  const slow = trial();
+  let latest;
+  try {
+    await Promise.race([requested, slow]);
+    assert.equal((await cli('agents', id)).trials[0].status, 'pending');
+    await assert.rejects(publish(first.approval), /последнего пробного запуска/);
+    latest = await trial();
+    assert.match(latest.result, /Latest/);
+  } finally {
+    release('Late');
+  }
+  const late = await slow;
+  assert.match(late.result, /Late/);
+  assert.ok(!late.approval);
+  const plan = await cli('agents', id);
+  assert.deepEqual(plan.trials.map(a => a.run), [latest.run, late.run, first.run]);
+  assert.equal((await publish(latest.approval)).revision, 1);
+});
 
 test('repair checks the example, retains only the last candidate and preserves the preview', async (t) => {
   const { calls, answers, settings, cli, args, send } = await generationFixture(t);

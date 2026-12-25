@@ -118,6 +118,10 @@ async function openPlan(doc: Agent) {
   await list();
   if (!active && doc.revision !== doc.base)
     return 'Версия устарела. Для активации подготовьте новый план.';
+  if (!active && doc.trials[0]?.status === 'failed')
+    return 'Последняя проба завершилась ошибкой. Для активации повторите пробный запуск.';
+  if (!active && doc.trials[0]?.status === 'pending')
+    return 'Последняя проба не завершена. Дождитесь результата или запустите новую пробу.';
   if (doc.attempts && doc.attempts > 1)
     return 'Модель исправила план. Попыток генерации — ' + doc.attempts + '. Проверьте результат.';
 }
@@ -185,12 +189,18 @@ el('run').onclick = () =>
     el('output').textContent = pretty(r.result);
     approval = r.approval;
     el('publish').hidden = active || current.revision !== current.base || !approval;
+    if (!active && !approval)
+      return 'Уже начата более новая проба. Этот результат нельзя использовать для активации.';
   });
 el('publish').onclick = () =>
   action(async () => {
-    if (!current) return;
+    if (!current || !approval) return;
     const { id, name } = current;
-    const result = await api<{ revision: number }>('/' + id + '/publish', { approval });
+    const result = await api<{ revision: number }>('/' + id + '/publish', { approval }).catch(error => {
+      approval = null;
+      el('publish').hidden = true;
+      throw error;
+    });
     await openPlan(await api('/' + id));
     return 'Агент ' + name + ' активирован · v' + result.revision;
   });
