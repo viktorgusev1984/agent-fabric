@@ -75,6 +75,7 @@ export interface AgentSummary {
   active: boolean;
 }
 export interface Agent extends Omit<AgentSummary, 'title'> {
+  trials: { id: number; status: 'pending' | 'failed' | 'succeeded'; run: number | null; started: string }[];
   attempts?: number;
   base: number;
   runtime: Provider | null;

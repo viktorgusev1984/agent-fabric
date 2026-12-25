@@ -132,6 +132,16 @@ fn show(db: &Connection, id: &str) -> Result<V> {
     d["revision"] = revision.into();
     d["active"] = (active == id).into();
     d["runs"] = runs.into();
+    let mut stmt = db.prepare(
+        "SELECT id,started,status,run_id FROM agent_trials WHERE plan_id=? ORDER BY id DESC LIMIT 10",
+    )?;
+    let trials = stmt.query_map([id], |r| {
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?, "started": r.get::<_, String>(1)?,
+            "status": r.get::<_, String>(2)?, "run": r.get::<_, Option<i64>>(3)?
+        }))
+    })?;
+    d["trials"] = trials.collect::<rusqlite::Result<Vec<_>>>()?.into();
     Ok(d)
 }
 fn listing(db: &Connection) -> Result<V> {
@@ -155,9 +165,7 @@ fn check_model(d: &V) -> Result<()> {
     Ok(())
 }
 fn execute(db: &Connection, id: &str, b: &V, trial: bool) -> Result<V> {
-    let (revision, id) = if trial {
-        (0, id.to_string())
-    } else {
+    if !trial {
         let (rev, active) = head(db, name(b)?)?;
         if active.is_empty() {
             return Err(absent("У агента нет активной версии"));
@@ -165,16 +173,38 @@ fn execute(db: &Connection, id: &str, b: &V, trial: bool) -> Result<V> {
         if !b["expected"].is_null() && b["expected"] != active {
             return Err(conflict("Активная версия изменилась"));
         }
-        (rev, active)
-    };
-    let d = load(db, &id)?;
+        let d = load(db, &active)?;
+        let mut out = run(db, &active, &d, b, None)?;
+        out["revision"] = rev.into();
+        return Ok(out);
+    }
+
+    // Commit admission before validation or model I/O. A process crash leaves
+    // this attempt pending, so a previous approval cannot become valid again.
+    let d = load(db, id)?;
+    db.execute(
+        "INSERT INTO agent_trials(plan_id,started,status) VALUES(?,?,'pending')",
+        params![id, now()],
+    )?;
+    let attempt = db.last_insert_rowid();
+    let result = run(db, id, &d, b, Some(attempt));
+    if result.is_err() {
+        db.execute(
+            "UPDATE agent_trials SET status='failed' WHERE id=? AND status='pending'",
+            [attempt],
+        )?;
+    }
+    result
+}
+fn run(db: &Connection, id: &str, d: &V, b: &V, attempt: Option<i64>) -> Result<V> {
     let plan = &d["plan"];
     let calls = plan::validate(plan, &d["source"]["turns"])?;
     ensure!(
         !calls || (b["send"] == true && !d["runtime"].is_null()),
         "Подтвердите отправку данных провайдеру"
     );
-    check_model(&d)?;
+    check_model(d)?;
+    let trial = attempt.is_some();
     let inputs = if trial && b["inputs"].is_null() {
         &plan["example"]
     } else {
@@ -184,13 +214,24 @@ fn execute(db: &Connection, id: &str, b: &V, trial: bool) -> Result<V> {
     let mut out = plan::execute(plan, inputs, &d["runtime"])?;
     let elapsed = start.elapsed().as_millis() as i64;
     let (ih, rh) = (hash(inputs), hash(&out["result"]));
-    db.execute("INSERT INTO agent_runs(plan_id,trial,input_hash,result_hash,created,elapsed_ms) VALUES(?,?,?,?,?,?)",params![id,trial,ih,rh,now(),elapsed])?;
-    let rid = db.last_insert_rowid();
-    if trial {
-        out["approval"] = hash(&json!([rid, id, 1, ih, rh])).into()
-    } else {
-        out["revision"] = revision.into()
+    let tx = engine::transaction(db)?;
+    tx.execute("INSERT INTO agent_runs(plan_id,trial,input_hash,result_hash,created,elapsed_ms) VALUES(?,?,?,?,?,?)",params![id,trial,ih,rh,now(),elapsed])?;
+    let rid = tx.last_insert_rowid();
+    if let Some(attempt) = attempt {
+        ensure!(tx.execute(
+            "UPDATE agent_trials SET status='succeeded',run_id=? WHERE id=? AND status='pending'",
+            params![rid, attempt],
+        )? == 1, "Не найдена начатая проба");
+        let latest: i64 = tx.query_row(
+            "SELECT MAX(id) FROM agent_trials WHERE plan_id=?",
+            [id],
+            |row| row.get(0),
+        )?;
+        if latest == attempt {
+            out["approval"] = hash(&json!([rid, id, 1, ih, rh])).into();
+        }
     }
+    tx.commit()?;
     out["id"] = id.into();
     out["run"] = rid.into();
     out["elapsed_ms"] = elapsed.into();
@@ -201,16 +242,24 @@ fn publish(db: &Connection, id: &str, b: &V) -> Result<V> {
     let doc = load(&tx, id)?;
     let name = name(&doc)?;
     let (mut rev, active) = head(&tx, name)?;
-    let approval = tx.query_row(
-        "SELECT id,input_hash,result_hash FROM agent_runs WHERE plan_id=? AND trial=1 ORDER BY id DESC LIMIT 1",
-        [id],
-        |r| {
-            let trial: i64 = r.get(0)?;
-            let input: String = r.get(1)?;
-            let result: String = r.get(2)?;
-            Ok(hash(&json!([trial, id, 1, input, result])))
-        }
-    ).optional()?;
+    // Only plans with no recorded attempts can use a pre-upgrade trial.
+    // A pending or failed attempt has a NULL run_id and authorizes nothing.
+    let approval = tx
+        .query_row(
+            "SELECT id,input_hash,result_hash FROM agent_runs
+         WHERE plan_id=?1 AND trial=1 AND (
+           NOT EXISTS (SELECT 1 FROM agent_trials WHERE plan_id=?1)
+           OR id=(SELECT run_id FROM agent_trials WHERE plan_id=?1 ORDER BY id DESC LIMIT 1)
+         ) ORDER BY id DESC LIMIT 1",
+            [id],
+            |r| {
+                let trial: i64 = r.get(0)?;
+                let input: String = r.get(1)?;
+                let result: String = r.get(2)?;
+                Ok(hash(&json!([trial, id, 1, input, result])))
+            },
+        )
+        .optional()?;
     if approval.is_none() || approval.as_deref() != b["approval"].as_str() {
         return Err(conflict("Проверьте результат последнего пробного запуска"));
     }

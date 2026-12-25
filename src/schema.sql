@@ -21,3 +21,13 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   elapsed_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_run_plan ON agent_runs(plan_id, trial, id);
+
+-- Runs record successful executions in completion order. Trials must be
+-- ordered by admission, including attempts interrupted before a result.
+CREATE TABLE IF NOT EXISTS agent_trials (
+  id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, started TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending', 'failed', 'succeeded')),
+  run_id INTEGER UNIQUE,
+  CHECK((status = 'succeeded') = (run_id IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS agent_trial_plan ON agent_trials(plan_id, id);

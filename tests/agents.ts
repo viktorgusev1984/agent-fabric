@@ -77,6 +77,18 @@ async function click(id) {
   assert.equal(dom.messages.textContent, '');
   await click('run');
   assert.equal(dom.publish.hidden, false);
+  // Another client starts a trial that fails after this tab received approval.
+  const id = JSON.parse(dom.plan.textContent).id;
+  const failed = await context.fetch('/api/agents/' + id + '/trial', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ inputs: { tickets: false } }),
+  });
+  assert.equal(failed.ok, false);
+  await dom.publish.onclick();
+  assert.equal(dom.status.className, 'danger');
+  assert.equal(dom.publish.hidden, true);
+  await dom.versions.children[0].onclick();
+  assert.match(dom.status.textContent, /Последняя проба завершилась ошибкой/);
   dom.inputs.value = file('input');
   dom.inputs.oninput();
   assert.equal(dom.publish.hidden, true);

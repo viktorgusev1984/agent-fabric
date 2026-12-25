@@ -605,6 +605,34 @@ fn templates_are_bounded_and_do_not_rescan() -> Result<()> {
     Ok(())
 }
 #[test]
+fn legacy_trial_approval_expires_when_a_new_attempt_starts() -> Result<()> {
+    let (dir, f) = fixture();
+    let mut b = json!({"name":"urgent","session":TICKETS,"response":PLAN});
+    b["fingerprint"] = catalog::handle(&f, "preview", "", &b)?["fingerprint"].clone();
+    let draft = catalog::handle(&f, "draft", "", &b)?;
+    let id = text(&draft["id"])?;
+    let first = catalog::handle(&f, "trial", id, &V::Null)?;
+
+    // Reopen a temporary database with only the pre-upgrade run history.
+    f.db()?.execute("DROP TABLE agent_trials", [])?;
+    let f = Factory::open(dir.path().into())?;
+    let plan = catalog::handle(&f, "show", id, &V::Null)?;
+    assert_eq!(plan["runs"][0]["id"], first["run"]);
+    assert_eq!(plan["trials"], json!([]));
+    catalog::handle(&f, "publish", id, &first)?;
+
+    // Simulate interruption immediately after admission, before a result.
+    f.db()?.execute(
+        "INSERT INTO agent_trials(plan_id,started,status) VALUES(?,?,'pending')",
+        params![id, now()],
+    )?;
+    let f = Factory::open(dir.path().into())?;
+    assert!(catalog::handle(&f, "publish", id, &first).is_err());
+    let next = catalog::handle(&f, "trial", id, &V::Null)?;
+    assert_eq!(catalog::handle(&f, "publish", id, &next)?["revision"], 1);
+    Ok(())
+}
+#[test]
 fn plan_integrity_and_concurrent_drafts() -> Result<()> {
     let (_dir, f) = fixture();
     let mut b = json!({"name":"urgent","session":TICKETS,"response":PLAN});
