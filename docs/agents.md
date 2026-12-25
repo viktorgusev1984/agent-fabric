@@ -34,20 +34,19 @@ sh demo.sh
 После установки зависимостей активируйте окружение и проверьте запрос локально.
 
 ```sh
-. .venv/bin/activate
-python fabric.py generate urgent examples/agents/tickets-session.json --turns 1:3
+./target/debug/fabric generate urgent examples/agents/tickets-session.json --turns 1:3
 ```
 
 Для вызова модели повторите команду с `--send`. Для импорта готового ответа используйте `--response`. В следующем примере подставьте `id` из черновика и `approval` из результата испытания.
 
 ```sh
-python fabric.py generate urgent examples/agents/tickets-session.json --response examples/agents/tickets-plan.json
-python fabric.py agents
-python fabric.py agents "$ID"
-python fabric.py trial "$ID"
-python fabric.py trial "$ID" examples/agents/tickets-input.json
-python fabric.py publish "$ID" --approve "$APPROVAL"
-python fabric.py invoke urgent examples/agents/tickets-input.json --expected "$ID"
+./target/debug/fabric generate urgent examples/agents/tickets-session.json --response examples/agents/tickets-plan.json
+./target/debug/fabric agents
+./target/debug/fabric agents "$ID"
+./target/debug/fabric trial "$ID"
+./target/debug/fabric trial "$ID" examples/agents/tickets-input.json
+./target/debug/fabric publish "$ID" --approve "$APPROVAL"
+./target/debug/fabric invoke urgent examples/agents/tickets-input.json --expected "$ID"
 ```
 
 Без входного файла `trial` использует `example`. Для исполнения шагов модели добавьте `--send` к `trial` или `invoke`. Подтверждение относится к последнему успешному пробному запуску данного плана. Если другой план уже сменил активную версию, устаревший черновик нельзя опубликовать. Параметр `--expected` защищает вызывающую сторону от неожиданной смены версии.

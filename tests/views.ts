@@ -1,16 +1,27 @@
 // Pure template tests with a small DOM stub. No browser, network or layout engine.
-const fs = require('node:fs');
-const vm = require('node:vm');
-const assert = require('node:assert/strict');
-const state = JSON.parse(fs.readFileSync(0,'utf8'));
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+const state = JSON.parse(fs.readFileSync(0, 'utf8'));
 const context = {
-  document: {getElementById() {return {};},addEventListener() {}},
-  window: {addEventListener() {}},
+  document: {
+    getElementById() {
+      return {};
+    },
+    addEventListener() {},
+  },
+  window: { addEventListener() {} },
   ResizeObserver: class {},
-  assert, sample: state,
+  assert,
+  sample: state,
 };
-const code = fs.readFileSync(__dirname+'/web/app.js','utf8').replace(/refresh\(\);\s*$/,'');
-vm.runInNewContext(code + `
+const code = fs
+  .readFileSync(import.meta.dirname + '/..' + '/dist/app.js', 'utf8')
+  .replace('export {};', '')
+  .replace(/refresh\(\);\s*$/, '');
+vm.runInNewContext(
+  code +
+    `
 state = sample;
 const [waiting,ready] = state.runs;
 for (const r of state.runs) {
@@ -35,4 +46,6 @@ assert.match(decisions(),/Только сейчас/);
 assert.match(decisions(),/&lt;draft&gt;/);
 assert.equal(stepStatus(waiting,'X'),'waiting');
 assert.equal(stepStatus(ready,'A'),'done');
-`, context);
+`,
+  context,
+);

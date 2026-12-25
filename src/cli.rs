@@ -1,0 +1,258 @@
+use super::*;
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(version, about = "Локальная фабрика агентов")]
+struct Cli {
+    #[arg(long, env = "FABRIC_HOME", default_value = ".fabric", global = true)]
+    home: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Args)]
+struct Options {
+    #[arg(long,default_value="auto",value_parser=["auto","ask"])]
+    mode: String,
+    #[arg(long)]
+    header: Option<String>,
+    #[arg(long)]
+    key: Option<String>,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Локальный HTTP-сервер и исполнитель
+    Serve {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        demo: bool,
+    },
+    /// MCP по stdio
+    Mcp,
+    /// Проверить активные правила прежнего выпуска на встроенных примерах
+    Migrate,
+    State,
+    Drain,
+    Capture {
+        id: String,
+    },
+    Build {
+        task: PathBuf,
+        sample: PathBuf,
+    },
+    Learn {
+        session: PathBuf,
+        #[arg(long)]
+        turns: Option<String>,
+        #[arg(long)]
+        sample: Option<PathBuf>,
+        #[arg(long)]
+        apply: Option<String>,
+    },
+    Run {
+        file: PathBuf,
+        #[command(flatten)]
+        opts: Options,
+    },
+    Gitlab {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        group: String,
+        #[arg(long)]
+        bot: Vec<u64>,
+        #[arg(long)]
+        period: Option<String>,
+        #[command(flatten)]
+        opts: Options,
+    },
+    Decide {
+        id: String,
+        #[arg(value_parser=["once","always","stop"])]
+        action: String,
+    },
+    Replay {
+        id: String,
+    },
+    Retry {
+        id: String,
+    },
+    /// Просмотреть запрос, импортировать готовый план или отправить фрагмент модели
+    Generate {
+        name: String,
+        session: PathBuf,
+        #[arg(long)]
+        turns: Option<String>,
+        #[arg(long)]
+        include_replies: bool,
+        #[arg(long, conflicts_with = "response")]
+        send: bool,
+        #[arg(long)]
+        response: Option<PathBuf>,
+    },
+    Agents {
+        id: Option<String>,
+    },
+    Trial {
+        id: String,
+        input: Option<PathBuf>,
+        #[arg(long)]
+        send: bool,
+    },
+    Publish {
+        id: String,
+        #[arg(long)]
+        approve: String,
+    },
+    Invoke {
+        name: String,
+        input: PathBuf,
+        #[arg(long)]
+        send: bool,
+        #[arg(long)]
+        expected: Option<String>,
+    },
+}
+fn read(path: PathBuf) -> Result<String> {
+    read_limited(fs::File::open(path)?, LIMIT)
+}
+fn input(path: PathBuf) -> Result<V> {
+    parse(&read(path)?)
+}
+fn submit(f: &Factory, p: V, opts: Options, v: i64) -> Result<String> {
+    let key = opts
+        .key
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("cli:{s}"));
+    f.enqueue(
+        &p,
+        &opts.mode,
+        opts.header.as_deref(),
+        key.as_deref(),
+        Some(v),
+    )
+}
+pub fn run() -> Result<i32> {
+    use Command::*;
+    let cli = Cli::parse();
+    let f = Factory::open(cli.home)?;
+    let version = || engine::active(&f.db()?);
+    let catalog = |action: &str, id: &str, b: V| catalog::handle(&f, action, id, &b);
+    let mut code = 0;
+    let mut finish = |id: String| -> Result<V> {
+        let r = f.process(&id, true)?;
+        if r["status"] != "done" {
+            code = 2
+        }
+        Ok(r)
+    };
+    let result = match cli.command {
+        Serve { port, demo } => {
+            server::serve(f, port, demo)?;
+            return Ok(0);
+        }
+        Mcp => {
+            mcp::serve(&f)?;
+            return Ok(0);
+        }
+        Drain => {
+            f.worker()?.drain()?;
+            return Ok(0);
+        }
+        State => f.state()?,
+        Capture { id } => f.capture(&id)?,
+        Migrate => json!({"version":f.migrate()?}),
+        Build { task, sample } => {
+            let base = version()?;
+            let mut m = releases::compile(&input(task)?, &input(sample)?)?;
+            m["version"] = f
+                .revise(base, &m, "Проверена запись задачи владельца")?
+                .into();
+            m
+        }
+        Learn {
+            session,
+            turns,
+            sample,
+            apply,
+        } => learning::learn(
+            &f,
+            &read(session)?,
+            turns.as_deref(),
+            sample.map(input).transpose()?.as_ref(),
+            apply.as_deref(),
+        )?,
+        Run { file, opts } => {
+            let base = version()?;
+            finish(submit(&f, input(file)?, opts, base)?)?
+        }
+        Gitlab {
+            url,
+            group,
+            period,
+            bot,
+            mut opts,
+        } => {
+            let base = version()?;
+            let week = period.unwrap_or_else(|| {
+                (Utc::now() - chrono::Duration::days(7))
+                    .format("%G-W%V")
+                    .to_string()
+            });
+            let p = gitlab::fetch(&url, &group, &week, bot)?;
+            opts.key
+                .get_or_insert_with(|| hash(&json!([url, group, week, base])));
+            finish(submit(&f, p, opts, base)?)?
+        }
+        Decide { id, action } => {
+            f.decide(&id, &action)?;
+            finish(id)?
+        }
+        Replay { id } => finish(f.replay(&id)?)?,
+        Retry { id } => {
+            f.retry(&id)?;
+            finish(id)?
+        }
+        Generate {
+            name,
+            session,
+            turns,
+            include_replies,
+            send,
+            response,
+        } => {
+            let mut body = json!({"name":name,"session":read(session)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
+            let review = catalog::handle(&f, "preview", "", &body)?;
+            if send || !body["response"].is_null() {
+                body["fingerprint"] = review["fingerprint"].clone();
+                catalog("draft", "", body)?
+            } else {
+                review
+            }
+        }
+        Agents { id: Some(id) } => catalog("show", &id, V::Null)?,
+        Agents { id: None } => catalog("list", "", V::Null)?,
+        Trial {
+            id,
+            input: file,
+            send,
+        } => catalog(
+            "trial",
+            &id,
+            json!({"inputs":file.map(|p|provider::object(&read(p)?)).transpose()?,"send":send}),
+        )?,
+        Publish { id, approve } => catalog("publish", &id, json!({"approval":approve}))?,
+        Invoke {
+            name,
+            input: file,
+            send,
+            expected,
+        } => catalog(
+            "invoke",
+            "",
+            json!({"name":name,"inputs":provider::object(&read(file)?)?,"send":send,"expected":expected}),
+        )?,
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(code)
+}

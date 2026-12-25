@@ -1,0 +1,414 @@
+{
+  "$defs": {
+    "Filter": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_]{0,47}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9_]{0,47}$",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Sources",
+          "type": "array"
+        },
+        "evidence": {
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Evidence",
+          "type": "array"
+        },
+        "op": {
+          "const": "filter",
+          "title": "Op",
+          "type": "string"
+        },
+        "field": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Field",
+          "type": "string"
+        },
+        "compare": {
+          "enum": [
+            "eq",
+            "ne",
+            "gt",
+            "lt",
+            "ge",
+            "le"
+          ],
+          "title": "Compare",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Value"
+        }
+      },
+      "required": [
+        "id",
+        "sources",
+        "evidence",
+        "op",
+        "field",
+        "compare",
+        "value"
+      ],
+      "title": "Filter",
+      "type": "object"
+    },
+    "Inference": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_]{0,47}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9_]{0,47}$",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Sources",
+          "type": "array"
+        },
+        "evidence": {
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Evidence",
+          "type": "array"
+        },
+        "op": {
+          "const": "llm",
+          "title": "Op",
+          "type": "string"
+        },
+        "instruction": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Instruction",
+          "type": "string"
+        },
+        "returns": {
+          "enum": [
+            "text",
+            "object"
+          ],
+          "title": "Returns",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "sources",
+        "evidence",
+        "op",
+        "instruction",
+        "returns"
+      ],
+      "title": "Inference",
+      "type": "object"
+    },
+    "Input": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,47}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "text",
+            "number",
+            "boolean",
+            "object",
+            "array"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "description": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "description"
+      ],
+      "title": "Input",
+      "type": "object"
+    },
+    "Reduce": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_]{0,47}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9_]{0,47}$",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Sources",
+          "type": "array"
+        },
+        "evidence": {
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Evidence",
+          "type": "array"
+        },
+        "op": {
+          "enum": [
+            "count",
+            "sum",
+            "unique",
+            "bundle"
+          ],
+          "title": "Op",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "sources",
+        "evidence",
+        "op"
+      ],
+      "title": "Reduce",
+      "type": "object"
+    },
+    "Render": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_]{0,47}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9_]{0,47}$",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Sources",
+          "type": "array"
+        },
+        "evidence": {
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Evidence",
+          "type": "array"
+        },
+        "op": {
+          "const": "render",
+          "title": "Op",
+          "type": "string"
+        },
+        "template": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Template",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "sources",
+        "evidence",
+        "op",
+        "template"
+      ],
+      "title": "Render",
+      "type": "object"
+    },
+    "Transform": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_]{0,47}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9_]{0,47}$",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Sources",
+          "type": "array"
+        },
+        "evidence": {
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Evidence",
+          "type": "array"
+        },
+        "op": {
+          "enum": [
+            "pick",
+            "pluck",
+            "group_count",
+            "sort"
+          ],
+          "title": "Op",
+          "type": "string"
+        },
+        "field": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Field",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "sources",
+        "evidence",
+        "op",
+        "field"
+      ],
+      "title": "Transform",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "maxLength": 240,
+      "minLength": 1,
+      "title": "Name",
+      "type": "string"
+    },
+    "purpose": {
+      "maxLength": 800,
+      "minLength": 1,
+      "title": "Purpose",
+      "type": "string"
+    },
+    "inputs": {
+      "items": {
+        "$ref": "#/$defs/Input"
+      },
+      "maxItems": 12,
+      "minItems": 1,
+      "title": "Inputs",
+      "type": "array"
+    },
+    "steps": {
+      "items": {
+        "discriminator": {
+          "mapping": {
+            "bundle": "#/$defs/Reduce",
+            "count": "#/$defs/Reduce",
+            "filter": "#/$defs/Filter",
+            "group_count": "#/$defs/Transform",
+            "llm": "#/$defs/Inference",
+            "pick": "#/$defs/Transform",
+            "pluck": "#/$defs/Transform",
+            "render": "#/$defs/Render",
+            "sort": "#/$defs/Transform",
+            "sum": "#/$defs/Reduce",
+            "unique": "#/$defs/Reduce"
+          },
+          "propertyName": "op"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/Transform"
+          },
+          {
+            "$ref": "#/$defs/Filter"
+          },
+          {
+            "$ref": "#/$defs/Reduce"
+          },
+          {
+            "$ref": "#/$defs/Render"
+          },
+          {
+            "$ref": "#/$defs/Inference"
+          }
+        ]
+      },
+      "maxItems": 16,
+      "minItems": 1,
+      "title": "Steps",
+      "type": "array"
+    },
+    "output": {
+      "pattern": "^[a-z][a-z0-9_]{0,47}$",
+      "title": "Output",
+      "type": "string"
+    },
+    "example": {
+      "additionalProperties": true,
+      "title": "Example",
+      "type": "object"
+    }
+  },
+  "required": [
+    "name",
+    "purpose",
+    "inputs",
+    "steps",
+    "output",
+    "example"
+  ],
+  "title": "Plan",
+  "type": "object"
+}
