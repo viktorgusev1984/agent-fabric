@@ -35,8 +35,10 @@ function session(order = names) {
     rows.push('#' + taskId + ' [completed] @' + who + ' — ' + subject);
   }
   leader('task_list', {}, rows.join('\n'));
-  for (const to of names) leader('request_shutdown', { to }, 'Shutdown requested for "' + to + '".');
-  for (const who of order) deliver(who, 'shutdown_approved');
+  for (const to of order) {
+    leader('request_shutdown', { to }, 'Shutdown requested for "' + to + '".');
+    deliver(to, 'shutdown_approved');
+  }
   leader('team_delete', {}, 'Team "fabric-test" deleted.');
   return events;
 }
@@ -44,6 +46,17 @@ function session(order = names) {
 test('either reviewer can work first and acknowledge shutdown first', () => {
   verify(session());
   verify(session([...names].reverse()));
+});
+
+test('a late approval cannot excuse duplicate or overlapping shutdown requests', () => {
+  const duplicate = session();
+  const first = duplicate.findIndex(a => a.tool === 'request_shutdown');
+  duplicate.splice(first + 1, 0, duplicate[first]);
+  assert.throws(() => verify(duplicate), /exactly two shutdown requests/);
+  const overlapping = session();
+  const second = overlapping.findLastIndex(a => a.tool === 'request_shutdown');
+  overlapping.splice(first + 1, 0, ...overlapping.splice(second, 1));
+  assert.throws(() => verify(overlapping), /still pending/);
 });
 
 test('a board read can deliver messages without adding quoted tasks to the board', () => {
@@ -68,14 +81,32 @@ test('the leader cannot substitute a third agent, take over a review or send rem
   }
 });
 
-test('a rejected spawn or premature cleanup attempt cannot disappear from the audit', () => {
-  for (const name of ['team_create', 'agent', 'request_shutdown', 'team_delete']) {
+test('a rejected or unfinished leader action cannot disappear from the audit', () => {
+  for (const name of ['team_create', 'task_create', 'agent', 'task_list', 'request_shutdown', 'team_delete']) {
     const call = { id: 'rejected', name };
     const lines = [
       { type: 'assistant', message: { parts: [{ functionCall: { ...call, args: {} } }] } },
       { type: 'tool_result', message: { parts: [{ functionResponse: { ...call, response: { error: 'failed' } } }] } },
     ].map(item => JSON.stringify(item)).join('\n');
     assert.throws(() => actions(lines), /Rejected team operation/);
+    assert.throws(() => actions(lines.split('\n')[0]), /Unresolved leader call/);
+  }
+});
+
+test('only reviewers can message the leader and transition their own tasks', () => {
+  for (const name of ['send_message', 'task_update']) {
+    const functionCall = { id: 'attempt', name, args: {} };
+    assert.throws(() => actions(JSON.stringify({ type: 'assistant', message: { parts: [{ functionCall }] } })),
+      /Unexpected leader tool/);
+  }
+  for (const [tool, args] of [
+    ['send_message', { to: 'leader', message: 'placeholder' }],
+    ['send_message', { to: '*', message: 'waiting' }],
+    ['task_update', { taskId: '7', status: 'pending' }],
+  ] as const) {
+    const events = session();
+    events.splice(4, 0, { who: 'input-check', tool, args });
+    assert.throws(() => verify(events));
   }
 });
 
@@ -104,6 +135,7 @@ test('associate concurrent workers by response and pair successful leader tools 
   const call = { id: 'a', name: 'task_list' };
   const response = { output: 'board' };
   const update = { response_id: 'x', function_name: 'task_update', function_args: {}, success: true };
+  const diagnostics: string[] = [];
   const history = actions([
     event({ response_id: 'x', input_token_count: 21, subagent_name: names[0] }),
     event({ response_id: 'y', input_token_count: 19, subagent_name: names[1] }),
@@ -115,12 +147,12 @@ test('associate concurrent workers by response and pair successful leader tools 
       execution_status: 'cancelled', function_args: { to: 'leader', message: 'shutdown_approved' } }),
     row('assistant', { functionCall: { ...call, args: {} } }),
     row('tool_result', { functionResponse: { ...call, id: 'b', response } }),
-    row('tool_result', { functionResponse: { ...call, response: { error: 'failed' } } }),
     row('tool_result', { functionResponse: { ...call, response } }),
     row('assistant', { text }),
     row('user', { text }, 'real_user'),
     row('user', { text: text + '\n' + text.replace(names[0], names[1]) }),
-  ].map(item => JSON.stringify(item)).join('\n'));
+  ].map(item => JSON.stringify(item)).join('\n'), message => diagnostics.push(message));
+  assert.deepEqual(diagnostics, ['Rejected reviewer task update']);
   assert.deepEqual(history.map(e => [e.who, e.tool]), [
     [names[0], 'task_update'], [names[1], 'send_message'], ['leader', 'task_list'],
     [names[0], 'inbox'], [names[1], 'inbox'],

@@ -14,7 +14,7 @@ export type Action = {
 // Read only the CLI's fresh project transcript, after the process has exited.
 // A worker's tool event has no name tag. Associate it with the native API
 // response that caused it, never with the most recently active teammate.
-export function actions(lines: string): Action[] {
+export function actions(lines: string, diagnostic?: (message: string) => void): Action[] {
   const calls = new Map<string, Action>();
   const authors = new Map<string, string>();
   const history: Action[] = [];
@@ -37,23 +37,30 @@ export function actions(lines: string): Action[] {
         event.function_name === 'send_message' && event.function_args?.message === 'shutdown_approved';
       if (who && event.function_name && (event.success === true || exiting)) {
         history.push({ who, tool: event.function_name, args: event.function_args });
+      } else if (who && event.function_name && event.success === false) {
+        // A reviewer can correct an invalid ID itself. Surface the attempt
+        // without counting it as a transition or printing the native error.
+        diagnostic?.(event.function_name === 'task_update'
+          ? 'Rejected reviewer task update' : 'Unsuccessful reviewer tool call');
       }
     }
     for (const part of row.message?.parts ?? []) {
       if (row.type === 'assistant' && part.functionCall) {
         const { id, name, args } = part.functionCall;
-        if (id) calls.set(id, { who: 'leader', tool: name, args });
+        // A reminder or an ownership change is a violation even when
+        // the CLI rejects it or the leader later undoes it.
+        assert.ok(['team_create', 'task_create', 'agent', 'task_list', 'request_shutdown', 'team_delete'].includes(name),
+          'Unexpected leader tool');
+        assert.ok(id && !calls.has(id), 'Missing or duplicate leader call ID');
+        calls.set(id, { who: 'leader', tool: name, args });
       }
       if (row.type === 'tool_result' && part.functionResponse) {
         const { id, name, response } = part.functionResponse;
         const call = calls.get(id);
-        // Even a rejected spawn or deletion can indicate a lifecycle error.
         // Never print native error contents, which can include local paths.
-        if (call && call.tool === name && response.error &&
-            ['team_create', 'agent', 'request_shutdown', 'team_delete'].includes(name)) {
-          assert.fail('Rejected team operation: ' + name);
-        }
-        if (call && call.tool === name && !response.error && typeof response.output === 'string') {
+        if (call && call.tool === name) {
+          if (response.error) assert.fail('Rejected team operation: ' + name);
+          assert.ok(typeof response.output === 'string', 'Missing leader tool result');
           // A board read can consume pending messages. Do not treat any
           // lines quoted by a teammate as authoritative task status.
           const [output, messages] = name === 'task_list'
@@ -68,6 +75,7 @@ export function actions(lines: string): Action[] {
       }
     }
   }
+  assert.equal(calls.size, 0, 'Unresolved leader call');
   return history;
 }
 
@@ -104,7 +112,7 @@ export function verify(history: Action[]) {
   assert.equal(tasks.length, 2);
   assert.equal(leader('agent').length, 2);
   const requests = leader('request_shutdown');
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 2, 'Expected exactly two shutdown requests');
   const board = leader('task_list').filter(a => before(a, requests[0])).at(-1);
   assert.ok(board, 'Missing board before shutdown');
   assert.equal(leader('task_update').length, 0);
@@ -123,10 +131,12 @@ export function verify(history: Action[]) {
       agent.output.includes('Mode: enforced read-only.'));
     const mine = history.filter(a => a.who === name);
     const updates = mine.filter(a => a.tool === 'task_update');
+    assert.equal(updates.length, 2, 'Unexpected task transition for ' + name);
     assert.ok(updates.every(a => a.args.taskId === id && (!a.args.owner || a.args.owner === name)));
     const claim = once(updates.filter(a => a.args.status === 'in_progress' && a.args.owner === name), 'claim for ' + name);
     const close = once(updates.filter(a => a.args.status === 'completed'), 'completion for ' + name);
-    const sent = mine.filter(a => a.tool === 'send_message' && a.args.to === 'leader');
+    const sent = mine.filter(a => a.tool === 'send_message');
+    assert.ok(sent.every(a => a.args.to === 'leader'), 'Unexpected recipient for ' + name);
     const report = once(sent.filter(a => a.args.message !== 'shutdown_approved'), 'report from ' + name);
     assert.ok(typeof report.args.message === 'string' && passes(name, id, report.args.message), 'Invalid review from ' + name);
     const delivery = once(mine.filter(a => a.tool === 'inbox' && a.output === report.args.message), 'delivery from ' + name);
@@ -140,6 +150,9 @@ export function verify(history: Action[]) {
       board.output?.split('\n').includes('#' + id + ' [completed] @' + name + ' — ' + subject),
     'Missing review or completed board before shutdown for ' + name);
     assert.ok(before(shutdown, reply) && before(reply, receipt) && before(receipt, removal));
+    if (shutdown === requests[0]) {
+      assert.ok(before(receipt, requests[1]), 'Another shutdown is still pending');
+    }
   }
   assert.equal(ids.size, 2);
 }
