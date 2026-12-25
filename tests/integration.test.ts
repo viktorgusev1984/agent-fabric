@@ -16,6 +16,7 @@ const sample = (kind: string) => 'examples/agents/tickets-' + kind + '.json';
 const read = (path: string) => readFileSync(path, 'utf8');
 const env: NodeJS.ProcessEnv = { ...process.env, FABRIC_LLM_MODEL: '', FABRIC_LLM_API_KEY: '', FABRIC_LLM_BASE_URL: '' };
 delete env.FABRIC_GENERATION_PROFILE;
+delete env.FABRIC_CLIENTS_FILE;
 delete env.FABRIC_GENERATION_REPAIRS;
 function home(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'fabric-test-'));
@@ -419,4 +420,89 @@ test('paid endpoints default to a single request and the budget is bound to the 
   assert.notEqual(before.fingerprint, after.fingerprint);
   settings.FABRIC_GENERATION_PROFILE = 'ollama';
   await assert.rejects(cli(...args), /локального HTTP/);
+});
+
+function native(t: TestContext) {
+  const dir = home(t);
+  const executable = join(dir, 'cli');
+  const file = join(dir, 'clients.json');
+  const profiles = {
+    default: 'work',
+    clients: {
+      work: { kind: 'qwen-code', bin: executable, model: 'local', teams: true },
+      code: { kind: 'codex', bin: executable, model: 'local' },
+    },
+  };
+  const save = () => writeFileSync(file, JSON.stringify(profiles));
+  save();
+  const settings = { ...env, FABRIC_CLIENTS_FILE: file, FABRIC_LLM_API_KEY: 'never-forward' };
+  const cli = (...args: string[]) =>
+    JSON.parse(execFileSync(bin, ['--home', dir, ...args], { env: settings, encoding: 'utf8', stdio: 'pipe' }));
+  writeFileSync(executable, `#!/usr/bin/env node
+const input = require('fs').readFileSync(0,'utf8');
+const args = process.argv.slice(2);
+if (!input.includes('fabric-plan') || !input.includes('Бери на вход') || input.includes('North') ||
+    args.join(' ').includes('Бери на вход') || process.env.FABRIC_LLM_API_KEY ||
+    process.env.OPENAI_API_KEY !== 'local' || process.cwd() !== require('fs').realpathSync(process.env.HOME)) process.exit(1);
+const result = input.includes('failed validation') ? ${JSON.stringify(read(sample('plan')))} : '{}';
+if (args[0]==='exec') {
+  if (!args.includes('--no-subagents') || !args.includes('--oss')) process.exit(2);
+  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:result}}));
+  console.log(JSON.stringify({type:'turn.completed'}));
+} else {
+  if (!args.includes('--safe-mode') || args[args.indexOf('--max-tool-calls')+1]!=='0') process.exit(3);
+  console.log(JSON.stringify([{type:'result',subtype:'success',is_error:false,result,stats:{tools:{totalCalls:0}}}]));
+}
+`, { mode: 0o700 });
+  return { dir, profiles, save, settings, cli };
+}
+
+test('the studio lists IDs only and binds the reviewed client and settings', async (t) => {
+  const { dir, settings, profiles, save } = native(t);
+  const { request } = await start(t, settings);
+  const info = await request('api/agents/clients');
+  assert.equal(info.default, 'work');
+  assert.equal(info.clients.length, 2);
+  assert.ok(!JSON.stringify(info).includes(dir));
+  const body = { name: 'urgent', session: read(sample('session')), client: 'work' };
+  const { fingerprint, provider } = await request('api/agents/preview', body);
+  assert.equal(provider.client, 'work');
+  await request('api/agents/preview', { ...body, client: '/bin/sh' }, 400);
+  await request('api/agents/preview', { ...body, bin: '/bin/sh' }, 422);
+  const draft = { ...body, fingerprint, send: true };
+  await request('api/agents/draft', { ...draft, client: 'code' }, 409);
+  profiles.clients.work.model = 'changed';
+  save();
+  await request('api/agents/draft', draft, 409);
+});
+
+test('native CLI profiles repair through stdin and export approved versions as project files', (t) => {
+  const { cli, dir } = native(t);
+  const args = ['generate', 'urgent', sample('session')];
+  assert.equal(cli(...args).provider.client, 'work');
+  for (const client of ['code', 'work']) {
+    const draft = cli(...args, '--client', client, '--send');
+    assert.equal(draft.attempts, 2);
+    assert.equal(draft.generator.client, client);
+    const out = join(dir, client);
+    const exportArgs = ['export', draft.id, '--client', client, '--out', out];
+    assert.throws(() => cli(...exportArgs), /активную версию/);
+    const run = cli('trial', draft.id);
+    cli('publish', draft.id, '--approve', run.approval);
+    if (client === 'code') assert.throws(() => cli(...exportArgs, '--mode', 'team'), /Agent Teams/);
+    const mode = client === 'code' ? 'agent' : 'team';
+    const result = cli(...exportArgs, '--mode', mode);
+    assert.throws(() => cli(...exportArgs), /новый каталог/);
+    assert.equal(result.files.length, 2);
+    const skill = read(join(out, client === 'code' ? '.agents' : '.qwen', 'skills/fabric-urgent/SKILL.md'));
+    assert.ok(skill.includes('fabric invoke urgent input.json --expected ' + draft.id));
+    assert.doesNotMatch(skill, /Alpha|Бери на вход|North|synthetic-ticket|priority|--send/);
+    if (client === 'code') {
+      assert.match(read(join(out, '.codex/agents/urgent-reviewer.toml')), /developer_instructions/);
+      assert.doesNotMatch(skill, /team_create/);
+    } else {
+      assert.match(read(join(out, '.qwen/agents/urgent-reviewer.md')), /name: urgent-reviewer/);
+      assert.match(skill, /team_create[\s\S]+task_create[\s\S]+send_message[\s\S]+team_delete/);
+    }
+  }
 });

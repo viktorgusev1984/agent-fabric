@@ -63,12 +63,17 @@ fn preview(db: &Connection, b: &V) -> Result<V> {
     );
     provider::check(&selected)?;
     let source = json!({"format":fmt,"turns":turns,"skipped":skipped,"include_replies":replies,"fingerprint":hash(&selected)});
-    let prompt = format!(
-        "Plan schema (JSON Schema):\n{}\n{}",
-        parse(include_str!("plan.schema.json"))?,
-        include_str!("prompt.txt").trim_end()
-    );
-    let mut review = json!({"name":name,"base":head(db,name)?.0,"source":source,"messages":[{"role":"system","content":prompt},{"role":"user","content":selected.to_string()}],"provider":provider::config()?});
+    let provider = harness::select(b.get("client").map(text).transpose()?)?;
+    let skill = include_str!("../skills/fabric-plan/SKILL.md").trim_end();
+    let prompt = if provider["client"].is_string() {
+        skill.to_owned()
+    } else {
+        format!(
+            "Plan schema (JSON Schema):\n{}\n{skill}",
+            parse(include_str!("plan.schema.json"))?
+        )
+    };
+    let mut review = json!({"name":name,"base":head(db,name)?.0,"source":source,"messages":[{"role":"system","content":prompt},{"role":"user","content":selected.to_string()}],"provider":provider});
     review["generation"] = generation::settings(&review["provider"])?;
     review["fingerprint"] = hash(&review).into();
     Ok(review)
@@ -142,7 +147,9 @@ fn listing(db: &Connection) -> Result<V> {
     Ok(plans.into())
 }
 fn check_model(d: &V) -> Result<()> {
-    if !d["runtime"].is_null() && provider::config()? != d["runtime"] {
+    if !d["runtime"].is_null()
+        && harness::select(Some(d["runtime"]["client"].as_str().unwrap_or("http")))? != d["runtime"]
+    {
         return Err(conflict("Изменился провайдер LLM"));
     }
     Ok(())

@@ -62,6 +62,8 @@ export interface Review {
   approval: string;
 }
 export interface Provider {
+  client?: string;
+  kind?: string;
   model: string;
   base: string;
 }
@@ -96,6 +98,7 @@ export interface Agent extends Omit<AgentSummary, 'title'> {
   };
 }
 export interface DraftSource {
+  client?: string;
   name: string;
   session: string;
   turns: string | null;

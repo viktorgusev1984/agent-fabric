@@ -135,6 +135,7 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
             ));
         }
         ["api", "agents"] => catalog::handle(f, "list", "", &V::Null)?,
+        ["api", "agents", "clients"] => harness::clients()?,
         ["api", "agents", id] => catalog::handle(f, "show", id, &V::Null)?,
         _ => return Err(absent("Страница не найдена")),
     };

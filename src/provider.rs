@@ -51,6 +51,9 @@ pub fn object(s: &str) -> Result<V> {
 // assistant response is eligible for plan validation and correction.
 pub fn request(config: &V, messages: &V, object_mode: bool, ollama: bool) -> Result<String> {
     ensure!(!config.is_null(), "Настройте провайдера LLM");
+    if config["client"].is_string() {
+        return harness::request(config, messages, object_mode);
+    }
     let mut body = json!({"model":config["model"],"messages":messages,"stream":false});
     if object_mode {
         body["response_format"] = json!({"type":"json_object"})

@@ -18,6 +18,9 @@ pub fn settings(provider: &V) -> Result<V> {
         Ok(s) if matches!(s.as_str(), "0" | "1" | "2") => s.parse::<u8>()?,
         _ => bail!("FABRIC_GENERATION_REPAIRS должен быть 0, 1 или 2"),
     };
+    if provider["client"].is_string() {
+        return Ok(json!({"max_attempts":1+repairs,"profile":provider["kind"]}));
+    }
     let profile = std::env::var("FABRIC_GENERATION_PROFILE").unwrap_or_else(|_| "default".into());
     ensure!(
         profile == "default" || (profile == "ollama" && local),

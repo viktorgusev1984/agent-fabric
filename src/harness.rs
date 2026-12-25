@@ -1,0 +1,281 @@
+//! Trusted, operator-defined CLI profiles. Requests can select only an existing ID.
+use super::*;
+use serde::Deserialize;
+use std::io::Seek;
+use std::process::{Command, Stdio};
+
+const BASE: &str = "http://127.0.0.1:11434/v1";
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    default: String,
+    clients: BTreeMap<String, Client>,
+}
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Client {
+    kind: String,
+    bin: PathBuf,
+    model: String,
+    #[serde(default)]
+    sandbox: Option<String>,
+    #[serde(default)]
+    project_dir: Option<String>,
+    #[serde(default)]
+    teams: bool,
+}
+impl Client {
+    fn describe(&self, id: &str) -> Result<V> {
+        let binding = hash(&serde_json::to_value(self)?);
+        Ok(
+            json!({"client":id,"kind":self.kind,"model":self.model,"base":BASE,"binding":binding,"teams":self.teams}),
+        )
+    }
+}
+fn registry() -> Result<Registry> {
+    let Some(file) = std::env::var_os("FABRIC_CLIENTS_FILE") else {
+        return Ok(Registry {
+            default: "http".into(),
+            ..Registry::default()
+        });
+    };
+    let data = parse(&read_limited(fs::File::open(file)?, 64 * 1024)?)?;
+    let r: Registry = serde_json::from_value(data).context("Проверьте FABRIC_CLIENTS_FILE")?;
+    ensure!(
+        r.default == "http" || r.clients.contains_key(&r.default),
+        "Неизвестный клиент по умолчанию"
+    );
+    for (id, c) in &r.clients {
+        ensure!(
+            id != "http"
+                && re!("^[a-z][a-z0-9-]{0,47}$").is_match(id)
+                && c.bin.is_absolute()
+                && re!("^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$").is_match(&c.model)
+                && match c.kind.as_str() {
+                    "codex" => c.sandbox.is_none() && c.project_dir.is_none() && !c.teams,
+                    "qwen-code" =>
+                        matches!(c.sandbox.as_deref(), None | Some("bash"))
+                            && c.project_dir
+                                .as_deref()
+                                .is_none_or(|d| re!(r"^\.[a-z][a-z0-9-]{0,47}$").is_match(d)),
+                    _ => false,
+                },
+            "Некорректный профиль клиента"
+        );
+    }
+    Ok(r)
+}
+pub fn clients() -> Result<V> {
+    let r = registry()?;
+    let mut items = r
+        .clients
+        .iter()
+        .map(|(id, c)| c.describe(id))
+        .collect::<Result<Vec<_>>>()?;
+    let mut http = provider::config()?;
+    if !http.is_null() {
+        http["client"] = json!("http");
+        http["kind"] = json!("http");
+        items.push(http);
+    }
+    Ok(json!({"default":r.default,"clients":items}))
+}
+pub fn select(id: Option<&str>) -> Result<V> {
+    let r = registry()?;
+    let id = id.unwrap_or(&r.default);
+    if id == "http" {
+        return provider::config();
+    }
+    r.clients
+        .get(id)
+        .context("Неизвестный клиент")?
+        .describe(id)
+}
+
+fn answer(kind: &str, raw: &str) -> Result<String> {
+    let fail = "Неполный ответ клиента или вызов инструментов";
+    let mut answer = None;
+    if kind == "qwen-code" {
+        let events = parse(raw)?;
+        let result = list(&events)?.last().context(fail)?;
+        ensure!(
+            result["type"] == "result"
+                && result["subtype"] == "success"
+                && result["is_error"] == false
+                && result["stats"]["tools"]["totalCalls"] == 0,
+            "{fail}"
+        );
+        answer = result["result"].as_str().map(str::to_owned);
+    } else {
+        let mut complete = false;
+        for line in raw.lines().filter(|s| !s.trim().is_empty()) {
+            let e = parse(line)?;
+            ensure!(!complete, "{fail}");
+            let item = &e["item"];
+            match e["type"].as_str() {
+                Some("thread.started" | "turn.started") => (),
+                Some("item.completed" | "item.started") => match item["type"].as_str() {
+                    Some("reasoning") => (),
+                    Some("error") if item["severity"] == "warning" => (),
+                    Some("agent_message") => {
+                        if e["type"] == "item.completed" {
+                            answer = Some(text(&item["text"])?.to_owned())
+                        }
+                    }
+                    _ => bail!("{fail}"),
+                },
+                Some("turn.completed") => complete = true,
+                _ => bail!("{fail}"),
+            }
+        }
+        ensure!(complete, "{fail}");
+    }
+    answer
+        .filter(|s| !s.trim().is_empty() && s.len() <= 128 * 1024)
+        .context(fail)
+}
+
+pub fn request(config: &V, messages: &V, object: bool) -> Result<String> {
+    let r = registry()?;
+    let id = text(&config["client"])?;
+    let c = r.clients.get(id).context("Неизвестный клиент")?;
+    ensure!(c.describe(id)? == *config, "Профиль клиента изменился");
+    let dir = tempfile::tempdir()?;
+    let mut cmd = Command::new(&c.bin);
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("CODEX_HOME", dir.path())
+        .env("OPENAI_API_KEY", "local")
+        .env("NO_PROXY", "*")
+        .env("NO_COLOR", "1")
+        .current_dir(dir.path());
+    let format = if object {
+        "Return only JSON without markdown."
+    } else {
+        "Return only the requested text."
+    };
+    if c.kind == "codex" {
+        cmd.args([
+            "exec",
+            "--oss",
+            "--local-provider",
+            "ollama",
+            "--model",
+            &c.model,
+            "--ephemeral",
+            "--ignore-user-config",
+            "--skip-git-repo-check",
+            "--no-subagents",
+            "--sandbox",
+            "read-only",
+            "--web-search",
+            "disabled",
+            "--disable",
+            "shell_tool",
+            "--json",
+            "-",
+        ]);
+    } else {
+        if let Some(s) = &c.sandbox {
+            cmd.args(["--sandbox", s]);
+        }
+        cmd.args([
+            "--safe-mode",
+            "--auth-type",
+            "openai",
+            "--openai-base-url",
+            BASE,
+            "--model",
+            &c.model,
+            "--max-tool-calls",
+            "0",
+            "--max-session-turns",
+            "1",
+            "--telemetry=false",
+            "--system-prompt",
+            &format!("{format} Never call tools. /no_think"),
+            "--output-format",
+            "json",
+            "-p",
+            &format!("{format} /no_think"),
+        ]);
+    }
+    // Anonymous files avoid pipe deadlocks, argv disclosure and inherited terminal input.
+    let mut input = tempfile::tempfile_in(dir.path())?;
+    for m in list(messages)? {
+        writeln!(input, "{}:\n{}", text(&m["role"])?, text(&m["content"])?)?;
+    }
+    writeln!(input, "{format} Never use tools. /no_think")?;
+    ensure!(
+        input.stream_position()? <= 192 * 1024,
+        "Запрос LLM слишком велик"
+    );
+    input.rewind()?;
+    let mut output = tempfile::tempfile_in(dir.path())?;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .stdin(input)
+        .stdout(output.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Не удалось запустить клиент")?;
+    let start = std::time::Instant::now();
+    const MAX: u64 = 2 * 1024 * 1024;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "Клиент завершился с ошибкой");
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(120) || output.metadata()?.len() > MAX {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Превышено время или размер ответа клиента")
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    output.rewind()?;
+    answer(&c.kind, &read_limited(output, MAX as usize)?)
+        .map_err(|_| anyhow!("Неполный ответ клиента или вызов инструментов"))
+}
+
+pub fn project(id: &str) -> Result<(String, bool, bool)> {
+    let mut r = registry()?;
+    let c = r
+        .clients
+        .remove(id)
+        .context("Для экспорта выберите профиль CLI")?;
+    let codex = c.kind == "codex";
+    let project = c.project_dir.unwrap_or_else(|| {
+        if codex {
+            ".codex".into()
+        } else {
+            ".qwen".into()
+        }
+    });
+    Ok((project, codex, c.teams))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_tools_and_incomplete_turns() {
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#;
+        assert!(answer("codex", message).is_err());
+        let tool = r#"{"type":"item.started","item":{"type":"command_execution"}}"#;
+        assert!(
+            answer(
+                "codex",
+                &format!("{tool}\n{message}\n{{\"type\":\"turn.completed\"}}")
+            )
+            .is_err()
+        );
+        assert!(answer("qwen-code",r#"[{"type":"result","subtype":"success","result":"ok","is_error":false,"stats":{"tools":{"totalCalls":1}}}]"#).is_err());
+    }
+}
