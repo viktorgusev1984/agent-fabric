@@ -391,9 +391,17 @@
       "type": "array"
     },
     "output": {
-      "pattern": "^[a-z][a-z0-9_]{0,47}$",
       "title": "Output",
-      "type": "string"
+      "oneOf": [
+        {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,47}$"},
+        {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,47}$"},
+          "uniqueItems": true,
+          "minItems": 2,
+          "maxItems": 15
+        }
+      ]
     },
     "example": {
       "additionalProperties": true,

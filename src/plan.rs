@@ -42,7 +42,7 @@ fn key(v: &V) -> Result<&str> {
     let name = text(v)?;
     ensure!(
         re!(r"^[a-z][a-z0-9_]{0,47}$").is_match(name),
-        "Неверное имя поля"
+        "Неверное имя поля. Начните со строчной латинской буквы, далее только a-z, 0-9 и _ (до 48 символов)"
     );
     Ok(name)
 }
@@ -67,103 +67,39 @@ pub fn validate(p: &V, turns: &V) -> Result<bool> {
         ),
         "Неверная схема агента"
     );
-    label(&p["name"], 240)?;
-    label(&p["purpose"], 800)?;
-    let inputs = list(&p["inputs"])?;
-    let steps = list(&p["steps"])?;
+    label(&p["name"], 240).context("name")?;
+    label(&p["purpose"], 800).context("purpose")?;
+    let inputs = list(&p["inputs"]).context("inputs")?;
+    let steps = list(&p["steps"]).context("steps")?;
     ensure!(
         (1..=12).contains(&inputs.len()) && (1..=16).contains(&steps.len()),
         "Неверное число входов или шагов"
     );
     let mut kinds = HashMap::new();
-    for i in inputs {
+    for (index, i) in inputs.iter().enumerate() {
         ensure!(
             exact(i, &["name", "type", "description"]),
-            "Неверная схема входа"
+            "Неверная схема inputs[{index}]. Нужны name, type, description"
         );
-        label(&i["description"], 240)?;
+        label(&i["description"], 240).map_err(|e| anyhow!("inputs[{index}].description: {e}"))?;
+        let name = key(&i["name"]).map_err(|e| anyhow!("inputs[{index}].name: {e}"))?;
+        let kind = match i["type"].as_str() {
+            Some(kind @ ("object" | "array" | "boolean" | "number" | "text")) => kind,
+            _ => bail!("inputs[{index}].type должен быть array, object, text, boolean или number"),
+        };
         ensure!(
-            kinds.insert(key(&i["name"])?, text(&i["type"])?).is_none(),
-            "Повтор входа"
+            kinds.insert(name, kind).is_none(),
+            "Повтор входа inputs[{index}].name"
         );
     }
     let mut used = HashSet::new();
     let mut calls = 0;
-    for step in steps {
-        let id = key(&step["id"])?;
-        let op = text(&step["op"])?;
-        let sources = list(&step["sources"])?;
-        let refs = sources.iter().map(key).collect::<Result<HashSet<_>>>()?;
-        ensure!(
-            !kinds.contains_key(id)
-                && (1..=16).contains(&refs.len())
-                && refs.len() == sources.len()
-                && refs.iter().all(|k| kinds.contains_key(k)),
-            "Повтор, цикл или неизвестная ссылка"
-        );
-        let evidence = list(&step["evidence"])?;
-        let available = list(turns)?;
-        ensure!(
-            (1..=32).contains(&evidence.len())
-                && evidence.iter().all(|i| i.is_u64() && available.contains(i)),
-            "Реплика вне выборки"
-        );
-        used.extend(refs.iter().copied());
-        if !matches!(op, "bundle" | "llm" | "render") {
-            let expected = if op == "pick" { "object" } else { "array" };
-            let kind = kinds[text(&sources[0])?];
-            ensure!(
-                refs.len() == 1 && (kind == expected || kind == "unknown"),
-                "Шагу нужен один вход {expected}"
-            );
+    for (index, step) in steps.iter().enumerate() {
+        let (id, result) = validate_step(step, turns, &kinds, &mut used)
+            .map_err(|e| anyhow!("steps[{index}]: {e:#}"))?;
+        if step["op"] == "llm" {
+            calls += 1;
         }
-        let mut keys = vec!["id", "op", "sources", "evidence"];
-        if matches!(op, "pick" | "pluck" | "filter" | "sort" | "group_count") {
-            keys.push("field");
-            label(&step["field"], 240)?;
-        }
-        let result = match op {
-            "pick" => "unknown",
-            "sum" | "count" => "number",
-            "bundle" | "group_count" => "object",
-            "sort" | "pluck" | "unique" => "array",
-            "filter" => {
-                keys.extend(["compare", "value"]);
-                ensure!(
-                    matches!(
-                        text(&step["compare"])?,
-                        "eq" | "ne" | "gt" | "ge" | "lt" | "le"
-                    ) && !step["value"].is_object()
-                        && !step["value"].is_array(),
-                    "Неверный фильтр"
-                );
-                "array"
-            }
-            "llm" => {
-                calls += 1;
-                keys.extend(["instruction", "returns"]);
-                label(&step["instruction"], 4000)?;
-                let k = text(&step["returns"])?;
-                ensure!(matches!(k, "text" | "object"), "Неверный тип ответа");
-                k
-            }
-            "render" => {
-                keys.push("template");
-                let s = label(&step["template"], 4000)?;
-                let rest = re!(SLOT).replace_all(s, "");
-                let slots = re!(SLOT)
-                    .captures_iter(s)
-                    .map(|c| c.get(1).unwrap().as_str())
-                    .collect::<HashSet<_>>();
-                ensure!(
-                    slots == refs && !rest.contains("{{") && !rest.contains("}}"),
-                    "Шаблон должен ссылаться ровно на свои входы"
-                );
-                "text"
-            }
-            _ => bail!("Недоступная операция"),
-        };
-        ensure!(exact(step, &keys), "Неверная схема шага");
         kinds.insert(id, result);
     }
     ensure!(calls <= 4, "Допустимо не более четырёх шагов LLM");
@@ -174,6 +110,102 @@ pub fn validate(p: &V, turns: &V) -> Result<bool> {
     check_inputs(p, &p["example"])?;
     Ok(calls > 0)
 }
+fn validate_step<'a>(
+    step: &'a V,
+    turns: &V,
+    kinds: &HashMap<&str, &str>,
+    used: &mut HashSet<&'a str>,
+) -> Result<(&'a str, &'a str)> {
+    let id = key(&step["id"]).context("id")?;
+    ensure!(
+        !kinds.contains_key(id),
+        "id совпадает с именем входа или другого шага"
+    );
+    let op = text(&step["op"]).context("op")?;
+    let sources = list(&step["sources"]).context("sources должен быть массивом имён")?;
+    let refs = sources
+        .iter()
+        .map(key)
+        .collect::<Result<HashSet<_>>>()
+        .context("sources")?;
+    ensure!(
+        (1..=16).contains(&refs.len())
+            && refs.len() == sources.len()
+            && refs.iter().all(|k| kinds.contains_key(k)),
+        "sources должен содержать от 1 до 16 разных имён входов или предыдущих шагов"
+    );
+    let evidence =
+        list(&step["evidence"]).context("evidence должен быть массивом номеров реплик")?;
+    let available = list(turns)?;
+    ensure!(
+        (1..=32).contains(&evidence.len())
+            && evidence.iter().all(|i| i.is_u64() && available.contains(i)),
+        "Реплика вне выборки"
+    );
+    used.extend(refs.iter().copied());
+    if !matches!(op, "bundle" | "llm" | "render") {
+        let expected = if op == "pick" { "object" } else { "array" };
+        let kind = kinds[text(&sources[0])?];
+        ensure!(refs.len() == 1, "sources должен содержать ровно один вход");
+        ensure!(
+            kind == expected || kind == "unknown",
+            "Шагу нужен один вход {expected}, получен {kind}"
+        );
+    }
+    let mut keys = vec!["id", "op", "sources", "evidence"];
+    if matches!(op, "pick" | "pluck" | "filter" | "sort" | "group_count") {
+        keys.push("field");
+        label(&step["field"], 240).context("field должен содержать одно имя поля")?;
+    }
+    let result = match op {
+        "pick" => "unknown",
+        "sum" | "count" => "number",
+        "bundle" | "group_count" => "object",
+        "sort" | "pluck" | "unique" => "array",
+        "filter" => {
+            keys.extend(["compare", "value"]);
+            ensure!(
+                matches!(
+                    text(&step["compare"])
+                        .context("compare должен быть eq, ne, gt, ge, lt или le")?,
+                    "eq" | "ne" | "gt" | "ge" | "lt" | "le"
+                ) && !step["value"].is_object()
+                    && !step["value"].is_array(),
+                "Неверный фильтр"
+            );
+            "array"
+        }
+        "llm" => {
+            keys.extend(["instruction", "returns"]);
+            label(&step["instruction"], 4000).context("instruction")?;
+            let k = text(&step["returns"]).context("returns")?;
+            ensure!(matches!(k, "text" | "object"), "Неверный тип ответа");
+            k
+        }
+        "render" => {
+            keys.push("template");
+            let s = label(&step["template"], 4000).context("template")?;
+            let rest = re!(SLOT).replace_all(s, "");
+            let slots = re!(SLOT)
+                .captures_iter(s)
+                .map(|c| c.get(1).unwrap().as_str())
+                .collect::<HashSet<_>>();
+            ensure!(
+                slots == refs && !rest.contains("{{") && !rest.contains("}}"),
+                "Шаблон должен ссылаться ровно на свои входы"
+            );
+            "text"
+        }
+        _ => bail!("Недоступная операция"),
+    };
+    ensure!(
+        exact(step, &keys),
+        "Неверная схема шага. Укажите только {}",
+        keys.join(", ")
+    );
+    Ok((id, result))
+}
+
 fn render(s: &str, args: &V) -> Result<V> {
     let values: HashMap<_, _> = args
         .as_object()

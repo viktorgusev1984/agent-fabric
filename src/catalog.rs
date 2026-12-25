@@ -93,6 +93,7 @@ fn draft(db: &Connection, b: &V) -> Result<V> {
     } else {
         let plan = provider::object(text(&b["response"])?)?;
         provider::check(&plan)?;
+        let plan = generation::compile(plan)?;
         let calls = plan::validate(&plan, &p["source"]["turns"])?;
         (plan, calls, 0)
     };

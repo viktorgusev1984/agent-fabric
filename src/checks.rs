@@ -181,6 +181,7 @@ pub fn repair(doc: &V, report: &V) -> Result<V> {
     let answer = provider::request(provider, &messages, true, policy["profile"] == "ollama")?;
     let fixed = provider::object(&answer)?;
     provider::check(&fixed)?;
+    let fixed = generation::compile(fixed)?;
     let calls = plan::validate(&fixed, turns)?;
     ensure!(
         inputs(&fixed)? == inputs(plan)?
