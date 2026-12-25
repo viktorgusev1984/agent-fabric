@@ -68,6 +68,7 @@ mod workbook;
 use engine::Factory;
 mod catalog;
 mod cli;
+mod generation;
 mod gitlab;
 mod learning;
 mod mcp;

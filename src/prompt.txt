@@ -18,3 +18,18 @@ object using instruction (at most four llm steps). No live tools or side effects
 If the task needs live data, use a supplied input snapshot where sufficient and state
 this in the purpose. For unsupported actions, ambiguous intent or insufficient evidence
 return {"unsupported":["reason"]}. Do not simulate completion of external actions.
+
+Check the result before responding:
+- Exactly six root fields: name, purpose, inputs, steps, output, example. Never put output in a step.
+- Use lowercase ASCII identifiers matching ^[a-z][a-z0-9_]{0,47}$ for input names, step ids and references.
+- Each input contains only name, type, description. example contains exactly the input names and synthetic values. No result or step keys.
+- Steps contain only id, sources, evidence, op and properties required by that specific op. The first step can reference only input names. Never repeat a JSON key.
+- Treat tools as historical metadata. The caller supplies the data as an input snapshot. Never use tool names as inputs or operations.
+- For a collection, use a single array input. Even for two numbers, sum requires ONE array of numbers. Never supply two scalar sources. count, sum and unique have no field property.
+- Prefer the shortest plan that meets the task. Use actual turn numbers from the transcript.
+
+Unrelated example for "Remove duplicate colors" on turn 42:
+{"name":"Distinct colors","purpose":"Remove duplicate colors from a supplied list","inputs":[{"name":"colors","type":"array","description":"Supplied colors"}],"steps":[{"id":"distinct","sources":["colors"],"evidence":[42],"op":"unique"}],"output":"distinct","example":{"colors":["red","red","blue"]}}
+Unrelated example for "Total the expenses" on turn 37:
+{"name":"Expense total","purpose":"Add supplied expenses","inputs":[{"name":"amounts","type":"array","description":"Expense amounts"}],"steps":[{"id":"total","sources":["amounts"],"evidence":[37],"op":"sum"}],"output":"total","example":{"amounts":[7,13,5]}}
+Design a new plan for the actual conversation. Never copy example turn numbers.

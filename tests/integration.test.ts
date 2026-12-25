@@ -14,15 +14,17 @@ const exec = promisify(execFile);
 const bin = './target/debug/fabric';
 const sample = (kind: string) => 'examples/agents/tickets-' + kind + '.json';
 const read = (path: string) => readFileSync(path, 'utf8');
-const env = { ...process.env, FABRIC_LLM_MODEL: '', FABRIC_LLM_API_KEY: '', FABRIC_LLM_BASE_URL: '' };
+const env: NodeJS.ProcessEnv = { ...process.env, FABRIC_LLM_MODEL: '', FABRIC_LLM_API_KEY: '', FABRIC_LLM_BASE_URL: '' };
+delete env.FABRIC_GENERATION_PROFILE;
+delete env.FABRIC_GENERATION_REPAIRS;
 function home(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'fabric-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
-async function start(t: TestContext) {
+async function start(t: TestContext, serverEnv = env) {
   const dir = home(t);
-  const proc = spawn(bin, ['--home', dir, 'serve', '--port', '0', '--demo'], { env });
+  const proc = spawn(bin, ['--home', dir, 'serve', '--port', '0', '--demo'], { env: serverEnv });
   t.after(async () => {
     if (proc.exitCode === null) {
       proc.kill();
@@ -288,4 +290,133 @@ test('reject remote HTTP, embedded credentials and query parameters before sendi
       /Требуется HTTPS/,
     );
   }
+});
+
+async function generationFixture(t: TestContext) {
+  const dir = home(t);
+  const calls: any[] = [];
+  const answers: (string | number)[] = [];
+  const http = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    calls.push(JSON.parse(raw));
+    const content = answers.shift();
+    if (typeof content !== 'string') {
+      res.writeHead(content ?? 500).end();
+      return;
+    }
+    res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content } }] }));
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  t.after(() => { http.close(); });
+  const addr = http.address();
+  assert.ok(addr && typeof addr === 'object');
+  const settings: NodeJS.ProcessEnv = {
+    ...env,
+    FABRIC_LLM_MODEL: 'test',
+    FABRIC_LLM_BASE_URL: 'http://127.0.0.1:' + addr.port + '/v1',
+  };
+  const cli = async (...args: string[]) =>
+    JSON.parse((await exec(bin, ['--home', dir, ...args], { env: settings })).stdout);
+  const args = ['generate', 'urgent', sample('session')];
+  const send = () => cli(...args, '--send');
+  return { calls, answers, settings, cli, args, send };
+}
+
+test('repair checks the example, retains only the last candidate and preserves the preview', async (t) => {
+  const { calls, answers, settings, cli, args, send } = await generationFixture(t);
+  settings.FABRIC_GENERATION_PROFILE = 'ollama';
+  const preview = await cli(...args);
+  assert.deepEqual(preview.generation, { max_attempts: 3, profile: 'ollama' });
+  assert.equal(calls.length, 0);
+  const valid = read(sample('plan'));
+  const invalid = JSON.parse(valid);
+  invalid.steps[0].evidence = [999];
+  const brokenExample = JSON.parse(valid);
+  brokenExample.example.tickets = [{}];
+  answers.push(JSON.stringify(invalid), JSON.stringify(brokenExample), valid, valid);
+  const draft = await send();
+  assert.equal(draft.attempts, 3);
+  assert.equal(draft.active, false);
+  assert.deepEqual(draft.runs, []);
+  assert.deepEqual(draft.plan, JSON.parse(valid));
+  assert.equal((await cli('agents')).length, 1);
+  assert.equal(calls.length, 3);
+  for (const body of calls) {
+    assert.equal(body.model, 'test');
+    assert.equal(body.reasoning_effort, 'none');
+    assert.equal(body.temperature, 0.2);
+    assert.deepEqual(body.response_format, { type: 'json_object' });
+    assert.deepEqual(body.messages.slice(0, 2), preview.messages);
+  }
+  assert.equal(calls[0].messages.length, 2);
+  assert.equal(calls[1].messages[2].role, 'assistant');
+  assert.deepEqual(JSON.parse(calls[1].messages[2].content), invalid);
+  assert.match(calls[1].messages[3].content, /Реплика вне выборки/);
+  assert.equal(calls[2].messages.length, 4);
+  assert.deepEqual(JSON.parse(calls[2].messages[2].content), brokenExample);
+  assert.match(calls[2].messages[3].content, /обязательное поле/);
+  const again = await send();
+  assert.equal(again.attempts, 1);
+  assert.equal(again.id, draft.id);
+});
+
+test('malformed JSON can be regenerated without echoing unparsed content', async (t) => {
+  const { calls, answers, send } = await generationFixture(t);
+  answers.push('{"name":"bad-value","name":"duplicate"}', read(sample('plan')));
+  assert.equal((await send()).attempts, 2);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].messages.length, 3);
+  assert.match(calls[1].messages[2].content, /Невалидный JSON/);
+  assert.doesNotMatch(JSON.stringify(calls[1]), /bad-value/);
+  assert.equal(calls[1].reasoning_effort, undefined);
+});
+
+test('agent studio previews the repair budget and shows the actual request count', async (t) => {
+  const { calls, answers, settings } = await generationFixture(t);
+  const { url } = await start(t, settings);
+  answers.push('{}', read(sample('plan')));
+  await exec(process.execPath, ['tests/agents.ts', new URL(url).port, 'repair'], { timeout: 15000 });
+  assert.equal(calls.length, 2);
+});
+
+test('bounded repairs, disabled repairs, imports and terminal errors never leave a draft', async (t) => {
+  const { calls, answers, settings, cli, args, send } = await generationFixture(t);
+  answers.push('{}', '{}', '{}');
+  await assert.rejects(send(), /3 запрос/);
+  assert.equal(calls.length, 3);
+  for (const [response, error] of [
+    ['{"unsupported":["external"]}', /недоступные действия/],
+    ['{"password":"example"}', /возможный секрет/],
+    ['password=example', /возможный секрет/],
+    [429, /HTTP 429/],
+  ] as const) {
+    const before = calls.length;
+    answers.push(response);
+    await assert.rejects(send(), error);
+    assert.equal(calls.length, before + 1);
+  }
+  settings.FABRIC_GENERATION_REPAIRS = '0';
+  answers.push('{}');
+  await assert.rejects(send(), /Неверная схема/);
+  assert.equal(calls.length, 8);
+  await assert.rejects(cli(...args, '--response', sample('session')));
+  settings.FABRIC_GENERATION_REPAIRS = '3';
+  await assert.rejects(send(), /FABRIC_GENERATION_REPAIRS/);
+  assert.equal(calls.length, 8);
+  assert.deepEqual(await cli('agents'), []);
+});
+
+test('paid endpoints default to a single request and the budget is bound to the preview', async (t) => {
+  const { cli, settings, args } = await generationFixture(t);
+  settings.FABRIC_LLM_BASE_URL = 'https://example.invalid/v1';
+  const before = await cli(...args);
+  assert.equal(before.generation.max_attempts, 1);
+  settings.FABRIC_GENERATION_REPAIRS = '1';
+  const after = await cli(...args);
+  assert.equal(after.generation.max_attempts, 2);
+  assert.notEqual(before.fingerprint, after.fingerprint);
+  settings.FABRIC_GENERATION_PROFILE = 'ollama';
+  await assert.rejects(cli(...args), /локального HTTP/);
 });

@@ -85,6 +85,7 @@ enum Command {
         turns: Option<String>,
         #[arg(long)]
         include_replies: bool,
+        /// Отправить запрос с указанным в предпросмотре лимитом попыток
         #[arg(long, conflicts_with = "response")]
         send: bool,
         #[arg(long)]

@@ -118,6 +118,8 @@ async function openPlan(doc: Agent) {
   await list();
   if (!active && doc.revision !== doc.base)
     return 'Версия устарела. Для активации подготовьте новый план.';
+  if (doc.attempts && doc.attempts > 1)
+    return 'Модель исправила план. Запросов к модели — ' + doc.attempts + '. Проверьте результат.';
 }
 
 el('new').onclick = () =>
@@ -142,7 +144,7 @@ el('preview').onclick = () =>
       turns: el('turns').value.trim() || null,
       replies: el('replies').checked,
     };
-    const { fingerprint, provider, messages, source: meta } = await api<Preview>('/preview', request);
+    const { fingerprint, provider, generation, messages, source: meta } = await api<Preview>('/preview', request);
     source = { ...request, fingerprint };
     el('context').textContent =
       'Выбраны реплики ' +
@@ -150,7 +152,11 @@ el('preview').onclick = () =>
       (meta.skipped.length ? '. Пропущены как разовые ' + meta.skipped.join(', ') : '');
     el('selection').textContent = pretty(JSON.parse(messages[1].content));
     el('messages').textContent = pretty(messages);
-    el('provider').textContent = provider ? destination(provider) : 'Провайдер LLM не настроен.';
+    el('provider').textContent = provider && generation
+      ? destination(provider) + (generation.max_attempts > 1
+        ? `. До ${generation.max_attempts} запросов. При исправлении модель повторно получит фрагмент, ошибку и, если возможно, предыдущий план.`
+        : '. Один запрос без автоматических исправлений.')
+      : 'Провайдер LLM не настроен.';
     el('send').hidden = !provider;
     el('review').hidden = false;
   });

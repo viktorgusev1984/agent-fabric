@@ -73,6 +73,7 @@ export interface AgentSummary {
   active: boolean;
 }
 export interface Agent extends Omit<AgentSummary, 'title'> {
+  attempts?: number;
   base: number;
   runtime: Provider | null;
   generator: Provider | 'harness';
@@ -102,6 +103,7 @@ export interface DraftSource {
   fingerprint: string;
 }
 export interface Preview {
+  generation: { max_attempts: number; profile: string } | null;
   fingerprint: string;
   provider: Provider | null;
   messages: { content: string }[];
