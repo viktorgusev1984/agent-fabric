@@ -59,6 +59,35 @@
     </details>
     <div class="studio">
       <div class="card" id="goals">
+        <details id="settings">
+          <summary>Харнесы, модели и авторизация</summary>
+          <section>
+            <label>Доверенный профиль<select id="preferred"></select></label>
+            <p id="profileInfo"></p>
+            <div class="row"><button id="prefer">Использовать в этом браузере</button>
+              <button id="probe">Отправить тест «Return only OK»</button></div>
+            <small>Тест может тарифицироваться. Вход в учётную запись выполняется в самом CLI. Ключи и пароли здесь не нужны.</small>
+            <details>
+              <summary>Собрать файл профилей CLI</summary>
+              <section>
+                <p>Добавьте один или несколько профилей. Для применения сохраните файл вне Git, задайте FABRIC_CLIENTS_FILE и перезапустите сервер. Сервер не запускает программы из формы.</p>
+                <div class="triggerInputs">
+                  <label>Имя профиля<input id="profileName" placeholder="local"></label>
+                  <label>Харнес<select id="profileKind"><option value="qwen-code">Qwen Code / совместимый CLI</option><option value="codex">Codex</option></select></label>
+                  <label>Исполняемый файл<input id="profileBin" placeholder="/opt/bin/qwen"></label>
+                  <label>Модель<input id="profileModel" placeholder="qwen3:8b"></label>
+                  <label>Способ входа CLI<input id="profileAuth" placeholder="Пусто для Ollama"></label>
+                  <label>Каталог проекта CLI<input id="profileDir" placeholder=".qwen"></label>
+                  <label class="check"><input id="profileTeams" type="checkbox">Поддерживает Teams</label>
+                  <label class="check"><input id="profileSandbox" type="checkbox">Песочница bash</label>
+                </div>
+                <button id="profileAdd">Добавить или обновить</button>
+                <label>По умолчанию в файле<select id="fileDefault"></select></label>
+                <div class="row"><button id="profileDelete">Удалить выбранный из файла</button><button id="downloadProfiles">Скачать clients.local.json</button></div>
+              </section>
+            </details>
+          </section>
+        </details>
         <details>
           <summary>Карта фабрики и сравнение версий</summary>
           <section>

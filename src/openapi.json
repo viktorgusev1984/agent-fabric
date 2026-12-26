@@ -1453,6 +1453,42 @@
           }
         ]
       }
+    },
+    "/api/agents/probe": {
+      "post": {
+        "summary": "Probe",
+        "operationId": "probe_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Probe"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2204,6 +2240,22 @@
             "type": "string"
           }
         }
+      },
+      "Probe": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "type": "object"
+          },
+          "send": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "profile",
+          "send"
+        ]
       }
     }
   }

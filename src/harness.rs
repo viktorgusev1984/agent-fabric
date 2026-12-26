@@ -93,7 +93,12 @@ pub fn clients() -> Result<V> {
         http["kind"] = json!("http");
         items.push(http);
     }
-    Ok(json!({"default":r.default,"clients":items}))
+    let auth_modes = r
+        .clients
+        .iter()
+        .map(|(id, c)| (id, c.auth_type.as_deref().unwrap_or("Ollama")))
+        .collect::<BTreeMap<_, _>>();
+    Ok(json!({"default":r.default,"clients":items,"auth_modes":auth_modes}))
 }
 pub fn select(id: Option<&str>) -> Result<V> {
     let r = registry()?;

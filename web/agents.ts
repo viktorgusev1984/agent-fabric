@@ -937,14 +937,81 @@ for (const mode of ['structure','runningMap','pastMap']) {
   });
 }
 
+function profileInfo(){
+  const profile=discussProfiles.get(el('preferred').value);
+  el('profileInfo').textContent=profile ? destination(profile)+(profile.teams?' · Teams':'') : 'Для подключения создайте файл профилей.';
+}
+el('preferred').onchange=profileInfo;
+el('prefer').onclick=()=>action(async()=>{
+  const id=el('preferred').value, profile=discussProfiles.get(id);
+  if(!profile)throw Error('Выберите профиль');
+  localStorage.setItem('fabric.profile',JSON.stringify(profile));
+  el('client').value=el('mapClient').value=id;
+  forgetPreview();
+  return 'Профиль сохранён для новых агентов. Действующие версии сохранили свои привязки.';
+});
+el('probe').onclick=()=>action(async()=>{
+  const profile=discussProfiles.get(el('preferred').value);
+  if(!profile)throw Error('Выберите профиль');
+  const result=await api<{elapsed_ms:number}>('/probe',{profile,send:true});
+  return 'Профиль ответил OK · '+result.elapsed_ms+' мс';
+});
+
+// The server never accepts executable paths or mutates the trusted registry.
+const profileFile=new Map<string,object>();
+function renderFile(){
+  el('fileDefault').replaceChildren();
+  for(const name of profileFile.keys()){
+    const option=document.createElement('option');
+    option.value=option.textContent=name;
+    el('fileDefault').append(option);
+  }
+}
+el('profileKind').onchange=()=>{
+  for(const field of ['profileAuth','profileDir','profileTeams','profileSandbox'])
+    el(field).disabled=el('profileKind').value==='codex';
+};
+el('profileAdd').onclick=()=>action(async()=>{
+  const name=el('profileName').value.trim(), kind=el('profileKind').value;
+  const model=el('profileModel').value.trim(), bin=el('profileBin').value.trim();
+  const auth=el('profileAuth').value.trim(), project=el('profileDir').value.trim();
+  const slug=/^[a-z][a-z0-9-]{0,47}$/;
+  if(!slug.test(name)||name==='http'||!bin.startsWith('/')||!(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/).test(model))
+    throw Error('Укажите имя латиницей, абсолютный путь и модель.');
+  if(kind==='qwen-code' && ((auth&&!slug.test(auth)) || (project&&!/^\.[a-z][a-z0-9-]{0,47}$/.test(project))))
+    throw Error('Проверьте название способа входа и каталог проекта.');
+  profileFile.set(name,{kind,model,bin,...(kind==='qwen-code'?{
+    auth_type:auth||undefined,project_dir:project||undefined,
+    teams:el('profileTeams').checked,sandbox:el('profileSandbox').checked?'bash':undefined
+  }:{})});
+  const previous=el('fileDefault').value;
+  renderFile();
+  el('fileDefault').value=previous||name;
+  return 'Профилей в файле — '+profileFile.size;
+});
+el('profileDelete').onclick=()=>{profileFile.delete(el('fileDefault').value);renderFile();};
+el('downloadProfiles').onclick=()=>action(async()=>{
+  if(!profileFile.size)throw Error('Сначала добавьте профиль');
+  const data=pretty({default:el('fileDefault').value,clients:Object.fromEntries(profileFile)});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([data],{type:'application/json'}));
+  a.download='clients.local.json';
+  a.click();
+  window.setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+});
+
 action(async () => {
   await list();
-  const profiles = await api<{ default: string; clients: Provider[] }>('/clients');
+  const profiles = await api<{ default: string; clients: Provider[]; auth_modes: Record<string,string> }>('/clients');
   for (const profile of profiles.clients) {
     const option = document.createElement('option');
     option.value = profile.client!;
     option.textContent = option.value + ' · ' + profile.model;
     el('client').append(option);
+    const preference=document.createElement('option');
+    preference.value=option.value;
+    preference.textContent=[option.value, profile.kind, profile.model,profiles.auth_modes[option.value]??'HTTP'].join(' · ');
+    el('preferred').append(preference);
     const chatOption=document.createElement('option');
     chatOption.value=option.value;
     chatOption.textContent=destination(profile);
@@ -961,6 +1028,13 @@ action(async () => {
     option.value = '';
     el('client').append(option);
   } else {
-    el('client').value = profiles.default;
+    let chosen=profiles.default;
+    try{
+      const saved=localStorage.getItem('fabric.profile');
+      if(saved && profiles.clients.some(p=>JSON.stringify(p)===saved)) chosen=JSON.parse(saved).client;
+    }catch{ /* Storage is optional. */ }
+    if(!discussProfiles.has(chosen))chosen=profiles.clients[0].client!;
+    el('preferred').value=el('mapClient').value=el('client').value=chosen;
+    profileInfo();
   }
 });

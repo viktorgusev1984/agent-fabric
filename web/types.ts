@@ -62,6 +62,7 @@ export interface Review {
   approval: string;
 }
 export interface Provider {
+  teams?: boolean;
   client?: string;
   kind?: string;
   model: string;

@@ -1127,3 +1127,16 @@ test('progress reports failures, never request bodies, and rejects reused IDs',a
   assert.doesNotMatch(JSON.stringify(log),/missing|sensitive/);
   await request('api/agents/invoke',{name:'missing',expected:'none',inputs:{}},400,headers);
 });
+
+test('profile probes require consent and an unchanged registered client',async t=>{
+  const {profiles,settings,save}=native(t);
+  Object.assign(profiles.clients.work,{auth_type:'account'});
+  save();
+  const {request}=await start(t,settings);
+  const info=await request('api/agents/clients');
+  assert.equal(info.auth_modes.work,'account');
+  const profile=info.clients.find(p=>p.client==='work');
+  await request('api/agents/probe',{profile,send:false},400);
+  await request('api/agents/probe',{profile:{...profile,model:'foreign'},send:true},400);
+  await request('api/agents/probe',{profile,bin:'/bin/sh',send:true},422);
+});
