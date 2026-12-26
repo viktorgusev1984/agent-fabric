@@ -108,6 +108,7 @@ export interface DraftSource {
   fingerprint: string;
 }
 export interface Preview {
+  excluded?: { filtered: number; outside_range: number };
   generation: { max_attempts: number; profile: string } | null;
   fingerprint: string;
   provider: Provider | null;

@@ -25,8 +25,10 @@ one or more per declared source. llm transforms its named JSON sources into text
 object using instruction (at most four llm steps). No live tools or side effects.
 The caller supplies snapshots at invocation time. For a read-only question about a
 collection, ALWAYS accept its snapshot as an array input even when the conversation
-does not include the data. State this assumption in purpose. Do not fetch the data. For unsupported actions, ambiguous intent or insufficient evidence
-return {"unsupported":["reason"]}. Do not simulate completion of external actions.
+does not include the data. State this assumption in purpose. Do not fetch the data.
+If the owner left an essential choice unresolved or evidence is insufficient, return only
+{"clarify":"one short question in the owner’s language?"}. Never guess a business rule.
+For unsupported actions return {"unsupported":["reason"]}. Do not simulate completion of external actions.
 
 Input types are array, object, text, number or boolean. For pick, pluck, filter,
 sort and group_count include field. For filter also include compare and value.

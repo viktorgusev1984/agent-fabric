@@ -377,7 +377,7 @@ impl Run<'_> {
             .collect::<Vec<_>>();
         let information = json!({"objective":self.g.objective,"options":options,"answers":answers});
         provider::check(&information)?;
-        let mut retry = self.g.retry_choice;
+        let mut retry_reason = None;
         let a = loop {
             let profile = harness::select(Some(id)).unwrap_or_default();
             if profile.is_null() || hash(&profile) != self.d["client_hash"] {
@@ -401,27 +401,37 @@ impl Run<'_> {
             let remaining = json!({"steps":budget.steps-spent_count(&self.d,"steps"),
                 "attempts":budget.attempts-spent_count(&self.d,"attempts"),"seconds":timeout.as_secs(),
                 "model_calls":budget.model_calls-spent_count(&self.d,"model_calls")});
-            let messages = json!([{"role":"system","content":include_str!("../skills/fabric-choice/SKILL.md")},
+            let mut skill = include_str!("../skills/fabric-choice/SKILL.md").to_owned();
+            if retry_reason == Some("invalid_object") {
+                skill.push_str("\nThe previous response was not a single JSON object. No markdown, arrays or explanations. Return one matching answer or the null decision.");
+            }
+            let messages = json!([{"role":"system","content":skill},
                 {"role":"user","content":json!({"goal":information,"remaining":remaining}).to_string()}]);
             let answer = provider::request_timed(&profile, &messages, true, false, timeout);
             self.remaining()?;
             self.d["uncertain"] = V::Null;
             // Only retry a missing response or unparseable JSON. A structured decision
             // always goes through policy exactly once, including invalid references.
-            match answer.and_then(|raw| provider::object(&raw)) {
-                Ok(object) => break object,
-                Err(_) if retry => {
-                    retry = false;
-                    self.event(json!({"action":"retry_choice","reason":"missing_response"}));
-                    std::thread::sleep(self.remaining()?.min(Duration::from_secs(1)));
-                }
-                Err(_) => {
-                    return Err(self.fail(
-                        "verification_failed",
-                        "Модель не вернула проверяемое решение",
-                    ));
-                }
+            let reason = match answer {
+                Ok(raw) => match provider::object(&raw) {
+                    Ok(object) => break object,
+                    Err(_) => "invalid_object",
+                },
+                Err(_) => "client_failure",
+            };
+            // Store only a category. Client diagnostics and rejected output may
+            // contain private data and must not enter the trace or the retry.
+            if !self.g.retry_choice || retry_reason.is_some() {
+                self.event(json!({"action":"choice_failed","reason_code":reason}));
+                return Err(self.fail(
+                    "verification_failed",
+                    "Модель не вернула проверяемое решение",
+                ));
             }
+            retry_reason = Some(reason);
+            self.event(json!({"action":"retry_choice","reason_code":reason}));
+            let pause = if reason == "client_failure" { 3 } else { 1 };
+            std::thread::sleep(self.remaining()?.min(Duration::from_secs(pause)));
         };
         if !exact(&a, &["choice", "observation", "evidence"]) {
             return Err(self.fail("verification_failed", "Модель изменила формат выбора"));

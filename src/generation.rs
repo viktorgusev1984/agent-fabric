@@ -131,6 +131,16 @@ pub fn generate(preview: &V) -> Result<(V, bool, u64)> {
         // Never feed secrets, refusals or an unsupported task back into the model.
         if let Ok(plan) = &parsed {
             provider::check(plan)?;
+            if let Some(value) = plan.get("clarify") {
+                let question = text(value)?.trim();
+                ensure!(
+                    exact(plan, &["clarify"])
+                        && (1..=320).contains(&question.chars().count())
+                        && !question.chars().any(char::is_control),
+                    "Нужно уточнение задачи. Дополните указания владельца"
+                );
+                bail!("Вопрос модели перед созданием плана — {question}");
+            }
             ensure!(
                 plan.get("unsupported").is_none(),
                 "Для задачи нужны недоступные действия"

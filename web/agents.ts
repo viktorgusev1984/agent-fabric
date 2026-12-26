@@ -186,12 +186,14 @@ el('preview').onclick = () =>
       turns: el('turns').value.trim() || null,
       replies: el('replies').checked,
     };
-    const { fingerprint, provider, generation, messages, source: meta } = await api<Preview>('/preview', request);
+    const { fingerprint, provider, generation, messages, excluded, source: meta } = await api<Preview>('/preview', request);
     source = { ...request, fingerprint };
     el('context').textContent =
       'Выбраны реплики ' +
       meta.turns.join(', ') +
-      (meta.skipped.length ? '. Пропущены как разовые ' + meta.skipped.join(', ') : '');
+      (meta.skipped.length ? '. Пропущены как разовые ' + meta.skipped.join(', ') : '') +
+      (excluded?.filtered ? '. Исключено при отборе ветки и сообщений владельца — ' + excluded.filtered : '') +
+      (excluded?.outside_range ? '. Вне диапазона — ' + excluded.outside_range : '');
     el('selection').textContent = pretty(JSON.parse(messages[1].content));
     el('messages').textContent = pretty(messages);
     el('provider').textContent = provider && generation

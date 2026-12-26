@@ -30,7 +30,8 @@ pub(crate) fn load(db: &Connection, id: &str) -> Result<V> {
 }
 fn preview(db: &Connection, b: &V) -> Result<V> {
     let name = name(b)?;
-    let (fmt, start, messages) = session::read(text(&b["session"])?, b["turns"].as_str())?;
+    let (fmt, start, messages, excluded) =
+        session::inspect(text(&b["session"])?, b["turns"].as_str())?;
     let replies = b["replies"] == true;
     let (mut selected, mut skipped, mut turns) = (vec![], vec![], vec![]);
     for (i, t) in messages.iter().enumerate() {
@@ -74,6 +75,7 @@ fn preview(db: &Connection, b: &V) -> Result<V> {
         )
     };
     let mut review = json!({"name":name,"base":head(db,name)?.0,"source":source,"messages":[{"role":"system","content":prompt},{"role":"user","content":selected.to_string()}],"provider":provider});
+    review["excluded"] = excluded;
     review["generation"] = generation::settings(&review["provider"])?;
     review["fingerprint"] = hash(&review).into();
     Ok(review)
@@ -119,13 +121,13 @@ fn draft(db: &Connection, b: &V) -> Result<V> {
 fn show(db: &Connection, id: &str) -> Result<V> {
     let mut d = load(db, id)?;
     let (revision, active) = head(db, name(&d)?)?;
-    let mut stmt=db.prepare("SELECT id,trial,created,elapsed_ms,input_hash,result_hash FROM agent_runs WHERE plan_id=? ORDER BY id DESC LIMIT 10")?;
+    let mut stmt=db.prepare("SELECT id,trial,created,elapsed_ms,input_hash,result_hash,(SELECT doc FROM agent_usage WHERE run_id=agent_runs.id) FROM agent_runs WHERE plan_id=? ORDER BY id DESC LIMIT 10")?;
     let runs = stmt
         .query_map([id], |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?, "trial": r.get::<_, bool>(1)?,
                 "created": r.get::<_, String>(2)?, "elapsed_ms": r.get::<_, i64>(3)?,
-                "input_hash": r.get::<_, String>(4)?, "result_hash": r.get::<_, String>(5)?
+                "input_hash": r.get::<_, String>(4)?, "result_hash": r.get::<_, String>(5)?, "usage":overview::read_usage(r,6)?
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -218,6 +220,30 @@ fn record(
     Ok(db.last_insert_rowid())
 }
 
+fn measure_execution(doc: &V, cases: usize, work: impl FnOnce() -> Result<V>) -> Result<(V, V)> {
+    let calls = list(&doc["plan"]["steps"])?
+        .iter()
+        .filter(|s| s["op"] == "llm")
+        .count()
+        * cases;
+    let mut stats = json!({"model_calls":calls});
+    let start = std::time::Instant::now();
+    let before = overview::usage();
+    let out = work()?;
+    overview::measure(&mut stats, start, before);
+    let mut usage = stats["usage"].take();
+    usage["model_calls"] = json!(calls);
+    Ok((out, usage))
+}
+
+fn save_usage(db: &Connection, attempt: Option<i64>, run: Option<i64>, usage: &V) -> Result<()> {
+    db.execute(
+        "INSERT INTO agent_usage(attempt,run_id,doc) VALUES(?,?,?)",
+        params![attempt, run, usage.to_string()],
+    )?;
+    Ok(())
+}
+
 fn execute(db: &Connection, id: &str, b: &V, trial: bool) -> Result<V> {
     let (rev, active) = if trial {
         (0, id.to_owned())
@@ -239,11 +265,13 @@ fn execute(db: &Connection, id: &str, b: &V, trial: bool) -> Result<V> {
         } else {
             &b["inputs"]
         };
-        let start = std::time::Instant::now();
-        let mut out = plan::execute(&d["plan"], inputs, &d["runtime"])?;
-        let elapsed = start.elapsed().as_millis() as i64;
+        let (mut out, usage) =
+            measure_execution(&d, 1, || plan::execute(&d["plan"], inputs, &d["runtime"]))?;
+        let elapsed = usage["active_us"].as_i64().unwrap_or_default() / 1000;
         let tx = engine::transaction(db)?;
         let run = record(&tx, &active, trial, inputs, &out["result"], elapsed)?;
+        save_usage(&tx, attempt, Some(run), &usage)?;
+        out["usage"] = usage;
         if let Some(a) = attempt {
             complete(&tx, a, Some(run))?;
         } else {
@@ -301,15 +329,17 @@ fn verify_once(db: &Connection, id: &str, d: &V, b: &V, attempt: i64) -> Result<
     ready(d, b)?;
     checks::validate(&d["plan"], suite)?;
     let base = head(db, name(d)?)?.0;
-    let start = std::time::Instant::now();
-    let mut report = checks::evaluate(d, suite)?;
-    let elapsed = start.elapsed().as_millis() as i64;
+    let (mut report, usage) = measure_execution(d, list(&suite["cases"])?.len(), || {
+        checks::evaluate(d, suite)
+    })?;
+    let elapsed = usage["active_us"].as_i64().unwrap_or_default() / 1000;
     let tx = engine::transaction(db)?;
     let passed = report["passed"] == true;
     let run = passed
         .then(|| record(&tx, id, true, suite, &report, elapsed))
         .transpose()?;
     complete(&tx, attempt, run)?;
+    save_usage(&tx, Some(attempt), run, &usage)?;
     tx.execute(
         "INSERT INTO agent_checks(attempt,base,suite_hash,report_hash,case_count,failures,review)
          VALUES(?,?,?,?,?,?,?)",
@@ -332,6 +362,7 @@ fn verify_once(db: &Connection, id: &str, d: &V, b: &V, attempt: i64) -> Result<
     report["suite"] = hash(suite).into();
     report["run"] = json!(run);
     report["elapsed_ms"] = elapsed.into();
+    report["usage"] = usage;
     report["current"] = current.into();
     Ok(report)
 }

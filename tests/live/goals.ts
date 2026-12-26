@@ -79,7 +79,7 @@ test('a native client generates the plan and resolves five independent source ch
       const latest = cli('goals')[0];
       if (!latest) throw new Error('No recorded goal');
       const run = cli('goals', latest.id);
-      t.diagnostic(`choice ${i+1} failed: ${run.code}, steps ${run.spent.steps}, calls ${run.spent.model_calls}, stage ${run.trace.at(-1)?.action}, ${run.reason}`);
+      t.diagnostic(`choice ${i+1} failed: ${run.code}, steps ${run.spent.steps}, calls ${run.spent.model_calls}, stage ${run.trace.at(-1)?.action}, ${run.trace.at(-1)?.reason_code}, ${run.reason}`);
     }
   }
   assert.equal(passed, 5);

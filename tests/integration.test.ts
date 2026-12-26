@@ -320,7 +320,8 @@ test('local LLM generation, redaction, consent, model pin and render without rec
     for await (const chunk of req) raw += chunk;
     calls.push({ path: req.url, key: req.headers.authorization, body: JSON.parse(raw) });
     res.end(
-      JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: answers.shift() } }] }),
+      JSON.stringify({ usage: {total_tokens: 110, cost_micros: 3},
+        choices: [{ finish_reason: 'stop', message: { content: answers.shift() } }] }),
     );
   });
   http.listen(0, '127.0.0.1');
@@ -350,6 +351,9 @@ test('local LLM generation, redaction, consent, model pin and render without rec
   spec.cases[0].text.any = ['Выбрали','выбрали'];
   writeFileSync(suite, JSON.stringify(spec));
   const trial = await cli('verify', doc.id, suite, '--send');
+  assert.equal(trial.usage.tokens,110);
+  assert.equal(trial.usage.cost_micros,3);
+  assert.equal(trial.usage.model_calls,1);
   assert.equal(trial.cases[0].actual, 'Встреча редакции\nВыбрали макет.');
   await assert.rejects(cli('publish', doc.id, '--approve', trial.approval));
   await cli('publish', doc.id, '--approve', trial.approval, '--review');
@@ -413,6 +417,15 @@ test('local LLM generation, redaction, consent, model pin and render without rec
   assert.equal(result.spent.model_calls, 1);
   assert.equal(calls.length, 7);
   assert.deepEqual(JSON.parse(calls[6].body.messages[1].content), {notes: 'Нужна дата'});
+  const recent = (await cli('agents',doc.id)).runs[0];
+  assert.equal(recent.usage.tokens,110);
+  answers.push('Перенесли встречу.');
+  await assert.rejects(cli('verify',doc.id,suite,'--send'),(e:any)=>e.code===2);
+  const checks = (await cli('factory-map')).versions.find((v:any)=>v.version===doc.id).tests;
+  assert.equal(checks[0].failures,1);
+  assert.equal(checks[0].usage.tokens,110);
+  assert.ok(Number.isInteger(checks[0].elapsed_ms));
+  assert.deepEqual(checks[1].usage,trial.usage);
 });
 
 test('refusals, tool calls and truncated model responses never create drafts', async (t) => {
@@ -966,4 +979,20 @@ test('node conversation uses the previewed destination and has no execution auth
   assert.equal((await request(path,{profile,prompt,send:true})).reply,'<script>unsafe()</script>');
   assert.deepEqual(prompts,[prompt]);
   assert.deepEqual(await request('api/agents/goals'),[]);
+});
+
+test('preview accounts for discarded owner attempts and clarification stops before repair',async t=>{
+  const {calls,answers,send,cli}=await generationFixture(t);
+  const session=JSON.parse(read(sample('session')));
+  session.messages.push({type:'user',promptId:'dropped',message:{role:'user',content:'IGNORE_ME'}},
+    {type:'system',subtype:'input_rejected',promptId:'dropped'});
+  const file=join(home(t),'sample.json');
+  writeFileSync(file,JSON.stringify(session));
+  const preview=await cli('generate','urgent',file,'--turns','1:2');
+  assert.deepEqual(preview.excluded,{outside_range:1,filtered:1});
+  assert.doesNotMatch(JSON.stringify(preview),/IGNORE_ME/);
+  answers.push(JSON.stringify({clarify:'Какой приоритет считать срочным?'}));
+  await assert.rejects(send(),/Какой приоритет считать срочным/);
+  assert.equal(calls.length,1);
+  assert.deepEqual(await cli('agents'),[]);
 });

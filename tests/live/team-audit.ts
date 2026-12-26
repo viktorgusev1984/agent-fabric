@@ -97,7 +97,7 @@ export function passes(name: string, id: string, report: string) {
     counts(/\btotal\W+(?:(?:is|high)\W+)?(\d+)\b/gi, '3');
 }
 
-export function verify(history: Action[]) {
+export function verify(history: Action[], team = 'fabric-test') {
   const before = (a: Action, b: Action) => history.indexOf(a) < history.indexOf(b);
   const leader = (tool: string) => history.filter(a => a.who === 'leader' && a.tool === tool);
   const once = (events: Action[], label: string) => {
@@ -105,9 +105,9 @@ export function verify(history: Action[]) {
     return events[0];
   };
   const creation = once(leader('team_create'), 'creation');
-  assert.ok(creation.output?.startsWith('Team "fabric-test" created.'));
+  assert.ok(creation.output?.startsWith('Team "' + team + '" created.'));
   const removal = once(leader('team_delete'), 'deletion');
-  assert.ok(removal.output?.startsWith('Team "fabric-test" deleted.'));
+  assert.ok(removal.output?.startsWith('Team "' + team + '" deleted.'));
   const tasks = leader('task_create');
   assert.equal(tasks.length, 2);
   assert.equal(leader('agent').length, 2);

@@ -86,3 +86,12 @@ CREATE TABLE IF NOT EXISTS experiments (
   id TEXT PRIMARY KEY, candidate TEXT NOT NULL, manifest BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS candidate_history ON experiments(candidate);
+
+-- Measurements do not participate in release proofs. Failed checks have
+-- an attempt but no successful run. Legacy rows have unknown measurements.
+CREATE TABLE IF NOT EXISTS agent_usage (
+  attempt INTEGER UNIQUE REFERENCES agent_trials(id),
+  run_id INTEGER UNIQUE REFERENCES agent_runs(id),
+  doc TEXT NOT NULL,
+  CHECK(attempt IS NOT NULL OR run_id IS NOT NULL)
+);
