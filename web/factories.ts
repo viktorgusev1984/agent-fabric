@@ -42,6 +42,7 @@ function diagram(t:Team,j?:Job){
 }
 function conversation(t:Team,j?:Job){
   const newJob=!j||['merged','stopped'].includes(j.state);
+  input('message').placeholder=newJob?'Опишите требования для новой задачи…':'Уточните требования к текущей задаче…';
   el('stop').hidden=newJob;el('resume').hidden=j?.state!=='paused';
   const link=el('pr') as HTMLAnchorElement;link.hidden=!j?.url;
   if(j?.url){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
@@ -79,8 +80,7 @@ async function refresh(){
       if(team?.id!==t.id||job?.id!==j?.id)input('message').value='';
       el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
-      if(team!==t)diagram(t,j);
-      if(job!==j||team?.id!==t.id||creating)conversation(t,j);
+      if(job!==j||team?.id!==t.id){diagram(t,j);conversation(t,j)}
       team=t;job=j;
     }
     el('live').textContent='Обновлено '+new Date().toLocaleTimeString('ru');

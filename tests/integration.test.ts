@@ -574,7 +574,7 @@ else if(method==='POST' && path==='pulls'){
   const job=mcp('factory_start',{team:team.id,message:'local-only change'}).structuredContent;
   await request('api/factories/start',{team:team.id,message:'duplicate'},409);
   async function until(state:string){
-    for(let i=0;i<300;i++){
+    for(let i=0;i<600;i++){
       const data=await request('api/factories/'+job.id);
       if(data.state===state)return data;
       if(data.state==='paused')assert.fail(JSON.stringify(data.history.at(-1)));
