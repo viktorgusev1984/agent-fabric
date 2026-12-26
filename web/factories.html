@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Фабрики разработки · Agent Fabric</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/factories.js"></script>
+  <style>
+    main.wrap {padding:30px 0 64px}
+    .layout {display:grid;grid-template-columns:255px minmax(0,1fr);gap:22px;align-items:start;margin-top:24px}
+    aside,.stack,form {display:grid;gap:14px;min-width:0}
+    .card {padding:22px;min-width:0;overflow-wrap:anywhere}
+    .items {display:grid;gap:7px;min-width:0;margin-top:10px}
+    .items button {display:block;text-align:left;overflow-wrap:anywhere}
+    .items small {display:block;margin-top:5px}
+    [aria-current=true] {border-color:var(--blue);background:#eff3ff}
+    label {display:grid;gap:6px;min-width:0}
+    textarea {border:1px solid #cfd7e5;border-radius:10px;padding:13px;font:inherit;width:100%;resize:vertical;color:inherit}
+    .flow {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:18px;margin-top:18px}
+    .node {position:relative;display:grid;gap:8px;align-content:start;border:1px solid var(--line);border-radius:11px;padding:12px 9px;background:#f8fafc;font-size:13px}
+    .node span {font-weight:650}
+    .node:not(:last-child)::after {content:"→";position:absolute;left:100%;width:18px;text-align:center;top:36%;color:#7486a1}
+    .node.active {background:#eef1ff;color:#2548c9;border-color:var(--blue);box-shadow:0 0 0 3px #3857dc17}
+    .node.passed {background:var(--pale);color:#08634b;border-color:#bbe4d7}
+    .node.hold {background:#fff5da;border-color:#e4ba60}
+    .loop {margin:0 23% 0 24%;border:1px dashed #91a0b7;border-top:0;border-radius:0 0 14px 14px;text-align:center;color:#596b87;padding:10px 4px;font-size:13px}
+    .badges {display:flex;gap:8px;flex-wrap:wrap}
+    .badges span {border-radius:6px;background:#eef2f8;padding:5px 10px;font-size:13px}
+    #feed {display:grid;gap:13px;overflow:auto;max-height:460px;padding:4px 2px}
+    article {max-width:90%;justify-self:start}
+    article p {white-space:pre-wrap;color:var(--ink);background:#f4f6fa;padding:10px 14px;border-radius:4px 14px 14px 14px;margin-top:5px}
+    .owner {justify-self:end}
+    .owner p {background:#e8edff;border-radius:14px 4px 14px 14px}
+    .system p {background:#fff4db}
+    #error {margin-top:12px;color:var(--danger)}
+    #briefs p {margin-top:8px}
+    details summary {cursor:pointer;color:var(--blue)}
+    @media(max-width:1000px){.flow{grid-template-columns:repeat(3,1fr)}.node:nth-child(3)::after{content:""}.loop{margin:0 10%}}
+    @media(max-width:760px){.layout{grid-template-columns:minmax(0,1fr)}.card{padding:14px}.node{padding:9px 5px;font-size:12px}.wrap{width:93%}.flow{gap:12px}.node:not(:last-child)::after{width:12px}.mast .wrap{gap:12px}}
+  </style>
+</head>
+<body>
+<header class="mast"><div class="wrap row"><a class="brand" href="/">Agent Fabric</a><a class="link" href="/agents">Все агенты</a><div class="fill"></div><small id="live" role="status"></small></div></header>
+<main class="wrap">
+  <div class="row"><h1 class="fill">Фабрики разработки</h1><button id="new" class="primary">Создать фабрику</button></div>
+  <p id="error" role="alert"></p>
+  <div class="layout">
+    <aside><div class="card"><h2>Фабрики</h2><div class="items" id="teams"></div></div>
+      <div id="jobsCard" class="card"><h2>Задачи</h2><div class="items" id="jobs"></div></div></aside>
+    <div class="stack">
+      <form class="card" id="create" hidden>
+        <h2>Соберите команду по описанию</h2>
+        <label>Агент в основе фабрики<select id="agent"><option value="">С чистого листа</option></select></label>
+        <label>Клиент и модель<select id="client" required></select></label>
+        <label>Какая команда вам нужна?<textarea rows="5" id="prompt" required>Создай фабрику разработки. Руководитель выделяет критерии приёмки, разработчик вносит изменения, тестировщик и критик независимо проверяют результат и возвращают замечания до готовности.</textarea></label>
+        <p id="target"></p><p>Описание и специализация выбранного агента будут переданы модели. Запуск задачи отдельно разрешает публикацию и слияние в GitHub.</p>
+        <div><button class="primary" id="build">Собрать фабрику</button></div>
+      </form>
+      <section id="diagram" class="card" hidden>
+        <div class="row"><h2 class="fill" id="title"></h2><strong id="state"></strong></div>
+        <p id="repo"></p><div id="flow" class="flow" aria-label="Схема фабрики"></div>
+        <div class="loop" id="loop">↶ Возврат на доработку</div>
+        <details><summary>Обязанности специалистов</summary><div id="briefs"></div></details>
+      </section>
+      <section class="card stack" id="conversation" hidden>
+        <div class="row"><h2 class="fill">Задача</h2><a id="pr" class="link" target="_blank" rel="noopener noreferrer"></a><button id="stop" class="danger">Остановить</button><button id="resume">Продолжить</button></div>
+        <div id="badges" class="badges"></div>
+        <div id="feed" role="log"></div>
+        <form id="send">
+          <textarea id="message" rows="3" placeholder="Напишите требования или уточните задачу…" aria-label="Сообщение" required></textarea>
+          <div class="row"><p id="consent" class="fill"></p><button class="primary" id="submit"></button></div>
+        </form>
+      </section>
+    </div>
+  </div>
+</main></body></html>

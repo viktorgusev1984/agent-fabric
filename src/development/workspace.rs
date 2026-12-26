@@ -1,0 +1,309 @@
+use super::*;
+use std::io::Seek;
+use std::process::{Command, Stdio};
+
+pub struct Workspace<'a> {
+    root: PathBuf,
+    pub policy: &'a Policy,
+}
+pub fn valid(name: &str) -> bool {
+    name.len() <= 240
+        && name
+            .split('/')
+            .all(|s| re!(r"^[A-Za-z0-9_][a-zA-Z0-9._-]*$").is_match(s))
+        && !name.to_lowercase().ends_with(".jsonl")
+}
+pub fn run(mut cmd: Command, input: &str, timeout: u64) -> Result<(bool, String)> {
+    let mut data = tempfile::tempfile()?;
+    data.write_all(input.as_bytes())?;
+    data.rewind()?;
+    let mut output = tempfile::tempfile()?;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .stdin(data)
+        .stdout(output.try_clone()?)
+        .spawn()
+        .context("Не удалось запустить локальную команду")?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(s) = child.try_wait()? {
+            output.rewind()?;
+            return Ok((s.success(), read_limited(output, LIMIT)?));
+        }
+        if start.elapsed().as_secs() >= timeout || output.metadata()?.len() > LIMIT as u64 {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Превышено время или объём ответа команды")
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+impl<'a> Workspace<'a> {
+    pub fn open(f: &Factory, p: &'a Policy, id: &str) -> Result<Self> {
+        let root = f.root.join("development").join(id);
+        fs::create_dir_all(&root)?;
+        let w = Self { root, policy: p };
+        if !w.root.join(".git").exists() {
+            w.git(&["init", "-q"], "")?;
+        }
+        Ok(w)
+    }
+    pub fn remote(&self) -> String {
+        format!("https://github.com/{}.git", self.policy.repository)
+    }
+    pub fn git(&self, args: &[&str], data: &str) -> Result<String> {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .stderr(Stdio::null());
+        for key in [
+            "GIT_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            cmd.env_remove(key);
+        }
+        let (ok, s) = run(cmd, data, 120)?;
+        ensure!(ok, "Git · {}. Проверьте доступ и состояние ветки", args[0]);
+        Ok(s)
+    }
+    pub fn fetch(&self) -> Result<String> {
+        self.git(
+            &[
+                "fetch",
+                "--no-tags",
+                "--depth=1",
+                &self.remote(),
+                &self.policy.base,
+            ],
+            "",
+        )?;
+        Ok(self
+            .git(&["rev-parse", "FETCH_HEAD"], "")?
+            .trim()
+            .to_owned())
+    }
+    fn allowed(&self, s: &str) -> bool {
+        valid(s)
+            && self
+                .policy
+                .paths
+                .iter()
+                .any(|a| s == a || a.ends_with('/') && s.starts_with(a))
+    }
+    pub fn safe(&self, s: &str) -> Result<()> {
+        ensure!(
+            !self
+                .policy
+                .exclude
+                .iter()
+                .any(|word| s.to_lowercase().contains(&word.to_lowercase())),
+            "Запрещённые данные в изменениях"
+        );
+        provider::check(&json!(s))
+    }
+    pub fn files(&self) -> Result<Vec<String>> {
+        let index = self.git(&["ls-files", "-s"], "")?;
+        let mut result = vec![];
+        for line in index.lines() {
+            ensure!(
+                line.starts_with("100644 ") || line.starts_with("100755 "),
+                "Ссылки и подмодули не поддерживаются"
+            );
+            if let Some((_, s)) = line.split_once('\t')
+                && self.allowed(s)
+            {
+                result.push(s.into());
+            }
+        }
+        Ok(result)
+    }
+    pub fn inventory(&self) -> Result<BTreeMap<String, usize>> {
+        let files = self.files()?;
+        let tree = self.git(&["write-tree"], "")?;
+        let mut inventory = BTreeMap::new();
+        for row in self.git(&["ls-tree", "-lr", tree.trim()], "")?.lines() {
+            if let Some((info, path)) = row.split_once('\t')
+                && files.iter().any(|f| f == path)
+            {
+                self.safe(path)?;
+                let bytes = info
+                    .split_whitespace()
+                    .last()
+                    .context("Нет размера файла")?
+                    .parse()?;
+                inventory.insert(path.to_owned(), bytes);
+            }
+        }
+        Ok(inventory)
+    }
+    pub fn read(&self, paths: &[String]) -> Result<BTreeMap<String, String>> {
+        let mut data = BTreeMap::new();
+        let files = self.files()?;
+        for s in paths {
+            ensure!(self.allowed(s), "Файл за пределами проекта");
+            let body = if files.contains(s) {
+                self.git(&["show", &format!(":{s}")], "")?
+            } else {
+                String::new()
+            };
+            self.safe(&body)?;
+            data.insert(s.clone(), body);
+        }
+        ensure!(
+            serde_json::to_vec(&data)?.len() <= 125000,
+            "Выберите меньше файлов для изменения"
+        );
+        Ok(data)
+    }
+    // Only the tree ID committed to SQLite is reused. Unfinished edits never
+    // survive an interrupted stage or a concurrent change of instructions.
+    pub fn edit(&self, files: &[String], edits: &V) -> Result<String> {
+        let mut data = self.read(files)?;
+        let edits = list(edits)?;
+        ensure!((1..=64).contains(&edits.len()), "Нужны конкретные правки");
+        let mut changed = HashSet::new();
+        for e in edits {
+            let path = text(&e["path"])?;
+            let s = data.get_mut(path).context("Сначала запросите файл")?;
+            let old = text(&e["old"])?;
+            let new = text(&e["new"])?;
+            ensure!(
+                old != new
+                    && (old.is_empty() && s.is_empty()
+                        || !old.is_empty() && s.matches(old).count() == 1),
+                "Искомый фрагмент должен встречаться ровно один раз"
+            );
+            *s = s.replacen(old, new, 1);
+            changed.insert(path);
+        }
+        for path in changed {
+            let s = &data[path];
+            self.safe(s)?;
+            let sha = self.git(&["hash-object", "-w", "--stdin"], s)?;
+            let mode = if self
+                .git(&["ls-files", "-s", "--", path], "")?
+                .starts_with("100755")
+            {
+                "100755"
+            } else {
+                "100644"
+            };
+            self.git(
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("{mode},{},{path}", sha.trim()),
+                ],
+                "",
+            )?;
+        }
+        Ok(self.git(&["write-tree"], "")?.trim().to_owned())
+    }
+    pub fn diff(&self, base: &str) -> Result<String> {
+        let s = self.git(
+            &[
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                base,
+                "--",
+            ],
+            "",
+        )?;
+        ensure!(
+            !s.is_empty() && s.len() <= 64000,
+            "Нужен непустой патч до 64 КБ"
+        );
+        self.safe(&s)?;
+        Ok(s)
+    }
+    pub fn check(&self) -> Result<(bool, String)> {
+        self.files()?;
+        let dir = tempfile::tempdir()?;
+        let prefix = format!("--prefix={}/", dir.path().display());
+        self.git(&["checkout-index", "-a", &prefix], "")?;
+        let args = &self.policy.check;
+        let mut cmd = Command::new(&args[0]);
+        cmd.args(&args[1..])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir.path())
+            .env("CI", "1")
+            .stderr(Stdio::null());
+        let (ok, s) = run(cmd, "", 900)?;
+        let summary = s
+            .chars()
+            .rev()
+            .take(3000)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>()
+            .replace(&dir.path().display().to_string(), ".");
+        self.safe(&summary)?;
+        Ok((ok, summary))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_selected_public_files_enter_the_reviewed_tree() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let factory = Factory::open(dir.path().into())?;
+        let p = Policy {
+            repository: "example/project".into(),
+            base: "main".into(),
+            paths: vec!["web/".into()],
+            check: vec!["/bin/cat".into(), "web/index.ts".into()],
+            git_auth: false,
+            exclude: vec!["private-marker".into()],
+        };
+        let w = Workspace::open(&factory, &p, "job")?;
+        for path in [
+            "web/../config",
+            "web/.env",
+            "web/trace.jsonl",
+            "web2/file",
+            "/tmp/file",
+            "web/a\\b",
+        ] {
+            assert!(w.read(&[path.into()]).is_err());
+        }
+        let files = ["web/index.ts".into()];
+        let change = |path: &str, old: &str, new: &str| {
+            w.edit(&files, &json!([{"path":path,"old":old,"new":new}]))
+        };
+        assert!(change("web/other.ts", "", "other").is_err());
+        assert!(change(&files[0], "", "private-marker").is_err());
+        assert!(change(&files[0], "", "password=example").is_err());
+        let tree = change(&files[0], "", "aa")?;
+        assert!(change(&files[0], "a", "b").is_err());
+        assert_eq!(w.inventory()?["web/index.ts"], 2);
+        change(&files[0], "aa", "updated")?;
+        w.git(&["read-tree", &tree], "")?;
+        assert_eq!(w.check()?, (true, "aa".into()));
+        Ok(())
+    }
+}

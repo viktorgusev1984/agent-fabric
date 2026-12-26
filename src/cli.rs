@@ -122,6 +122,9 @@ enum Command {
     },
     /// MCP по stdio
     Mcp {
+        /// Чат фабрики разработки с правом запуска и слияния в GitHub
+        #[arg(long, conflicts_with = "goal")]
+        development: bool,
         /// Разрешить только просмотр и предложения для одной цели
         #[arg(long)]
         goal: Option<String>,
@@ -483,8 +486,12 @@ pub fn run() -> Result<i32> {
             &id,
             &json!({"proposal":proposal,"action":action,"proof":proof}),
         )?,
-        Mcp { goal, allow_stop } => {
-            mcp::serve(&f, goal.as_deref(), allow_stop)?;
+        Mcp {
+            goal,
+            allow_stop,
+            development,
+        } => {
+            mcp::serve(&f, goal.as_deref(), allow_stop, development)?;
             return Ok(0);
         }
         Drain => {
