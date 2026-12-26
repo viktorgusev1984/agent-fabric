@@ -234,12 +234,17 @@ fn record(
     Ok(db.last_insert_rowid())
 }
 
-fn measure_execution(doc: &V, cases: usize, work: impl FnOnce() -> Result<V>) -> Result<(V, V)> {
+fn measure_execution(
+    doc: &V,
+    cases: usize,
+    semantic: bool,
+    work: impl FnOnce() -> Result<V>,
+) -> Result<(V, V)> {
     let calls = list(&doc["plan"]["steps"])?
         .iter()
         .filter(|s| s["op"] == "llm")
-        .count()
-        * cases;
+        .count();
+    let calls = (calls + usize::from(semantic)) * cases;
     let mut stats = json!({"model_calls":calls});
     let start = std::time::Instant::now();
     let before = overview::usage();
@@ -279,8 +284,14 @@ fn execute(db: &Connection, id: &str, b: &V, trial: bool) -> Result<V> {
         } else {
             &b["inputs"]
         };
-        let (mut out, usage) =
-            measure_execution(&d, 1, || plan::execute(&d["plan"], inputs, &d["runtime"]))?;
+        let review = semantic::Review::from_request(&d, b)?;
+        let (mut out, usage) = measure_execution(&d, 1, review.is_some(), || {
+            let mut out = plan::execute(&d["plan"], inputs, &d["runtime"])?;
+            if let Some(review) = review {
+                out["semantic"] = review.assess(inputs, &out["result"])?;
+            }
+            Ok(out)
+        })?;
         let elapsed = usage["active_us"].as_i64().unwrap_or_default() / 1000;
         let tx = engine::transaction(db)?;
         let run = record(&tx, &active, trial, inputs, &out["result"], elapsed)?;
@@ -343,9 +354,11 @@ fn verify_once(db: &Connection, id: &str, d: &V, b: &V, attempt: i64) -> Result<
     ready(d, b)?;
     checks::validate(&d["plan"], suite)?;
     let base = head(db, name(d)?)?.0;
-    let (mut report, usage) = measure_execution(d, list(&suite["cases"])?.len(), || {
-        checks::evaluate(d, suite)
-    })?;
+    let review = semantic::Review::from_request(d, b)?;
+    let (mut report, usage) =
+        measure_execution(d, list(&suite["cases"])?.len(), review.is_some(), || {
+            checks::evaluate(d, suite, review.as_ref())
+        })?;
     let elapsed = usage["active_us"].as_i64().unwrap_or_default() / 1000;
     let tx = engine::transaction(db)?;
     let passed = report["passed"] == true;
@@ -403,6 +416,12 @@ fn verify(db: &Connection, id: &str, b: &V) -> Result<V> {
         };
         if report["passed"] == true
             || report["current"] != true
+            || list(&report["cases"])?.iter().any(|c| {
+                matches!(
+                    c["semantic"]["verdict"].as_str(),
+                    Some("unavailable" | "invalid" | "uncertain")
+                )
+            })
             || previous.len() as u64 >= budget.unwrap()
         {
             report["previous"] = previous.into();

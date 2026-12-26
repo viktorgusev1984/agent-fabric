@@ -84,6 +84,7 @@ mod patterns;
 mod plan;
 mod progress;
 mod provider;
+mod semantic;
 mod server;
 mod session;
 
