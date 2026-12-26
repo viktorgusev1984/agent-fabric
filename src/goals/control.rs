@@ -45,7 +45,7 @@ pub fn stop(f: &Factory, id: &str, actor: &str) -> Result<V> {
     }
     if !matches!(
         d["status"].as_str(),
-        Some("queued" | "waiting" | "running" | "paused")
+        Some("queued" | "waiting" | "running" | "paused" | "waiting_device")
     ) && d["code"] != "delivery_unconfirmed"
     {
         return Err(conflict("Запуск уже завершён"));
@@ -104,6 +104,11 @@ pub(super) fn pin(db: &Connection, g: &Goal, d: &mut V) -> Result<()> {
         .is_some_and(|o| !o.is_empty())
     {
         hash(&json!([key, d["target_bindings"]]))
+    } else {
+        key
+    };
+    let key = if d["device"].is_object() {
+        hash(&json!([key, d["device"]]))
     } else {
         key
     };

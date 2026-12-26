@@ -754,7 +754,7 @@ test('equivalent GitLab and manifest rows produce the same worksheet and formats
   assert.equal(first.report.format, 'gitlab');
   assert.match(first.report.rows_hash, /^[a-f0-9]{64}$/);
   const check = {expected, rows_hash:first.report.rows_hash};
-  primary.snapshot.data.pages[0].items[0].iid = 99;
+  primary.snapshot.data.pages[0].items[1].iid = 99;
   const changed = run({...g, check:{expected}});
   assert.deepEqual(changed.result, expected);
   assert.notEqual(changed.report.rows_hash, check.rows_hash);
@@ -829,4 +829,43 @@ test('factory map links artifact origin to pinned transformations and measured w
   assert.ok(m.runs[0].path.some((e:any)=>e.choice==='first'));
   assert.equal(cli('factory-map','missing').runs.length,0);
   assert.doesNotMatch(JSON.stringify(m),/bot_ids|captured_at|copy first/);
+});
+
+function publishedTickets(t:TestContext){
+  const f=fixture(t);
+  const {id}=f.cli('generate','urgent','examples/agents/tickets-session.json','--response','examples/agents/tickets-plan.json');
+  f.cli('publish',id,'--approve',f.cli('verify',id,'examples/agents/tickets-checks.json').approval);
+  const store=(v:unknown)=>{writeFileSync(f.file,JSON.stringify(v));return f.file;};
+  const rejects=(...args:string[])=>assert.equal(spawnSync(bin,[...f.args,...args],{env}).status,1);
+  return {...f,id,store,rejects};
+}
+test('device can take only one step, unrelated branches finish, stale and revoked returns fail',t=>{
+  const {home,cli,args,id,run,store,rejects}=publishedTickets(t);
+  const grant={agent:'urgent',version:id,scope,step:'by_team',transfer:true};
+  const path=join(home,'goal-devices.json');
+  const g={...goal(source('first',1,example('agents/tickets-input'))),agent:'urgent',version:id,
+    handoff:{device:'desk',step:'by_team'},check:{expected:{by_team:{North:2,South:1},total:3}}};
+  run(g,1);
+  writeFileSync(path,JSON.stringify({desk:grant}));
+  const waiting=run(g,2);
+  assert.equal(waiting.status,'waiting_device');
+  assert.ok(waiting.checkpoint['step:total']);
+  assert.ok(!waiting.checkpoint['step:summary']);
+  rejects('lease-step',waiting.id,'elsewhere');
+  const work=()=>cli('work-step',store(cli('lease-step',waiting.id,'desk')),'desk');
+  const first=work(),second=work();
+  assert.ok(!JSON.stringify(cli('goals',waiting.id)).includes(first.token));
+  rejects('return-step',store(first));
+  rmSync(path);
+  rejects('return-step',store(second));
+  writeFileSync(path,JSON.stringify({desk:grant}));
+  rejects('return-step',store({...second,result:{}}));
+  cli('return-step',store(second));
+  rejects('return-step',store(second));
+  execFileSync(bin,[...args,'drain'],{env});
+  assert.equal(cli('goals',waiting.id).status,'succeeded');
+  const next=run({...g,check:{expected:{...g.check.expected,by_team:{A:3}}}},2);
+  const correction=cli('work-step',store(cli('lease-step',next.id,'desk')),'desk');
+  cli('return-step',store({...correction,result:{A:3}}),'--corrected');
+  assert.equal(cli('recover-goal',next.id).result.by_team.A,3);
 });

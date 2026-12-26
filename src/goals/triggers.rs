@@ -94,6 +94,10 @@ pub fn create(f: &Factory, spec: &V, allow_choice: bool, allow_steps: Option<&st
         "Укажите имя, цель и ровно один тип триггера"
     );
     let g = recovery::request(&spec["goal"])?;
+    ensure!(
+        g.handoff.is_none(),
+        "Передачу устройства запускает владелец вручную"
+    );
     if !active(&tx, &g)? {
         return Err(conflict("Укажите действующую версию агента"));
     }

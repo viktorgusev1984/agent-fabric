@@ -356,6 +356,7 @@ el('goalTemplate').onclick = () => action(async () => {
 });
 
 const goalLabels: Record<string, string> = {
+  waiting_device:'Ожидание устройства', handoff:'Подготовка шага', lease:'Выдача шага', return_step:'Возврат шага',
   rows_mismatch: 'строки расходятся с эталоном', target_changed: 'изменился получатель',
   read: 'Чтение входа', reject: 'Вход отклонён', unavailable: 'нет снимка',
   incomplete: 'неполные данные', freshness: 'неподходящая дата снимка',
@@ -390,7 +391,7 @@ function showControl(run: GoalRun) {
     p.textContent = value;
     rules.append(p);
   };
-  if (['queued','running','paused','waiting'].includes(run.status) || run.code === 'delivery_unconfirmed') {
+  if (['queued','running','paused','waiting','waiting_device'].includes(run.status) || run.code === 'delivery_unconfirmed') {
     goalButton(bar, 'Обновить состояние', refresh);
     if (run.stop_requested) {
       line('Остановка запрошена. Исполнитель завершит начатое действие.');
@@ -623,28 +624,6 @@ el('goalHistory').onclick = () => action(async () => {
   if (!recent.length) return 'История пока пуста.';
 });
 
-action(async () => {
-  await list();
-  const profiles = await api<{ default: string; clients: Provider[] }>('/clients');
-  for (const profile of profiles.clients) {
-    const option = document.createElement('option');
-    option.value = profile.client!;
-    option.textContent = option.value + ' · ' + profile.model;
-    el('client').append(option);
-    const goalProfile = document.createElement('option');
-    goalProfile.value = option.value;
-    goalProfile.textContent = destination(profile);
-    el('goalClient').append(goalProfile);
-  }
-  if (!profiles.clients.length) {
-    const option = document.createElement('option');
-    option.textContent = 'Импорт плана из файла';
-    option.value = '';
-    el('client').append(option);
-  } else {
-    el('client').value = profiles.default;
-  }
-});
 
 type Inspection = {
   agent:string;version:string|number;active:boolean;description:string;
@@ -712,3 +691,26 @@ for (const mode of ['structure','runningMap','pastMap']) {
     }
   });
 }
+
+action(async () => {
+  await list();
+  const profiles = await api<{ default: string; clients: Provider[] }>('/clients');
+  for (const profile of profiles.clients) {
+    const option = document.createElement('option');
+    option.value = profile.client!;
+    option.textContent = option.value + ' · ' + profile.model;
+    el('client').append(option);
+    const goalProfile = document.createElement('option');
+    goalProfile.value = option.value;
+    goalProfile.textContent = destination(profile);
+    el('goalClient').append(goalProfile);
+  }
+  if (!profiles.clients.length) {
+    const option = document.createElement('option');
+    option.textContent = 'Импорт плана из файла';
+    option.value = '';
+    el('client').append(option);
+  } else {
+    el('client').value = profiles.default;
+  }
+});

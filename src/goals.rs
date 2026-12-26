@@ -2,6 +2,7 @@
 use super::*;
 use serde::Deserialize;
 mod control;
+pub mod device;
 pub use control::{review, stop, suggest};
 mod recovery;
 mod sources;
@@ -30,6 +31,7 @@ struct Goal {
     sources: Vec<Source>,
     allowed: Vec<String>,
     client: Option<String>,
+    handoff: Option<device::Handoff>,
     safe_choice: Option<String>,
     #[serde(default)]
     retry_choice: bool,
@@ -186,7 +188,10 @@ fn read(db: &Connection, id: &str) -> Result<V> {
         .optional()?
         .ok_or_else(|| absent("Запуск цели не найден"))?;
     let mut d: V = serde_json::from_slice(&raw)?;
-    if (d["status"] == "waiting" || d["status"] == "paused" || d["code"] == "delivery_unconfirmed")
+    if (d["status"] == "waiting_device"
+        || d["status"] == "waiting"
+        || d["status"] == "paused"
+        || d["code"] == "delivery_unconfirmed")
         && pipeline::instant(&d["deadline"])? <= Utc::now()
     {
         recovery::clear(db, id)?;
@@ -267,6 +272,12 @@ impl Run<'_> {
                 let key = format!("source:{id}");
                 if current.contains(&key) {
                     initial.push(key)
+                }
+            }
+            if let Some(h) = &self.g.handoff {
+                let key = format!("device:{}", h.device);
+                if current.contains(&key) {
+                    initial.push(key);
                 }
             }
             if current.contains("model") {
@@ -517,9 +528,15 @@ impl Run<'_> {
                     workbook::make(&rows, &m, &pipeline::summary(&m)?, text(&doc["header"])?)?;
                 (m, bytes)
             } else {
-                let mut out = plan::execute_guarded(&doc["plan"], &data, |s, args| {
-                    self.step(s, args, &doc["runtime"])
-                })?;
+                let Some(mut out) = plan::execute_ready(&doc["plan"], &data, |s, args| {
+                    self.ready_step(s, args, &doc["runtime"])
+                })?
+                else {
+                    self.d["status"] = json!("waiting_device");
+                    self.d["code"] = json!("device_required");
+                    self.d["reason"] = json!("Ожидается результат назначенного устройства");
+                    return Ok(None);
+                };
                 let result = out["result"].take();
                 let bytes = serde_json::to_vec(&result)?;
                 (result, bytes)

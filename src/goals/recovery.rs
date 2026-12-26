@@ -21,14 +21,14 @@ pub(super) fn pending_request(db: &Connection, id: &str) -> Result<V> {
     Ok(serde_json::from_slice(&get(db, id, "request")?)?)
 }
 
-fn put(db: &Connection, id: &str, kind: &str, data: &[u8]) -> Result<()> {
+pub(super) fn put(db: &Connection, id: &str, kind: &str, data: &[u8]) -> Result<()> {
     db.execute(
         "INSERT INTO goal_work(run_id,kind,payload) VALUES(?,?,?)",
         params![id, kind, data],
     )?;
     Ok(())
 }
-fn get(db: &Connection, id: &str, kind: &str) -> Result<Vec<u8>> {
+pub(super) fn get(db: &Connection, id: &str, kind: &str) -> Result<Vec<u8>> {
     Ok(db.query_row(
         "SELECT payload FROM goal_work WHERE run_id=? AND kind=?",
         params![id, kind],
@@ -40,7 +40,7 @@ pub(super) fn clear(db: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 impl Run<'_> {
-    fn checkpoint(&mut self, values: &[(&str, &[u8])]) -> Result<()> {
+    pub(super) fn checkpoint(&mut self, values: &[(&str, &[u8])]) -> Result<()> {
         let tx = engine::transaction(self.db)?;
         for &(key, bytes) in values {
             put(&tx, text(&self.d["id"])?, key, bytes)?;
@@ -424,6 +424,7 @@ pub(super) fn admit(
         } else {
             targets::pins(f, g)?
         };
+        device::pin(f, tx, g, &mut d)?;
         control::pin(tx, g, &mut d)?;
     }
     let id = text(&d["id"])?.to_owned();
@@ -468,7 +469,7 @@ pub fn tick(f: &Factory) -> Result<bool> {
     triggers::poll(f, &db)?;
     let ids = db
         .prepare("SELECT id FROM goal_runs WHERE status IN ('queued','running') OR id IN (SELECT run_id FROM goal_stops)
-          OR (status IN ('waiting','paused','partial') AND json_extract(CAST(doc AS TEXT),'$.deadline') <= ?
+          OR (status IN ('waiting','waiting_device','paused','partial') AND json_extract(CAST(doc AS TEXT),'$.deadline') <= ?
               AND (status <> 'partial' OR json_extract(CAST(doc AS TEXT),'$.code') = 'delivery_unconfirmed'))
           ORDER BY rowid")?
         .query_map([Utc::now().to_rfc3339_opts(SecondsFormat::Millis,true)], |row| row.get::<_, String>(0))?
@@ -620,6 +621,7 @@ fn execute(mut r: Run<'_>) -> Result<V> {
         triggers::published(r.f, &tx, r.g, &r.d, value)?;
     }
     if r.d["status"] != "paused"
+        && r.d["status"] != "waiting_device"
         && r.d["code"] != "delivery_unconfirmed"
         && !(r.d["status"] == "waiting" && r.d["trigger"].is_object())
     {

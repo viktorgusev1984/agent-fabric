@@ -20,6 +20,24 @@ struct Options {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Выдать закрытый пакет шага на ограниченный срок
+    LeaseStep {
+        id: String,
+        device: String,
+        #[arg(long, default_value_t = 300)]
+        seconds: u32,
+    },
+    /// Вычислить автономный шаг по закрытому пакету
+    WorkStep {
+        file: PathBuf,
+        device: String,
+    },
+    /// Вернуть результат и возобновить цель
+    ReturnStep {
+        file: PathBuf,
+        #[arg(long)]
+        corrected: bool,
+    },
     /// Версии, преобразования, потребители и происхождение по ID запуска или SHA-256 файла
     FactoryMap {
         artifact: Option<String>,
@@ -275,6 +293,13 @@ pub fn run() -> Result<i32> {
         Ok(r)
     };
     let result = match cli.command {
+        LeaseStep {
+            id,
+            device,
+            seconds,
+        } => goals::device::lease(&f, &id, &device, seconds)?,
+        WorkStep { file, device } => goals::device::work(&input(file)?, &device)?,
+        ReturnStep { file, corrected } => goals::device::submit(&f, &input(file)?, corrected)?,
         FactoryMap { artifact } => overview::map(&f, artifact.as_deref())?,
         Serve { port, demo } => {
             server::serve(f, port, demo)?;
