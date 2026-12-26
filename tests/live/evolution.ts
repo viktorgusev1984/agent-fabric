@@ -44,5 +44,24 @@ test('a pinned native client compares two instructions without changing the depl
   assert.equal(extension.id,base.id);
   const skill=Object.keys(extension.files).find(x=>x.endsWith('/SKILL.md'))!;
   assert.ok(readFileSync(join(path,skill),'utf8').includes(base.id));
+  const recipient=process.env.FABRIC_RECEIVING_CLIENT;
+  if(recipient){
+    assert.notEqual(recipient,client);
+    const peer=join(home,'recipient');
+    const remote=(...args:string[])=>JSON.parse(execFileSync('./target/debug/fabric',['--home',peer,...args],
+      {encoding:'utf8',timeout:400000,stdio:'pipe'}));
+    const packet=cli('share-plan',base.id,'--to',remote('factory-id').id);
+    const imported=remote('receive-plan',file('package',packet),file('sample',{notes:'Сегодня обсуждали выпуск.'}),
+      '--sha256',packet.sha256,'--client',recipient);
+    const check=remote('verify',imported.id,suite,'--send');
+    remote('publish',imported.id,'--approve',check.approval);
+    const result=remote('invoke','decision',file('fresh',{notes:'Решение принято единогласно. Выпуск одобрен.'}),
+      '--expected',imported.id,'--send');
+    assert.deepEqual(result.result,{approved:true});
+    assert.equal(remote('agents',imported.id).runtime.client,recipient);
+    assert.equal(cli('factory-map').transfers[0].plan,base.id);
+    remote('export',imported.id,'--client',recipient,'--out',join(home,'other-project'));
+    t.diagnostic('second client independently verified, published and executed the imported package');
+  }
   t.diagnostic('control errors '+report.control.errors.length+', candidate errors '+report.candidate.errors.length);
 });
