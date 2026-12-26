@@ -83,4 +83,16 @@ test('a native client generates the plan and resolves five independent source ch
     }
   }
   assert.equal(passed, 5);
+  const proof = cli('goals', cli('goals')[0].id);
+  const proposal = cli('suggest-goal', proof.id, proof.question.id, proof.selected, '--always');
+  cli('review-goal', proof.id, proposal.id, 'approve');
+  const next = cli('goal', file);
+  assert.equal(next.status, 'succeeded');
+  assert.equal(next.selected, proof.selected);
+  assert.equal(next.spent.model_calls, 0);
+  assert.ok(next.trace.some((e: any) => e.by === 'policy'));
+  cli('review-goal', proof.id, proposal.id, 'rollback');
+  assert.deepEqual(cli('goals', next.id).receipts, next.receipts);
+  assert.equal(cli('goals', next.id).current_policy.choice, null);
+  t.diagnostic('reused the verified source without a model call and rolled back the preference');
 });

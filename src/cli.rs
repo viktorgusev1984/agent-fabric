@@ -28,7 +28,35 @@ enum Command {
         demo: bool,
     },
     /// MCP по stdio
-    Mcp,
+    Mcp {
+        /// Разрешить только просмотр и предложения для одной цели
+        #[arg(long)]
+        goal: Option<String>,
+        /// Делегировать клиенту остановку этой цели
+        #[arg(long, requires = "goal")]
+        allow_stop: bool,
+    },
+    /// Остановить выполнение цели на границе действия
+    StopGoal {
+        id: String,
+    },
+    /// Предложить выбор без исполнения или выдачи разрешений
+    SuggestGoal {
+        id: String,
+        question: String,
+        choice: String,
+        #[arg(long)]
+        always: bool,
+    },
+    /// Решение владельца о правиле будущих запусков
+    ReviewGoal {
+        id: String,
+        proposal: String,
+        #[arg(value_parser=["approve","reject","rollback"])]
+        action: String,
+        #[arg(long)]
+        proof: Option<String>,
+    },
     /// Проверить активные правила прежнего выпуска на встроенных примерах
     Migrate,
     State,
@@ -213,8 +241,30 @@ pub fn run() -> Result<i32> {
             server::serve(f, port, demo)?;
             return Ok(0);
         }
-        Mcp => {
-            mcp::serve(&f)?;
+        StopGoal { id } => goals::stop(&f, &id, "owner")?,
+        SuggestGoal {
+            id,
+            question,
+            choice,
+            always,
+        } => goals::suggest(
+            &f,
+            &id,
+            &json!({"question":question,"choice":choice,"kind":if always{"always"}else{"once"}}),
+            "owner",
+        )?,
+        ReviewGoal {
+            id,
+            proposal,
+            action,
+            proof,
+        } => goals::review(
+            &f,
+            &id,
+            &json!({"proposal":proposal,"action":action,"proof":proof}),
+        )?,
+        Mcp { goal, allow_stop } => {
+            mcp::serve(&f, goal.as_deref(), allow_stop)?;
             return Ok(0);
         }
         Drain => {

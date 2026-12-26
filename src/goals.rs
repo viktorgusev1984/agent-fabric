@@ -1,6 +1,8 @@
 //! Bounded decisions over approved sources. Keep payloads out of public history.
 use super::*;
 use serde::Deserialize;
+mod control;
+pub use control::{review, stop, suggest};
 mod recovery;
 mod sources;
 pub use recovery::{recover, start, tick};
@@ -29,6 +31,8 @@ struct Goal {
     safe_choice: Option<String>,
     #[serde(default)]
     retry_choice: bool,
+    #[serde(default)]
+    review_choice: bool,
     check: V,
     budget: Budget,
     #[serde(default)]
@@ -86,6 +90,7 @@ impl Goal {
                 && valid(&self.period, 64)
                 && re!("^[a-z][a-z0-9-]{0,47}$").is_match(&self.agent)
                 && matches!(self.mode.as_str(), "ask" | "auto")
+                && (!self.review_choice || self.mode == "ask")
                 && self.max_age_seconds <= 31_536_000
                 && self.budget.seconds <= 86400
                 && self.budget.steps <= 256
@@ -158,6 +163,14 @@ fn finish(d: &mut V, code: &str, reason: &str) {
     d["code"] = json!(code);
     d["reason"] = json!(reason);
     d["finished"] = json!(now());
+    if let Some(items) = d.get_mut("suggestions").and_then(V::as_array_mut) {
+        for p in items
+            .iter_mut()
+            .filter(|p| p["kind"] == "once" && p["status"] == "proposed")
+        {
+            p["status"] = json!("closed");
+        }
+    }
 }
 fn read(db: &Connection, id: &str) -> Result<V> {
     let raw: Vec<u8> = db
@@ -182,7 +195,9 @@ pub fn history(f: &Factory, id: Option<&str>) -> Result<V> {
     let db = f.db()?;
     let tx = engine::transaction(&db)?;
     let result = if let Some(id) = id {
-        read(&tx, id)?
+        let mut d = read(&tx, id)?;
+        control::describe(&tx, &mut d)?;
+        d
     } else {
         let ids = tx
             .prepare("SELECT id FROM goal_runs ORDER BY rowid DESC LIMIT 50")?
@@ -217,6 +232,9 @@ impl Run<'_> {
         anyhow!("Цель остановлена")
     }
     fn remaining(&mut self) -> Result<Duration> {
+        if control::stopping(self.db, text(&self.d["id"])?)? {
+            return Err(self.fail("cancelled", "Получен запрос остановки"));
+        }
         (self.deadline - Utc::now())
             .to_std()
             .ok()
@@ -531,6 +549,11 @@ impl Run<'_> {
             return Err(self.fail("budget_exhausted", "Исчерпаны шаги или попытки"));
         }
         let candidates = list(&options)?;
+        let alternatives = control::alternatives(&options)?;
+        if candidates.len() > 1 && decision.is_null() && self.d["policy_key"].is_string() {
+            self.d["question"] = json!({"id":uuid::Uuid::new_v4().to_string(),"options":options});
+        }
+        self.d["verified_question"] = V::Null;
         let (choice, reason, by) = if let Some(id) = decision.as_str() {
             if id == "!stop" {
                 return Err(self.fail("owner_declined", "Владелец отказался"));
@@ -542,7 +565,18 @@ impl Run<'_> {
                 format!("Единственный вариант приоритета {priority}"),
                 "rule",
             )
-        } else if let Some((id, why)) = self.choose(&options)? {
+        } else if !g.review_choice
+            && self.d["policy"]["options"] == alternatives
+            && let Some(id) = self.d["policy"]["choice"].as_str()
+        {
+            (
+                id.to_owned(),
+                format!("Правило владельца, версия {}", self.d["policy"]["revision"]),
+                "policy",
+            )
+        } else if !g.review_choice
+            && let Some((id, why)) = self.choose(&options)?
+        {
             (id, why, "model")
         } else if g.mode == "auto" {
             let Some(id) = &g.safe_choice else {
@@ -569,6 +603,23 @@ impl Run<'_> {
             return Err(self.fail("no_allowed_action", "Выбранный вариант недоступен"));
         };
         self.event(json!({"action":"decide","by":by,"choice":choice,"reason":reason,"observation":option["observation"]}));
+        if candidates.len() > 1 && self.d["question"]["options"] == options {
+            self.d["verified_question"] = self.d["question"]["id"].clone();
+        }
+        if by == "owner"
+            && let Some(items) = self.d["suggestions"].as_array_mut()
+        {
+            for p in items
+                .iter_mut()
+                .filter(|p| p["kind"] == "once" && p["status"] == "proposed")
+            {
+                p["status"] = json!(if p["choice"] == choice {
+                    "accepted"
+                } else {
+                    "declined"
+                });
+            }
+        }
         self.d["tried"].as_array_mut().unwrap().push(json!(choice));
 
         self.d["selected"] = json!(choice);

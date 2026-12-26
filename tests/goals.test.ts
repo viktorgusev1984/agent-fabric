@@ -423,3 +423,164 @@ test('a worker skips a live owner, then stops an interrupted model call without 
   assert.equal(calls,1);
   assert.equal(existsSync(join(home,'goals',id)),false);
 });
+
+test('scoped MCP recommends, only the owner confirms and a verified rule affects future goals', t => {
+  const {run,cli,args,reply,home}=fixture(t);
+  const a=source(), b=source('second');
+  b.note='private observation';
+  const g={...goal(a,b),mode:'ask'};
+  const w=run(g,2), other=run(g,2);
+  const rpc=(name:string, body={}, allowStop=false) => {
+    const input=JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:body}})+'\n';
+    return JSON.parse(execFileSync(bin,[...args,'mcp','--goal',w.id,...(allowStop?['--allow-stop']:[])],
+      {env,encoding:'utf8',input})).result;
+  };
+  const status=rpc('goal_status').structuredContent;
+  assert.equal(status.question,w.question.id);
+  assert.deepEqual(status.choices,['first','second']);
+  assert.doesNotMatch(JSON.stringify(status),/private observation|token|snapshot|captured_at|bot_ids/);
+  assert.ok(rpc('goal_stop').isError);
+  assert.ok(rpc('goal_status',{run_id:other.id}).isError);
+  assert.ok(rpc('goal_review',{},true).isError);
+  const body={question:status.question,choice:'second',kind:'always'};
+  for(const bad of [{choice:'third'},{kind:'approve'},{question:other.question.id},{send:true},{token:w.pending.token}])
+    assert.ok(rpc('goal_suggest',{...body,...bad}).isError);
+  const p=rpc('goal_suggest',body).structuredContent;
+  assert.equal(rpc('goal_suggest',body).structuredContent.id,p.id);
+  const once=rpc('goal_suggest',{...body,kind:'once'}).structuredContent;
+  assert.equal(once.by,'mcp');
+  assert.equal(cli('goals',w.id).status,'waiting');
+  const review=(proposal:string,action:string,extra:string[]=[]) =>
+    spawnSync(bin,[...args,'review-goal',w.id,proposal,action,...extra],{env}).status;
+  assert.equal(review(once.id,'approve'),1);
+  assert.equal(review(p.id,'approve'),1);
+  assert.equal(run({...g,mode:'auto'},2).code,'no_allowed_action');
+  const result=run(g,0,...reply(w,'second'));
+  assert.equal(result.suggestions.find((x:any)=>x.kind==='once').status,'accepted');
+  assert.equal(run(g,2).status,'waiting');
+  const stale=cli('suggest-goal',other.id,other.question.id,'first','--always');
+  const old=run(g,0,'--queue');
+  assert.equal(review(p.id,'approve'),0);
+  assert.equal(review(p.id,'approve'),1);
+  const next=run({...g,mode:'auto',sources:[b,a]});
+  assert.equal(next.policy.revision,1);
+  assert.equal(next.trace.find((v:any)=>v.by==='policy').choice,'second');
+  assert.equal(run({...g,scope:'another'},2).status,'waiting');
+  assert.equal(run({...g,targets:[]},2).status,'waiting');
+  assert.equal(run({...g,check:{fields:{merged_count:'number'}}},2).status,'waiting');
+  assert.equal(run({...g,sources:[a,{...b,note:'changed'}]},2).status,'waiting');
+  execFileSync(bin,[...args,'drain'],{env});
+  assert.equal(cli('goals',old.id).status,'waiting');
+  const earlier=run(g,0,...reply(other,'first'));
+  assert.equal(earlier.selected,'first');
+  assert.equal(spawnSync(bin,[...args,'review-goal',other.id,stale.id,'approve'],{env}).status,1);
+  writeFileSync(join(home,'goal-deny.json'),'["source:second"]');
+  assert.equal(run(g).selected,'first');
+  rmSync(join(home,'goal-deny.json'));
+  assert.equal(review(p.id,'rollback'),0);
+  assert.equal(review(p.id,'rollback'),1);
+  assert.equal(run(g,2).status,'waiting');
+  assert.deepEqual(cli('goals',next.id).receipts,next.receipts);
+});
+
+test('a proposal after auto stops needs separate matching evidence', t=>{
+  const {run,cli,args,reply}=fixture(t);
+  const g=goal(source(),source('copy'));
+  const stopped=run(g,2);
+  const propose=(choice:string)=>cli('suggest-goal',stopped.id,stopped.question.id,choice,'--always');
+  const p=propose('copy'), rejected=propose('first');
+  const ask={...g,mode:'ask'};
+  const verify=(choice:string)=>run(ask,0,...reply(run(ask,2),choice));
+  const review=(id:string)=>spawnSync(bin,[...args,'review-goal',stopped.id,p.id,'approve','--proof',id],{env}).status;
+  assert.equal(review(verify('first').id),1);
+  assert.equal(cli('review-goal',stopped.id,rejected.id,'reject').suggestions[1].status,'rejected');
+  assert.equal(review(verify('copy').id),0);
+  assert.equal(run(g).selected,'copy');
+});
+
+test('stopping a queued or waiting goal revokes its decision and survives replay', t=>{
+  const {run,cli,args,reply,home}=fixture(t);
+  const g={...goal(source(),source('copy')),mode:'ask'};
+  const queued=run(g,0,'--queue','--key','stop');
+  const waiting=run(g,2);
+  assert.equal(cli('stop-goal',queued.id).code,'cancelled');
+  assert.equal(cli('stop-goal',queued.id).code,'cancelled');
+  assert.equal(run(g,2,'--key','stop').code,'cancelled');
+  cli('suggest-goal',waiting.id,waiting.question.id,'copy');
+  const input=JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'goal_stop',arguments:{}}})+'\n';
+  const out=execFileSync(bin,[...args,'mcp','--goal',waiting.id,'--allow-stop'],{env,encoding:'utf8',input});
+  assert.equal(JSON.parse(out).result.structuredContent.code,'cancelled');
+  assert.equal(cli('goals',waiting.id).pending,undefined);
+  assert.equal(cli('goals',waiting.id).suggestions[0].status,'closed');
+  run(g,1,...reply(waiting,'first'));
+  execFileSync(bin,[...args,'drain'],{env});
+  assert.equal(existsSync(join(home,'goals')),false);
+});
+
+test('stop while the model is busy prevents selection and delivery after its response', async t=>{
+  const {args,cli,file,home}=fixture(t);
+  let ready:()=>void;
+  const started=new Promise<void>(resolve=>{ready=resolve});
+  let release:()=>void;
+  const server=createServer((_req,res)=>{
+    release=()=>res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({choice:'first',observation:1,evidence:'copy first'})}}]}));
+    ready();
+  }).listen(0,'127.0.0.1');
+  t.after(()=>{server.closeAllConnections();server.close()});
+  await once(server,'listening');
+  const settings={...env,FABRIC_LLM_MODEL:'local',FABRIC_LLM_BASE_URL:'http://127.0.0.1:'+server.address().port+'/v1'};
+  writeFileSync(file,JSON.stringify({...goal(source(),source('copy')),client:'http'}));
+  const child=spawn(bin,[...args,'goal',file,'--send'],{env:settings});
+  t.after(()=>{if(child.exitCode===null && !child.signalCode) child.kill()});
+  const exit=once(child,'exit');
+  await Promise.race([started,exit.then(()=>assert.fail('expected a model call'))]);
+  const id=cli('goals')[0].id;
+  assert.equal(cli('stop-goal',id).stop_requested,true);
+  assert.equal(cli('goals',id).stop_requested,true);
+  release!();
+  assert.equal((await exit)[0],2);
+  const final=cli('goals',id);
+  assert.equal(final.code,'cancelled');
+  assert.equal(final.spent.model_calls,1);
+  assert.deepEqual(final.tried,[]);
+  assert.equal(existsSync(join(home,'goals')),false);
+});
+
+test('reviewing a tie overrides an existing rule once and supports a verified replacement', t=>{
+  const {run,cli,reply}=fixture(t);
+  const g=goal(source(),source('copy'));
+  run({...g,review_choice:true},1);
+  const check={...g,mode:'ask',review_choice:true};
+  const decide=(choice:string)=>{
+    const w=run(check,2);
+    const p=cli('suggest-goal',w.id,w.question.id,choice,'--always');
+    run(check,0,...reply(w,choice));
+    return (op:string)=>cli('review-goal',w.id,p.id,op);
+  };
+  decide('copy')('approve');
+  const replace=decide('first');
+  assert.equal(run(g).selected,'copy');
+  replace('approve');
+  assert.equal(run(g).selected,'first');
+  replace('rollback');
+  assert.equal(run(g).selected,'copy');
+});
+
+test('a verified proposal cannot be approved after a new agent release', t=>{
+  const {run,cli,args,reply}=fixture(t);
+  const exampleFile=(part:string)=>'examples/agents/tickets-'+part+'.json';
+  function publish() {
+    const {id}=cli('generate','urgent',exampleFile('session'),'--response',exampleFile('plan'));
+    const {approval}=cli('verify',id,exampleFile('checks'));
+    cli('publish',id,'--approve',approval);
+    return id;
+  }
+  const data=example('agents/tickets-input');
+  const g={...goal(source('first',1,data),source('copy',1,data)),agent:'urgent',version:publish(),
+    mode:'ask',check:{fields:{total:'number'}}};
+  const w=run(g,2);
+  const p=cli('suggest-goal',w.id,w.question.id,'copy','--always');
+  run(g,0,...reply(w,'copy'));
+  assert.notEqual(publish(),g.version);
+  assert.equal(spawnSync(bin,[...args,'review-goal',w.id,p.id,'approve'],{env}).status,1);
+});

@@ -137,6 +137,31 @@ async function click(id) {
   await click('goalQueue');
   assert.match(dom.goalState.textContent, /очереди/);
   assert.notEqual(JSON.parse(dom.goalResult.textContent).id, completed.id);
+  async function control(label) {
+    const button = [...dom.goalControl.children, ...dom.goalRules.children.flatMap(row => [row, ...row.children])]
+      .find(node => node.textContent === label);
+    assert.ok(button, label);
+    await button.onclick();
+    assert.notEqual(dom.status.className, 'danger', dom.status.textContent);
+  }
+  dom.goalKey.value = 'rule-test';
+  await click('goalStart');
+  await control('Предложить всегда выбирать backup');
+  assert.equal(dom.goalChoices.children.length, 3);
+  await dom.goalChoices.children[1].onclick();
+  await control('Принять для будущих запусков');
+  dom.goalKey.value = 'with-rule';
+  await click('goalStart');
+  assert.equal(JSON.parse(dom.goalResult.textContent).result.total, 3);
+  assert.ok(dom.goalLog.children.some(row => row.textContent.includes('Правило владельца')));
+  await control('Открыть решение о правиле');
+  await control('Вернуть предыдущее правило');
+  dom.goalKey.value = 'after-rollback';
+  await click('goalStart');
+  assert.equal(dom.goalChoices.children.length, 3);
+  await control('Остановить запуск');
+  assert.equal(dom.goalChoices.children.length, 0);
+  assert.match(dom.goalState.textContent, /Остановлено по запросу/);
   assert.equal(dom.history.children.length, 2);
   await click('new');
   dom.session.files = [new Blob([file('session')])];

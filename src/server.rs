@@ -160,6 +160,9 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "agents", "draft"] => "Draft",
         ["api", "agents", "goals"] => "Goal",
         ["api", "agents", "goals", _, "recover"] => "RecoverGoal",
+        ["api", "agents", "goals", _, "stop"] => "StopGoal",
+        ["api", "agents", "goals", _, "suggest"] => "SuggestGoal",
+        ["api", "agents", "goals", _, "review"] => "ReviewGoal",
         ["api", "agents", "invoke"] => "Invoke",
         ["api", "agents", _, "trial"] => "Trial",
         ["api", "agents", _, "verify"] => "Verify",
@@ -189,6 +192,9 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
             )
         }
         ["api", "agents", "goals"] => goals::start(f, b, key.as_deref()),
+        ["api", "agents", "goals", id, "stop"] => goals::stop(f, id, "owner"),
+        ["api", "agents", "goals", id, "suggest"] => goals::suggest(f, id, b, "owner"),
+        ["api", "agents", "goals", id, "review"] => goals::review(f, id, b),
         ["api", "agents", "goals", id, "recover"] => goals::recover(f, id, b["send"] == true),
         ["api", "agents", action] => catalog::handle(f, action, "", b),
         ["api", "agents", id, action] => catalog::handle(f, action, id, b),

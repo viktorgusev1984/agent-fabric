@@ -2,7 +2,7 @@
 //! released by the OS even when the owner cannot run any cleanup code.
 use super::*;
 
-fn lock(f: &Factory, id: &str) -> Result<Option<fs::File>> {
+pub(super) fn lock(f: &Factory, id: &str) -> Result<Option<fs::File>> {
     ensure!(uuid::Uuid::parse_str(id).is_ok(), "Неверный ID цели");
     let dir = f.root.join("goal-locks");
     fs::create_dir_all(&dir)?;
@@ -181,6 +181,7 @@ impl Run<'_> {
                 self.reserve("deliver", &permission, false, false)?;
                 boundary("intent");
             }
+            self.remaining()?;
             match publish(&self.f.root, &path, artifact, pending) {
                 Ok(reconciled) => {
                     boundary("written");
@@ -339,6 +340,9 @@ pub fn start(f: &Factory, b: &V, key: Option<&str>) -> Result<V> {
             "spent":{"steps":0,"attempts":0,"model_calls":0},"trace":[],"tried":[],"receipts":{}})
     };
 
+    if b["resume"].is_null() {
+        control::pin(&tx, &g, &mut d)?;
+    }
     let id = text(&d["id"])?.to_owned();
     let _guard = lock(f, &id)?.ok_or_else(|| conflict("Цель выполняется"))?;
     if let Some(key) = event {
@@ -378,7 +382,7 @@ pub fn start(f: &Factory, b: &V, key: Option<&str>) -> Result<V> {
 pub fn tick(f: &Factory) -> Result<bool> {
     let db = f.db()?;
     let ids = db
-        .prepare("SELECT id FROM goal_runs WHERE status IN ('queued','running')
+        .prepare("SELECT id FROM goal_runs WHERE status IN ('queued','running') OR id IN (SELECT run_id FROM goal_stops)
           OR (status IN ('waiting','paused','partial') AND json_extract(CAST(doc AS TEXT),'$.deadline') <= ?
               AND (status <> 'partial' OR json_extract(CAST(doc AS TEXT),'$.code') = 'delivery_unconfirmed'))
           ORDER BY rowid")?
@@ -388,7 +392,12 @@ pub fn tick(f: &Factory) -> Result<bool> {
         if let Some(_guard) = lock(f, &id)? {
             // Expiring a suspended run also releases its private work.
             let tx = engine::transaction(&db)?;
-            let d = read(&tx, &id)?;
+            let mut d = read(&tx, &id)?;
+            if control::stopping(&tx, &id)? {
+                control::cancel(&tx, &mut d)?;
+                tx.commit()?;
+                return Ok(true);
+            }
             tx.commit()?;
             if matches!(d["status"].as_str(), Some("running" | "queued")) {
                 resume(f, &db, d, false)?;
@@ -402,7 +411,14 @@ pub fn tick(f: &Factory) -> Result<bool> {
 pub fn recover(f: &Factory, id: &str, send: bool) -> Result<V> {
     let db = f.db()?;
     let _guard = lock(f, id)?.ok_or_else(|| conflict("Цель уже выполняется"))?;
-    let d = read(&db, id)?;
+    let tx = engine::transaction(&db)?;
+    let mut d = read(&tx, id)?;
+    if control::stopping(&tx, id)? {
+        control::cancel(&tx, &mut d)?;
+        tx.commit()?;
+        return Ok(d);
+    }
+    tx.commit()?;
     if d["status"] == "succeeded" || (d["status"] == "paused" && !send) {
         return Ok(d);
     }
@@ -438,8 +454,12 @@ fn resume(f: &Factory, db: &Connection, mut d: V, send: bool) -> Result<V> {
             "Нет проверенной копии задания. Повтор действий заблокирован",
         );
         let tx = engine::transaction(db)?;
-        clear(&tx, &id)?;
-        save(&tx, &d)?;
+        if control::stopping(&tx, &id)? {
+            control::cancel(&tx, &mut d)?;
+        } else {
+            clear(&tx, &id)?;
+            save(&tx, &d)?;
+        }
         tx.commit()?;
         return Ok(d);
     };
@@ -484,6 +504,11 @@ fn execute(mut r: Run<'_>) -> Result<V> {
     }
 
     let tx = engine::transaction(r.db)?;
+    if control::stopping(&tx, text(&r.d["id"])?)? {
+        control::cancel(&tx, &mut r.d)?;
+        tx.commit()?;
+        return Ok(r.d);
+    }
     if r.d["status"] != "paused" && r.d["code"] != "delivery_unconfirmed" {
         clear(&tx, text(&r.d["id"])?)?;
     }

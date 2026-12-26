@@ -987,6 +987,66 @@
         }
       }
     },
+    "/api/agents/goals/{pid}/stop": {
+      "post": {
+        "summary": "Stop this goal at an action boundary",
+        "operationId": "stop_goal",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/StopGoal" } }
+          }
+        },
+        "responses": {
+          "200": { "description": "Goal state" },
+          "409": { "description": "Conflicting action or stale decision" },
+          "422": { "description": "Validation error" }
+        }
+      }
+    },
+    "/api/agents/goals/{pid}/suggest": {
+      "post": {
+        "summary": "Suggest a source without granting approval",
+        "operationId": "suggest_goal",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/SuggestGoal" } }
+          }
+        },
+        "responses": {
+          "200": { "description": "Suggestion" },
+          "409": { "description": "Conflicting action or stale decision" },
+          "422": { "description": "Validation error" }
+        }
+      }
+    },
+    "/api/agents/goals/{pid}/review": {
+      "post": {
+        "summary": "Review a future rule or roll it back",
+        "operationId": "review_goal",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/ReviewGoal" } }
+          }
+        },
+        "responses": {
+          "200": { "description": "Goal state" },
+          "409": { "description": "Conflicting action or stale decision" },
+          "422": { "description": "Validation error" }
+        }
+      }
+    },
     "/api/agents/goals/{pid}/recover": {
       "post": {
         "summary": "Continue an interrupted goal or reconcile a partial delivery",
@@ -1576,6 +1636,59 @@
             }
           }
         }
+      },
+      "StopGoal": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "SuggestGoal": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "once",
+              "always"
+            ]
+          },
+          "choice": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "choice",
+          "question"
+        ]
+      },
+      "ReviewGoal": {
+        "type": "object",
+        "properties": {
+          "proposal": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "approve",
+              "reject",
+              "rollback"
+            ]
+          },
+          "proof": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "proposal",
+          "action"
+        ]
       },
       "RecoverGoal": {
         "type": "object",

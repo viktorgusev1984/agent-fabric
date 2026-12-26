@@ -127,6 +127,14 @@ test('CLI and HTTP share event identity and the server drains queued goals with 
   assert.equal(paused.spent.model_calls,0);
   assert.equal((await request(url + '/' + paused.id + '/recover',{})).status,'paused');
   assert.doesNotMatch(JSON.stringify(paused),/bot_ids|captured_at/);
+  const control = url + '/' + paused.id;
+  await request(control + '/stop',{send:true},422);
+  await request(control + '/suggest',{kind:'always'},422);
+  await request(control + '/review',{proposal:'invalid',action:'force'},422);
+  assert.equal((await request(control + '/stop',{})).code,'cancelled');
+  assert.equal((await request(control + '/stop',{})).status,'stopped');
+  await request(control + '/recover',{send:true},409);
+  await request(url + '/' + done.id + '/stop',{},409);
 });
 
 test('decision, release, workbook download, rollback and replay', async (t) => {
