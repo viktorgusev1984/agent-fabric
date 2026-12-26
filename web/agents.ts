@@ -11,7 +11,7 @@ let source: DraftSource | null,
 
 type Progress = {kind:string;detail:string;at:string};
 const eventLabels:Record<string,string> = {
-  semantic:'Смысловая проверка',
+  audit:'Сверка плана с диалогом', semantic:'Смысловая проверка',
   start:'Запуск',generate:'Попытка генерации',invalid:'План отклонён',repair:'Исправление',case:'Проверка',
   step:'Шаг',failed:'Ошибка шага',mismatch:'Расхождение',goal:'Цель',error:'Ошибка',done:'Запрос завершён',model:'Профиль'
 };
@@ -341,6 +341,9 @@ async function openPlan(doc: Agent, keepReview = false) {
   const { plan, active, runtime } = doc;
   el('title').textContent = plan.name + ' · ' + doc.name;
   el('description').textContent = plan.purpose;
+  el('grounding').hidden = !doc.grounding;
+  el('grounding').textContent = doc.grounding ? 'Сверено с диалогом · '+doc.grounding.reviewer.model+' · '+
+    Object.entries(doc.grounding.targets).map(([id,n])=>id+' → реплика '+n).join(' · ') : '';
   el('nodeInfo').textContent = 'Выберите узел, чтобы увидеть его зависимости.';
   graph(el('planGraph'),plan.steps,node=>{
     const consumers=plan.steps.filter(s=>s.sources.includes(node.id)).map(s=>s.id);
@@ -388,7 +391,7 @@ async function openPlan(doc: Agent, keepReview = false) {
   el('repairs').value = '0';
   el('repairAllow').checked = false;
   el('repairConsent').hidden = true;
-  el('budget').hidden = rollback || doc.generator === 'harness';
+  el('budget').hidden = rollback || !!doc.grounding || doc.generator === 'harness';
   if (doc.generator !== 'harness')
     el('repairLabel').textContent = 'Разрешаю отправить план и типы ошибок в ' + destination(doc.generator) +
       ' и повторить все проверки на исправленном плане.';
@@ -429,7 +432,7 @@ el('new').onclick = () =>
     el('create').hidden = false;
     await list();
   });
-for (const id of ['name', 'turns', 'session', 'replies', 'client']) el(id).oninput = forgetPreview;
+for (const id of ['name', 'turns', 'session', 'replies', 'client', 'audit']) el(id).oninput = forgetPreview;
 
 el('session').oninput = () => {
   if(selectedSession) el('turns').value = '';
@@ -454,6 +457,7 @@ el('preview').onclick = () =>
       ...input,
       turns: standalone ? null : el('turns').value.trim() || null,
       replies: el('replies').checked,
+      audit: !!el('audit').checked,
     };
     const { fingerprint, provider, generation, messages, excluded, source: meta } = await api<Preview>('/preview', request);
     source = { ...request, fingerprint };
@@ -470,6 +474,7 @@ el('preview').onclick = () =>
         ? `. До ${generation.max_attempts} запросов. При исправлении модель повторно получит фрагмент, ошибку и, если возможно, предыдущий план.`
         : '. Один запрос без автоматических исправлений.')
       : 'Провайдер LLM не настроен.';
+    if (request.audit) el('provider').textContent += ' Ещё один запрос для сверки цели, входов и шагов. Неподтверждённый план не сохранится.';
     el('send').hidden = !provider;
     el('review').hidden = false;
   });

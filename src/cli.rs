@@ -204,6 +204,9 @@ enum Command {
         client: Option<String>,
         #[arg(long)]
         include_replies: bool,
+        /// Отдельно передать модели план и реплики владельца для сверки
+        #[arg(long)]
+        audit: bool,
         /// Отправить запрос с указанным в предпросмотре лимитом попыток
         #[arg(long, conflicts_with = "response")]
         send: bool,
@@ -510,11 +513,12 @@ pub fn run() -> Result<i32> {
             session,
             turns,
             include_replies,
+            audit,
             client,
             send,
             response,
         } => {
-            let mut body = json!({"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
+            let mut body = json!({"audit":audit,"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
             if let Some(id) = client {
                 body["client"] = id.into()
             }

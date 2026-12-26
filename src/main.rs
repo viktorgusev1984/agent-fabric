@@ -73,6 +73,7 @@ mod cli;
 mod generation;
 mod gitlab;
 mod goals;
+mod grounding;
 mod harness;
 mod history;
 mod lab;

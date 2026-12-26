@@ -192,6 +192,7 @@
         <div id="chosen" hidden><span id="chosenTitle"></span> <button id="removeSession">Убрать сессию</button></div>
         <label>Сессия CLI<input id="session" type="file" accept=".json,.jsonl"></label>
         <label class="check"><input id="replies" type="checkbox">Добавить текст ответов ассистента</label>
+        <label class="check"><input id="audit" type="checkbox">Сверить план с репликами владельца до сохранения. Отдельный запрос модели, в том числе при импорте плана.</label>
         <div><button id="preview" class="primary">Проверить фрагмент</button></div>
         <section id="review" hidden>
           <h2>2. Получите план</h2>
@@ -209,6 +210,7 @@
       <section id="editor" class="card" hidden>
         <h2 id="title"></h2>
         <p id="description"></p>
+        <p id="grounding" hidden></p>
         <div class="graph" id="planGraph" aria-label="Граф выполнения"></div>
         <p id="nodeInfo"></p>
         <div><h3>Последовательность действий</h3><ol id="steps"></ol></div>

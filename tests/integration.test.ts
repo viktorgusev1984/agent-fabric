@@ -507,6 +507,21 @@ async function generationFixture(t: TestContext) {
   return { calls, answers, settings, cli, args, send, http };
 }
 
+test('owner audit rejects unsupported plans before storage and records complete evidence', async t => {
+  const {answers,cli} = await generationFixture(t);
+  const checks = [['purpose',1],['input.notes',1],['input.title',2],['step.summary',1],['step.report',2]]
+    .map(([target,turn])=>({target,turn,verdict:'supported',reason:''}));
+  const generate = () => cli('generate','minutes','examples/agents/meeting-session.json',
+    '--response','examples/agents/meeting-plan.json','--audit');
+  answers.push(JSON.stringify({checks:[{...checks[0],verdict:'unsupported',reason:'No evidence'}, ...checks.slice(1)]}));
+  await assert.rejects(generate(), /No evidence/);
+  assert.deepEqual(await cli('agents'),[]);
+  answers.push(JSON.stringify({checks}));
+  const {id} = await generate();
+  const doc = await cli('agents',id);
+  assert.deepEqual(doc.grounding.targets,Object.fromEntries(checks.map(c=>[c.target,c.turn])));
+});
+
 test('a late model response cannot supersede a newer trial', { timeout: 15000 }, async t => {
   const { answers, cli, http } = await generationFixture(t);
   const { id } = await cli('generate', 'minutes', 'examples/agents/meeting-session.json',

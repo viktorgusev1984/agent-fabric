@@ -89,6 +89,10 @@ fn preview(db: &Connection, b: &V) -> Result<V> {
         )
     };
     let mut review = json!({"name":name,"base":head(db,name)?.0,"source":source,"messages":[{"role":"system","content":prompt},{"role":"user","content":selected.to_string()}],"provider":provider});
+    if b["audit"] == true {
+        ensure!(!provider.is_null(), "Для сверки с диалогом выберите модель");
+        review["audit"] = json!(true);
+    }
     review["excluded"] = excluded;
     review["generation"] = generation::settings(&review["provider"])?;
     review["fingerprint"] = hash(&review).into();
@@ -116,7 +120,10 @@ fn draft(db: &Connection, b: &V) -> Result<V> {
     let model = &p["provider"];
     ensure!(!calls || !model.is_null(), "Шагам llm нужен провайдер");
     let name = name(b)?;
-    let doc = json!({"schema":1,"name":name,"base":p["base"],"source":p["source"],"generator":if send{model.clone()}else{json!("harness")},"runtime":if calls{model.clone()}else{V::Null},"plan":plan});
+    let mut doc = json!({"schema":1,"name":name,"base":p["base"],"source":p["source"],"generator":if send{model.clone()}else{json!("harness")},"runtime":if calls{model.clone()}else{V::Null},"plan":plan});
+    if p["audit"] == true {
+        doc["grounding"] = json!({"reviewer":model,"targets":grounding::audit(&p,&plan)?});
+    }
     let pid = hash(&doc);
     let tx = engine::transaction(db)?;
     if p["base"] != head(&tx, name)?.0 {
@@ -400,6 +407,10 @@ fn verify(db: &Connection, id: &str, b: &V) -> Result<V> {
     let mut previous = Vec::new();
     let mut attempt = begin(db, id)?;
     let budget = b.get("repairs").map_or(Some(0), V::as_u64);
+    if budget != Some(0) && doc.get("grounding").is_some() {
+        complete(db, attempt, None)?;
+        bail!("Изменение проверенного плана требует новой сверки с исходным диалогом");
+    }
     if !matches!(budget, Some(0..=2))
         || (budget != Some(0) && (b["send"] != true || !doc["generator"].is_object()))
     {

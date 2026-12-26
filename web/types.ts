@@ -78,6 +78,7 @@ export interface AgentSummary {
 export interface Agent extends Omit<AgentSummary, 'title'> {
   history: { revision: number; id: string; created: string | null; rollback: boolean; suite: string | null }[];
   trials: { id: number; status: 'pending' | 'failed' | 'succeeded'; run: number | null; started: string }[];
+  grounding?: { reviewer: Provider; targets: Record<string,number> };
   attempts?: number;
   base: number;
   runtime: Provider | null;
