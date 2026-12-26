@@ -5,11 +5,29 @@ use std::io::{BufRead, BufReader};
 // Generation never consumes tool observations. Keep the original chain and
 // provenance so that inspect() still decides which turns are eligible.
 fn compact_record(record: &mut V, replies: bool) {
+    if record["type"] == "event_msg" {
+        let payload = &record["payload"];
+        let keep = match payload["type"].as_str() {
+            Some("user_message" | "thread_rolled_back") => true,
+            Some("agent_message") => replies,
+            Some("item_completed") => {
+                let kind = &payload["item"]["type"];
+                kind == "UserMessage" || (replies && kind == "AgentMessage")
+            }
+            _ => false,
+        };
+        if !keep {
+            record["payload"] = V::Null;
+        }
+        return;
+    }
     let Some(row) = record.as_object_mut() else {
         return;
     };
     match row.get("type").and_then(V::as_str) {
-        Some("response_item" | "turn_context") => {
+        Some(
+            "response_item" | "turn_context" | "world_state" | "token_usage_record" | "compacted",
+        ) => {
             row.remove("payload");
         }
         Some("system") => {
@@ -351,6 +369,11 @@ pub fn inspect(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Ve
             head["payload"]["source"].get("subagent").is_none(),
             "Нужна сессия владельца"
         );
+        // Some clients emit both the legacy events and their completed
+        // item mirrors. Use exactly one event stream for the whole rollout.
+        let legacy = records
+            .iter()
+            .any(|r| r["type"] == "event_msg" && r["payload"]["type"] == "user_message");
         let mut messages = vec![];
         for r in &records[1..] {
             ensure!(r["type"] != "session_meta", "Смешаны сессии");
@@ -359,7 +382,7 @@ pub fn inspect(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Ve
             }
             let event = &r["payload"];
             match event["type"].as_str() {
-                Some("user_message" | "agent_message") => {
+                Some("user_message" | "agent_message") if legacy => {
                     let kind = if event["type"] == "user_message" {
                         "user"
                     } else {
@@ -367,6 +390,21 @@ pub fn inspect(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Ve
                     };
                     messages
                         .push(json!({"type":kind,"message":{"content":text(&event["message"])?}}));
+                }
+                Some("item_completed") if !legacy => {
+                    let item = &event["item"];
+                    let (kind, part_type) = match item["type"].as_str() {
+                        Some("UserMessage") => ("user", "text"),
+                        Some("AgentMessage") => ("assistant", "Text"),
+                        _ => continue,
+                    };
+                    let content = list(&item["content"])?
+                        .iter()
+                        .filter(|part| part["type"] == part_type)
+                        .map(|part| text(&part["text"]))
+                        .collect::<Result<Vec<_>>>()?
+                        .join("\n");
+                    messages.push(json!({"type":kind,"message":{"content":content}}));
                 }
                 Some("thread_rolled_back") => {
                     let n = event["num_turns"].as_u64().context("Нет длины отката")?;
@@ -381,6 +419,7 @@ pub fn inspect(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Ve
                 _ => (),
             }
         }
+        ensure!(!messages.is_empty(), "В журнале нет реплик владельца");
         let (_, start, turns, excluded) = inspect(
             &json!({"sessionId":id,"messages":messages}).to_string(),
             spec,
