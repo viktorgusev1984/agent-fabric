@@ -20,6 +20,32 @@ pub(super) fn goal() -> V {
 }
 
 #[test]
+fn weekly_reference_allows_one_rounding_step_only_for_positive_hours() {
+    let mut spec = goal();
+    spec["check"]["expected"] =
+        json!({"merged_count":2,"missing_duration_count":0,"avg_hours":0.3});
+    let mut g: Goal = serde_json::from_value(spec).unwrap();
+    let mut actual = g.check["expected"].clone();
+    actual["avg_hours"] = json!(0.1_f64 + 0.2);
+    assert!(g.matches(&actual));
+    g.agent = "another".into();
+    assert!(!g.matches(&actual));
+    g.agent = "weekly-report".into();
+    for key in ["merged_count", "missing_duration_count"] {
+        let mut wrong = actual.clone();
+        wrong[key] = json!(1);
+        assert!(!g.matches(&wrong));
+    }
+    for value in [V::Null, json!(f64::from_bits(0.3_f64.to_bits() + 2))] {
+        actual["avg_hours"] = value;
+        assert!(!g.matches(&actual));
+    }
+    g.check["expected"]["avg_hours"] = json!(0);
+    actual["avg_hours"] = json!(f64::from_bits(1));
+    assert!(!g.matches(&actual));
+}
+
+#[test]
 fn crash_child() {
     let Some(home) = std::env::var_os("TEST_GOAL_HOME") else {
         return;

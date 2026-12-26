@@ -153,7 +153,22 @@ impl Goal {
         if let Some(fields) = self.check["fields"].as_object() {
             fields.iter().all(|(k, t)| t == kind(&v[k]))
         } else if self.agent == "weekly-report" {
-            pipeline::equal(v, &self.check["expected"])
+            let expected = &self.check["expected"];
+            if pipeline::equal(v, expected) {
+                return true;
+            }
+            // Converting each duration to hours before summing can round
+            // one float away from converting the summed duration once.
+            let (Some(a), Some(b)) = (v["avg_hours"].as_f64(), expected["avg_hours"].as_f64())
+            else {
+                return false;
+            };
+            if a <= 0.0 || b <= 0.0 || a.to_bits().abs_diff(b.to_bits()) != 1 {
+                return false;
+            }
+            let mut adjusted = expected.clone();
+            adjusted["avg_hours"] = v["avg_hours"].clone();
+            pipeline::equal(v, &adjusted)
         } else {
             v == &self.check["expected"]
         }
