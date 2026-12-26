@@ -249,6 +249,17 @@ fn compare(a: &V, op: &str, b: &V) -> Result<bool> {
         _ => bail!("Неверное сравнение"),
     })
 }
+pub(crate) fn validate_packet(step: &V, args: &V) -> Result<()> {
+    let names = args.as_object().context("Нет входов шага")?;
+    let kinds = names.keys().map(|k| (k.as_str(), "unknown")).collect();
+    let mut used = HashSet::new();
+    validate_step(step, &step["evidence"], &kinds, &mut used)?;
+    ensure!(
+        step["op"] != "llm" && used.len() == names.len(),
+        "Недопустимый шаг"
+    );
+    Ok(())
+}
 pub(crate) fn perform(s: &V, args: V, model: &V, timeout: Duration) -> Result<V> {
     let op = text(&s["op"])?;
     match op {

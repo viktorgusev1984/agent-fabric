@@ -70,6 +70,7 @@ pub fn lease(f: &Factory, id: &str, device: &str, seconds: u32) -> Result<V> {
         let bytes = recovery::get(tx, id, "packet")?;
         ensure!(digest(&bytes) == d["checkpoint"]["packet"], "Пакет изменён");
         let mut packet: V = serde_json::from_slice(&bytes)?;
+        ensure!(packet["runtime"] == runtime(), "Исполнитель обновлён");
         let generation = d["device"]["generation"]
             .as_u64()
             .context("Нет поколения")?
@@ -118,7 +119,17 @@ fn change(f: &Factory, id: &str, op: impl FnOnce(&Connection, &mut V) -> Result<
         deadline: pipeline::instant(&d["deadline"])?,
         d,
     };
+    r.remaining()?;
     let denied = r.denied()?;
+    let source = g
+        .sources
+        .iter()
+        .find(|s| r.d["selected"] == s.id)
+        .context("Нет источника")?;
+    ensure!(
+        !denied.contains(&format!("source:{}", source.id)) && r.authorized(source),
+        "Источник отозван"
+    );
     ensure!(
         !denied.contains("execute") && !denied.contains(&format!("device:{}", h.device)),
         "Передача запрещена"
@@ -138,6 +149,7 @@ pub fn work(packet: &V, device: &str) -> Result<V> {
             && pipeline::instant(&packet["expires"])? > Utc::now(),
         "Сверьте устройство, версию и срок"
     );
+    plan::validate_packet(&packet["step"], &packet["args"])?;
     plan::bounded(&packet["args"], 128 * 1024)?;
     let result = plan::perform(
         &packet["step"],
@@ -162,7 +174,10 @@ pub fn submit(f: &Factory, answer: &V, corrected: bool) -> Result<V> {
                 && pipeline::instant(&dev["expires"])? > Utc::now(),
             "Устаревший ответ"
         );
-        let packet: V = serde_json::from_slice(&recovery::get(tx, id, "packet")?)?;
+        let bytes = recovery::get(tx, id, "packet")?;
+        ensure!(digest(&bytes) == d["checkpoint"]["packet"], "Пакет изменён");
+        let packet: V = serde_json::from_slice(&bytes)?;
+        ensure!(packet["runtime"] == runtime(), "Исполнитель обновлён");
         let value = answer.get("result").context("Нет результата")?;
         plan::bounded(value, 128 * 1024)?;
         provider::check(value)?;

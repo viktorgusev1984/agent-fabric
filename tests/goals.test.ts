@@ -853,6 +853,13 @@ test('device can take only one step, unrelated branches finish, stale and revoke
   assert.ok(!waiting.checkpoint['step:summary']);
   rejects('lease-step',waiting.id,'elsewhere');
   const work=()=>cli('work-step',store(cli('lease-step',waiting.id,'desk')),'desk');
+  const invalid=cli('lease-step',waiting.id,'desk');
+  invalid.step={...invalid.step,op:'render',template:'{{missing}}'};
+  rejects('work-step',store(invalid),'desk');
+  const deny=join(home,'goal-deny.json');
+  writeFileSync(deny,'["source:first"]');
+  rejects('lease-step',waiting.id,'desk');
+  rmSync(deny);
   const first=work(),second=work();
   assert.ok(!JSON.stringify(cli('goals',waiting.id)).includes(first.token));
   rejects('return-step',store(first));
