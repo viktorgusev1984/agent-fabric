@@ -875,6 +875,47 @@ if (args[0]==='exec') {
   return { dir, profiles, save, settings, cli };
 }
 
+test('autonomous CLI bounds decisions, checks consent and rejects changed executables', t => {
+  const {dir,profiles,cli}=native(t);
+  const plan={name:'Answer',purpose:'Answer a question',inputs:[{name:'query',type:'text',description:'Question'}],
+    steps:[{id:'answer',op:'agent',sources:['query'],instruction:'Give a short answer',returns:'text',evidence:[1]}],
+    output:'answer',example:{query:'sample'}};
+  const checks=['purpose','input.query','step.answer'].map(target=>({target,verdict:'supported',turn:1,reason:''}));
+  const executable=profiles.clients.work.bin;
+  writeFileSync(executable,`#!/usr/bin/env node
+const input=require('fs').readFileSync(0,'utf8');
+if (!process.argv.includes('--safe-mode')) process.exit(1);
+const result=input.includes('Independently audit') ? {checks:${JSON.stringify(checks)}} :
+  input.includes('Convert the owner') ? ${JSON.stringify(plan)} :
+  input.includes('"query":"unknown"') ? {action:'call',tool:'mcp__other__read',arguments:{}} :
+  input.includes('"query":"stop"') ? {action:'stop',reason:'Missing fact'} :
+  input.includes('"query":"wrong"') ? {action:'finish',value:1} :
+  input.includes('"query":"loop"') || input.includes('"drafts":[]') ? {action:'draft',value:'scratch'} :
+  {action:'finish',value:'answer'};
+console.log(JSON.stringify([{type:'result',subtype:'success',is_error:false,result:JSON.stringify(result),stats:{tools:{totalCalls:0}}}]));
+`);
+  const args=['generate','answer',sample('session'),'--autonomous'];
+  assert.throws(()=>cli(...args,'--client','http'),/CLI/);
+  const {id}=cli(...args,'--send');
+  const input=join(dir,'input.json');
+  const trial=(query:string)=>{
+    writeFileSync(input,JSON.stringify({query}));
+    return cli('trial',id,input,'--send');
+  };
+  assert.throws(()=>cli('trial',id),/Подтвердите/);
+  const result=trial('fresh');
+  assert.equal(result.result,'answer');
+  assert.equal(result.usage.model_calls,2);
+  assert.deepEqual(result.actions,[{action:'draft'},{action:'finish'}]);
+  assert.doesNotMatch(JSON.stringify(result),/scratch|fresh|observations/);
+  assert.throws(()=>trial('unknown'),/вне разрешённого/);
+  assert.throws(()=>trial('stop'),/Missing fact/);
+  assert.throws(()=>trial('wrong'),/тип/);
+  assert.throws(()=>trial('loop'),/за 6 решений/);
+  writeFileSync(executable,'changed');
+  assert.throws(()=>trial('fresh'),/программа/);
+});
+
 test('native authentication is opt-in, bound to preview and keeps the safe CLI flags', t => {
   const { cli, profiles, save, settings } = native(t);
   const args = ['generate', 'urgent', sample('session')];

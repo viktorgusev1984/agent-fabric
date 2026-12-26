@@ -104,6 +104,15 @@ fn version(db: &Connection, name: &str, id: V) -> Result<V> {
         v["output"] = p["plan"]["output"].clone();
         v["limitations"] =
             json!({"model_required":!p["runtime"].is_null(),"max_steps":16,"max_model_calls":4});
+        if p["autonomous"].is_object() {
+            v["limitations"]["max_steps"] = json!(1);
+            v["limitations"]["max_model_calls"] = p["autonomous"]["rounds"].clone();
+            v["limitations"]["decision_seconds"] = p["autonomous"]["seconds"].clone();
+        }
+        if p["tools"].is_object() {
+            v["limitations"]["max_tool_calls"] = json!(4);
+            v["limitations"]["tool_consent"] = json!(true);
+        }
         v["steps"] = json!(
             list(&p["plan"]["steps"])?
                 .iter()

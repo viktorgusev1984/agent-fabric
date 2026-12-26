@@ -332,7 +332,22 @@ pub fn call(grants: &V, name: &str, args: V) -> Result<V> {
     response.context("Нет ответа MCP за 8 секунд")?
 }
 
-pub fn run(doc: &V, inputs: &V) -> Result<V> {
+pub fn run(doc: &V, inputs: &V, review: Option<&semantic::Review<'_>>) -> Result<V> {
+    let mut out = execute(doc, inputs)?;
+    let observed = out.as_object_mut().unwrap().remove("observations");
+    if let Some(review) = review {
+        let evidence = observed
+            .filter(|a| a.as_array().is_some_and(|x| !x.is_empty()))
+            .map(|data| json!({"inputs":inputs,"observations":data}));
+        out["semantic"] = review.assess(evidence.as_ref().unwrap_or(inputs), &out["result"])?;
+    }
+    Ok(out)
+}
+
+fn execute(doc: &V, inputs: &V) -> Result<V> {
+    if doc["autonomous"].is_object() {
+        return autonomous::run(doc, inputs);
+    }
     plan::execute_guarded(&doc["plan"], inputs, |s, args| match text(&s["op"])? {
         "mcp" => call(&doc["tools"], text(&s["tool"])?, args),
         _ => plan::perform(s, args, &doc["runtime"], Duration::from_secs(120)),

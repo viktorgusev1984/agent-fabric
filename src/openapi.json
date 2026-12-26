@@ -1627,6 +1627,7 @@
       },
       "Draft": {
         "properties": {
+          "autonomous": { "type": "boolean" },
           "mcp": { "type": "boolean" },
           "audit": { "type": "boolean" },
           "name": {
@@ -1748,6 +1749,7 @@
       },
       "Preview": {
         "properties": {
+          "autonomous": { "type": "boolean" },
           "mcp": { "type": "boolean" },
           "audit": { "type": "boolean" },
           "name": {

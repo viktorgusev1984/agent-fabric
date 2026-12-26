@@ -67,6 +67,7 @@ mod pipeline;
 mod releases;
 mod workbook;
 use engine::Factory;
+mod autonomous;
 mod catalog;
 mod checks;
 mod cli;

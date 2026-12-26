@@ -80,7 +80,7 @@ pub fn compile(mut proposal: V) -> Result<V> {
 }
 
 fn validate(plan: &V, preview: &V) -> Result<bool> {
-    let calls = plan::validate_bound(plan, &preview["source"]["turns"], &preview["tools"])?;
+    let calls = plan::validate_bound(plan, &preview["source"]["turns"], preview)?;
     if !calls && !preview["tools"].is_object() {
         // Check the example without issuing approval or recording a trial.
         plan::execute(plan, &plan["example"], &V::Null)?;

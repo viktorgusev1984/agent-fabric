@@ -214,6 +214,9 @@ enum Command {
         /// Включить разрешённые MCP из сессии и сверку плана
         #[arg(long)]
         mcp: bool,
+        /// Разрешить выбранному CLI определять действия при запуске. Включает сверку
+        #[arg(long)]
+        autonomous: bool,
         /// Отправить запрос с указанным в предпросмотре лимитом попыток
         #[arg(long, conflicts_with = "response")]
         send: bool,
@@ -522,11 +525,12 @@ pub fn run() -> Result<i32> {
             include_replies,
             audit,
             mcp,
+            autonomous,
             client,
             send,
             response,
         } => {
-            let mut body = json!({"mcp":mcp,"audit":audit,"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
+            let mut body = json!({"autonomous":autonomous,"mcp":mcp,"audit":audit,"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
             if let Some(id) = client {
                 body["client"] = id.into()
             }

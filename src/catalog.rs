@@ -95,7 +95,16 @@ fn preview(db: &Connection, b: &V) -> Result<V> {
             format!("{}{}", tools::PROMPT, tools::contracts(&grants)).into();
         review["tools"] = grants;
     }
-    if b["audit"] == true || b["mcp"] == true {
+    if b["autonomous"] == true {
+        review["autonomous"] = autonomous::binding(&provider)?;
+        review["messages"][0]["content"] = format!(
+            "{}{}",
+            autonomous::PROMPT,
+            tools::contracts(&review["tools"])
+        )
+        .into();
+    }
+    if b["audit"] == true || b["mcp"] == true || b["autonomous"] == true {
         ensure!(!provider.is_null(), "Для сверки с диалогом выберите модель");
         review["audit"] = json!(true);
     }
@@ -120,13 +129,16 @@ fn draft(db: &Connection, b: &V) -> Result<V> {
         let plan = provider::object(text(&b["response"])?)?;
         provider::check(&plan)?;
         let plan = generation::compile(plan)?;
-        let calls = plan::validate_bound(&plan, &p["source"]["turns"], &p["tools"])?;
+        let calls = plan::validate_bound(&plan, &p["source"]["turns"], &p)?;
         (plan, calls, 0)
     };
     let model = &p["provider"];
     ensure!(!calls || !model.is_null(), "Шагам llm нужен провайдер");
     let name = name(b)?;
     let mut doc = json!({"schema":1,"name":name,"base":p["base"],"source":p["source"],"generator":if send{model.clone()}else{json!("harness")},"runtime":if calls{model.clone()}else{V::Null},"plan":plan});
+    if p["autonomous"].is_object() {
+        doc["autonomous"] = p["autonomous"].clone();
+    }
     if p["tools"].is_object() {
         doc["tools"] = p["tools"].clone();
     }
@@ -204,6 +216,12 @@ fn listing(db: &Connection) -> Result<V> {
 }
 fn check_model(d: &V) -> Result<()> {
     tools::check(&d["tools"])?;
+    if d["autonomous"].is_object() {
+        ensure!(
+            autonomous::binding(&d["runtime"])? == d["autonomous"],
+            "Изменились программа или бюджет CLI"
+        );
+    }
     if !d["runtime"].is_null()
         && harness::select(Some(d["runtime"]["client"].as_str().unwrap_or("http")))? != d["runtime"]
     {
@@ -212,7 +230,7 @@ fn check_model(d: &V) -> Result<()> {
     Ok(())
 }
 pub(crate) fn ready(d: &V, b: &V) -> Result<()> {
-    let calls = plan::validate_bound(&d["plan"], &d["source"]["turns"], &d["tools"])?;
+    let calls = plan::validate_bound(&d["plan"], &d["source"]["turns"], d)?;
     ensure!(
         !d["tools"].is_object() || b["allow_tools"] == true,
         "Подтвердите вызовы разрешённых инструментов MCP"
@@ -270,6 +288,16 @@ fn measure_execution(
     let start = std::time::Instant::now();
     let before = overview::usage();
     let out = work()?;
+    let decisions = |v: &V| v["actions"].as_array().map_or(0, Vec::len);
+    let calls = calls
+        + decisions(&out)
+        + out["cases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(decisions)
+            .sum::<usize>();
+    stats["model_calls"] = json!(calls);
     overview::measure(&mut stats, start, before);
     let mut usage = stats["usage"].take();
     usage["model_calls"] = json!(calls);
@@ -307,11 +335,7 @@ fn execute(db: &Connection, id: &str, b: &V, trial: bool) -> Result<V> {
         };
         let review = semantic::Review::from_request(&d, b)?;
         let (mut out, usage) = measure_execution(&d, 1, review.is_some(), || {
-            let mut out = tools::run(&d, inputs)?;
-            if let Some(review) = review {
-                out["semantic"] = review.assess(inputs, &out["result"])?;
-            }
-            Ok(out)
+            tools::run(&d, inputs, review.as_ref())
         })?;
         let elapsed = usage["active_us"].as_i64().unwrap_or_default() / 1000;
         let tx = engine::transaction(db)?;
