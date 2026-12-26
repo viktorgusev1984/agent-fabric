@@ -117,6 +117,8 @@ export interface Preview {
   source: { turns: number[]; skipped: number[] };
 }
 export interface Trial {
+  run: number;
+  revision?: number;
   elapsed_ms: number;
   result: unknown;
 }

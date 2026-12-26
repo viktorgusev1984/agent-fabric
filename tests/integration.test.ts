@@ -658,6 +658,17 @@ test('malformed JSON can be regenerated without echoing unparsed content', async
   assert.equal(calls[1].reasoning_effort, undefined);
 });
 
+test('agent studio verifies free text, requires review and reopens the active plan for new inputs', async t => {
+  const { calls, answers, settings } = await generationFixture(t);
+  const { url } = await start(t, settings);
+  answers.push(read('examples/agents/meeting-plan.json'), 'Обсудили макет', 'Дата назначена',
+    'Дата открыта', 'Выбрали обложку', 'Одобрили тираж');
+  await exec(process.execPath, ['tests/agents.ts', new URL(url).port, 'lifecycle'], {timeout: 15000});
+  assert.equal(calls.length, 6);
+  assert.doesNotMatch(JSON.stringify(calls.slice(2)), /неизвестна/);
+  assert.match(JSON.stringify(calls.at(-1)), /Одобрили тираж/);
+});
+
 test('agent studio previews the repair budget and shows the actual request count', async (t) => {
   const { calls, answers, settings } = await generationFixture(t);
   const { url } = await start(t, settings);

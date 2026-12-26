@@ -221,13 +221,31 @@
           <h3 id="verifyTitle">Проверка перед активацией</h3>
           <p id="verifyHelp"></p>
           <button id="makeCase">Задать контрольный пример по форме</button>
-          <div class="stack" id="caseEditor"></div>
+          <div class="stack" id="caseEditor" hidden>
+            <p>Задайте новый вход и проверьте эталон. После подтверждения этот пример заменит текущий набор.</p>
+            <div class="stack" id="caseInputs"></div>
+            <label id="caseModeLabel">Как проверять текст
+              <select id="caseMode">
+                <option value="exact">Точное совпадение</option>
+                <option value="text">По фразам с ручной проверкой</option>
+              </select>
+            </label>
+            <div class="stack" id="caseExpected"></div>
+            <div class="stack" id="casePhrases" hidden>
+              <p>Введите по одной фразе на строку с учётом регистра. Перед активацией прочитайте ответ целиком.</p>
+              <label>Все обязательные фразы<textarea id="caseAll" rows="3"></textarea></label>
+              <label>Хотя бы один из вариантов (необязательно)<textarea id="caseAny" rows="2"></textarea></label>
+            </div>
+            <label class="check"><input id="caseConfirmed" type="checkbox">Я проверил условия для нового входа</label>
+            <div class="row"><button id="useCase">Использовать контрольный пример</button><button id="cancelCase">Отменить</button></div>
+          </div>
           <label>Контрольный набор JSON<input type="file" id="suiteFile" accept=".json"></label>
           <label>Независимые входы и ожидаемые результаты<textarea id="suite" rows="7" spellcheck="false" placeholder='{"cases":[{"inputs":{"values":[2,3]},"expected":5}]}'></textarea></label>
           <label id="budget">Исправления плана при расхождении<select id="repairs">
             <option value="0">Без исправлений</option><option value="1">До 1 запроса</option><option value="2">До 2 запросов</option>
           </select></label>
           <label id="repairConsent" class="check"><input id="repairAllow" type="checkbox"><span id="repairLabel"></span></label>
+          <label id="verifyPermission" class="check" hidden><input id="verifyAllow" type="checkbox"><span id="verifyTarget"></span></label>
           <div><button id="verify" class="primary">Проверить все примеры</button></div>
           <div id="comparisons"></div>
           <label id="manual" class="check" hidden><input id="reviewed" type="checkbox">Проверил текст и подтверждаю его содержание</label>
