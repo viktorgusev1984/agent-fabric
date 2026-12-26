@@ -493,7 +493,7 @@ pub fn run() -> Result<i32> {
             send,
             response,
         } => {
-            let mut body = json!({"name":name,"session":read(session)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
+            let mut body = json!({"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
             if let Some(id) = client {
                 body["client"] = id.into()
             }
