@@ -290,6 +290,7 @@ function semanticOptions() {
 function projectSummary(cap: NonNullable<Agent['autonomous']>) {
   if (!cap.native) return '';
   return [
+    cap.prepared && 'Автоматическая подготовка проекта версии',
     cap.mcp.length && 'MCP · ' + cap.mcp.join(', '),
     cap.skills.length && 'Навыки · ' + cap.skills.join(', '),
     cap.team && 'Проверка Teams с передачей данных · ' + cap.roles.join(', '),
@@ -393,6 +394,11 @@ async function openPlan(doc: Agent, keepReview = false) {
     el('steps').append(item);
   }
   el('plan').textContent = pretty({ id: doc.id, generator: doc.generator, source: doc.source, tools: doc.tools, autonomous: doc.autonomous, plan });
+  const prepared = doc.autonomous?.native && doc.autonomous.prepared;
+  el('prepared').hidden = !prepared;
+  el('prepared').textContent = prepared
+    ? 'Проект создан в FABRIC_HOME/projects/' + doc.id + ' · settings.json, SKILL.md' + (doc.autonomous?.native && doc.autonomous.team ? ', роль проверяющего' : '')
+    : '';
   el('permission').hidden = !runtime && !doc.tools;
   el('semanticOptions').hidden = !runtime;
   if (!keepReview || !runtime) {
@@ -460,16 +466,19 @@ el('new').onclick = () =>
     el('create').hidden = false;
     await list();
   });
-for (const id of ['name', 'turns', 'session', 'replies', 'client', 'audit', 'mcp', 'autonomous', 'native', 'team']) el(id).oninput = forgetPreview;
+for (const id of ['name', 'turns', 'session', 'replies', 'client', 'audit', 'mcp', 'autonomous', 'native', 'useTemplate', 'team']) el(id).oninput = forgetPreview;
 
 const nativeClients = new Set<string>();
 function updateMode() {
   const selected = el('client').value;
-  const available = nativeClients.has(selected);
+  const available = discussProfiles.get(selected)?.kind === 'qwen-code';
   el('native').disabled = !available;
   el('nativeHint').hidden = available;
   if (!available) el('native').checked = false;
   const native = el('native').checked;
+  el('manualOption').hidden = !native || !nativeClients.has(selected);
+  if (el('manualOption').hidden) el('useTemplate').checked = false;
+  el('prepareHint').hidden = !native || el('useTemplate').checked;
   el('teamOption').hidden = !native || !discussProfiles.get(selected)?.teams;
   if (el('teamOption').hidden) el('team').checked = false;
   for (const id of ['mcp', 'autonomous']) {
@@ -477,7 +486,8 @@ function updateMode() {
     el(id).disabled = native;
   }
 }
-el('native').onchange = el('client').onchange = updateMode;
+el('useTemplate').onchange = el('native').onchange = updateMode;
+el('client').onchange = () => { el('useTemplate').checked = false; updateMode(); };
 
 el('session').oninput = () => {
   if(selectedSession) el('turns').value = '';
@@ -504,6 +514,7 @@ el('preview').onclick = () =>
       replies: el('replies').checked,
       mcp: el('mcp').checked,
       native: el('native').checked,
+      prepare: el('native').checked && !el('useTemplate').checked,
       team: el('team').checked,
       autonomous: el('autonomous').checked,
       audit: el('native').checked || el('audit').checked || el('mcp').checked || el('autonomous').checked,
