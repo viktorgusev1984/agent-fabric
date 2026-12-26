@@ -90,15 +90,21 @@ fn preview(db: &Connection, b: &V) -> Result<V> {
     };
     let mut review = json!({"name":name,"base":head(db,name)?.0,"source":source,"messages":[{"role":"system","content":prompt},{"role":"user","content":selected.to_string()}],"provider":provider});
     ensure!(
-        b["team"] != true || b["native"] == true,
-        "Teams требует нативного запуска"
+        (b["team"] != true && b["prepare"] != true) || b["native"] == true,
+        "Подготовка проекта и Teams требуют нативного запуска"
     );
     if b["native"] == true {
         ensure!(
             b["mcp"] != true && b["autonomous"] != true,
             "Выберите один режим исполнения"
         );
-        let cap = native::binding(&provider, &selected, b["team"] == true)?;
+        let cap = native::binding(
+            &provider,
+            &selected,
+            b["team"] == true,
+            name,
+            b["prepare"] == true,
+        )?;
         review["messages"][0]["content"] = format!("{}{}", autonomous::PROMPT, cap["mcp"]).into();
         review["autonomous"] = cap;
     }
@@ -167,6 +173,7 @@ fn draft(db: &Connection, b: &V) -> Result<V> {
         "INSERT OR IGNORE INTO agent_plans VALUES (?,?,?,?)",
         params![pid, name, serde_json::to_vec(&doc)?, now()],
     )?;
+    native::install(&tx, &pid, &doc)?;
     tx.commit()?;
     let mut result = show(db, &pid)?;
     // Attempts belong to this request, not the content-addressed plan.
@@ -227,10 +234,10 @@ fn listing(db: &Connection) -> Result<V> {
     }
     Ok(plans.into())
 }
-fn check_model(d: &V) -> Result<()> {
+fn check_model(db: &Connection, d: &V) -> Result<()> {
     tools::check(&d["tools"])?;
     if native::enabled(d) {
-        native::check(d)?;
+        native::check(db, d)?;
     } else if d["autonomous"].is_object() {
         ensure!(
             autonomous::binding(&d["runtime"])? == d["autonomous"],
@@ -244,7 +251,7 @@ fn check_model(d: &V) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn ready(d: &V, b: &V) -> Result<()> {
+pub(crate) fn ready(db: &Connection, d: &V, b: &V) -> Result<()> {
     let calls = plan::validate_bound(&d["plan"], &d["source"]["turns"], d)?;
     ensure!(
         (!d["tools"].is_object() && !native::enabled(d)) || b["allow_tools"] == true,
@@ -254,7 +261,7 @@ pub(crate) fn ready(d: &V, b: &V) -> Result<()> {
         !calls || (b["send"] == true && !d["runtime"].is_null()),
         "Подтвердите отправку данных провайдеру"
     );
-    check_model(d)
+    check_model(db, d)
 }
 
 fn begin(db: &Connection, id: &str) -> Result<i64> {
@@ -347,7 +354,7 @@ fn execute(db: &Connection, id: &str, b: &V, trial: bool) -> Result<V> {
     let d = load(db, &active)?;
     let attempt = trial.then(|| begin(db, id)).transpose()?;
     let result = (|| {
-        ready(&d, b)?;
+        ready(db, &d, b)?;
         let inputs = if trial && b["inputs"].is_null() {
             &d["plan"]["example"]
         } else {
@@ -416,7 +423,7 @@ fn proof(db: &Connection, id: &str) -> Result<V> {
 
 fn verify_once(db: &Connection, id: &str, d: &V, b: &V, attempt: i64) -> Result<V> {
     let suite = &b["suite"];
-    ready(d, b)?;
+    ready(db, d, b)?;
     checks::validate(&d["plan"], suite)?;
     let base = head(db, name(d)?)?.0;
     let review = semantic::Review::from_request(d, b)?;
@@ -569,7 +576,7 @@ fn activate(db: &Connection, id: &str, b: &V, rollback: bool) -> Result<V> {
         if !rollback {
             lab::admit(&tx, id, &checked)?;
         }
-        check_model(&doc)?;
+        check_model(&tx, &doc)?;
         rev += 1;
         tx.execute("INSERT INTO agent_activations(name,revision,plan_id,attempt,created,rollback) VALUES(?,?,?,?,?,?)",
             params![name,rev,id,checked["attempt"].as_i64(),now(),rollback])?;

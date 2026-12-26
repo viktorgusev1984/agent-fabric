@@ -220,6 +220,9 @@ enum Command {
         /// Передать исполнение доверенному проекту CLI с его MCP и навыками
         #[arg(long,conflicts_with_all=["mcp","autonomous"])]
         native: bool,
+        /// Создать отдельный навык и настройки даже при наличии готового проекта
+        #[arg(long, requires = "native")]
+        prepare: bool,
         /// Запросить независимую проверку через Agent Teams
         #[arg(long, requires = "native")]
         team: bool,
@@ -553,12 +556,13 @@ pub fn run() -> Result<i32> {
             mcp,
             autonomous,
             native,
+            prepare,
             team,
             client,
             send,
             response,
         } => {
-            let mut body = json!({"native":native,"team":team,"autonomous":autonomous,"mcp":mcp,"audit":audit,"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
+            let mut body = json!({"native":native,"prepare":prepare,"team":team,"autonomous":autonomous,"mcp":mcp,"audit":audit,"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
             if let Some(id) = client {
                 body["client"] = id.into()
             }

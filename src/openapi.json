@@ -1628,6 +1628,7 @@
       "Draft": {
         "properties": {
           "native": { "type": "boolean" },
+          "prepare": { "type": "boolean" },
           "team": { "type": "boolean" },
           "autonomous": { "type": "boolean" },
           "mcp": { "type": "boolean" },
@@ -1752,6 +1753,7 @@
       "Preview": {
         "properties": {
           "native": { "type": "boolean" },
+          "prepare": { "type": "boolean" },
           "team": { "type": "boolean" },
           "autonomous": { "type": "boolean" },
           "mcp": { "type": "boolean" },
