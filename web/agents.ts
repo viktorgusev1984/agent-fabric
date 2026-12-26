@@ -152,8 +152,23 @@ function clearChecks() {
   el('comparisons').replaceChildren();
 }
 
-function clearResult() {
+function resetVerification() {
   clearChecks();
+  el('verifyAllow').checked = el('repairAllow').checked = false;
+}
+
+function closeCase() {
+  el('caseEditor').hidden = true;
+  el('makeCase').hidden = false;
+  el('caseInputs').replaceChildren();
+  el('caseExpected').replaceChildren();
+  el('caseAll').value = el('caseAny').value = '';
+  el('useCase').onclick = null;
+}
+
+function clearResult() {
+  closeCase();
+  resetVerification();
   el('publish').hidden = el('result').hidden = true;
   el('output').textContent = '';
   el('allow').checked = false;
@@ -314,10 +329,13 @@ async function openPlan(doc: Agent) {
   el('verifyTitle').textContent = rollback ? 'Проверка перед откатом' : 'Проверка перед активацией';
   el('verifyHelp').textContent = rollback
     ? 'Загрузите контрольный набор текущего выпуска. После проверки можно вернуть этот план для будущих запусков.'
-    : 'Укажите от 1 до 10 новых примеров. Каждый обязателен. Для шагов модели разрешите передачу входов выше. Эталоны проверяются локально.';
+    : 'Укажите от 1 до 10 новых примеров. Каждый обязателен. Эталоны проверяются локально.';
   el('publish').textContent = rollback ? 'Подтвердить откат с v' + doc.revision : 'Подтвердить результат и активировать версию';
   el('suiteFile').value = el('suite').value = '';
-  el('caseEditor').replaceChildren();
+  el('verifyPermission').hidden = !runtime;
+  el('verifyTarget').textContent = runtime
+    ? 'Разрешаю передачу контрольных входов шагов llm в ' + destination(runtime)
+    : '';
   el('repairs').value = '0';
   el('repairAllow').checked = false;
   el('repairConsent').hidden = true;
@@ -437,47 +455,80 @@ el('run').onclick = () =>
       ? await api<Trial>('/invoke', { ...args, name, expected: id })
       : await api<Trial>('/' + id + '/trial', args);
     el('result').hidden = false;
-    el('timing').textContent = 'Результат · ' + r.elapsed_ms + ' мс';
+    const label = active ? 'Запуск v' + r.revision : 'Пробный запуск';
+    el('timing').textContent = label + ' №' + r.run + ' · ' + r.elapsed_ms + ' мс';
     el('output').textContent = pretty(r.result);
-    if (!active) return 'Пробный запуск завершён. Для выпуска проверьте независимые примеры.';
+    return active ? label + ' №' + r.run + ' завершён.' : 'Пробный запуск завершён. Для выпуска проверьте независимые примеры.';
   });
-el('makeCase').onclick = () => action(async()=>{
-  if(!current || el('result').hidden) throw Error('Сначала выполните пробный запуск для определения структуры результата.');
-  const editor=el('caseEditor');
-  editor.replaceChildren();
-  editor.textContent='Измените вход и самостоятельно укажите эталон. Кнопка ниже заменит текущий набор одним примером.';
-  let inputs:object=JSON.parse(el('inputs').value);
-  let expected:object={результат:JSON.parse(el('output').textContent!)};
-  const form=document.createElement('div'), target=document.createElement('div');
-  form.className=target.className='stack';
-  const confirm=document.createElement('label');
-  confirm.className='check';
-  const checked=document.createElement('input');
-  checked.type='checkbox';
-  const dirty=()=>{checked.checked=false;clearChecks();el('suite').value='';};
-  inputForm(inputs,form,data=>{inputs=data;dirty();});
-  inputForm(expected,target,data=>{expected=data;dirty();});
-  confirm.append(checked,'Я проверил эталон для нового входа. Исходное значение взято из пробы.');
-  editor.append(form,target,confirm);
-  goalButton(editor,'Использовать контрольный пример',async()=>{
-    if(!checked.checked)throw Error('Проверьте эталон для нового входа');
-    clearChecks();
-    el('suite').value=pretty({cases:[{inputs,expected:(expected as {результат:unknown}).результат}]});
-    editor.replaceChildren();
+
+function phrases(id: string) {
+  return el(id).value.split('\n').map(line => line.trim()).filter(Boolean);
+}
+
+el('makeCase').onclick = () => action(async () => {
+  if (!current || el('result').hidden) throw Error('Сначала выполните пробный запуск для определения структуры результата.');
+  resetVerification();
+  const example = current.plan.example;
+  const trial = JSON.parse(el('inputs').value);
+  const output = JSON.parse(el('output').textContent!);
+  let inputs: object = trial;
+  let expected: object = {результат: output};
+  const dirty = () => { el('caseConfirmed').checked = false; };
+  inputForm(inputs, el('caseInputs'), data => { inputs = data; dirty(); });
+  inputForm(expected, el('caseExpected'), data => { expected = data; dirty(); });
+  el('makeCase').hidden = true;
+  el('caseEditor').hidden = false;
+  el('caseModeLabel').hidden = typeof output !== 'string';
+  el('caseMode').value = 'exact';
+  el('caseMode').onchange = () => {
+    el('caseExpected').hidden = el('caseMode').value === 'text';
+    el('casePhrases').hidden = !el('caseExpected').hidden;
+    dirty();
+  };
+  el('caseExpected').hidden = el('caseConfirmed').checked = false;
+  el('casePhrases').hidden = true;
+  el('caseAll').oninput = el('caseAny').oninput = dirty;
+  el('useCase').onclick = () => action(async () => {
+    if (!el('caseConfirmed').checked) throw Error('Проверьте эталон для нового входа');
+    if (pretty(inputs) === pretty(trial) || pretty(inputs) === pretty(example))
+      throw Error('Измените входные данные. Они должны отличаться от примера плана и последней пробы.');
+    const text = el('caseMode').value === 'text';
+    const all = phrases('caseAll');
+    if (text && !all.length) throw Error('Укажите хотя бы одну обязательную фразу.');
+    const check = text ? {text: {all, any: phrases('caseAny'), review: true}}
+      : {expected: (expected as {результат: unknown}).результат};
+    el('suiteFile').value = '';
+    el('suite').value = pretty({cases: [{inputs, ...check}]});
+    closeCase();
+    resetVerification();
+    return 'Контрольный пример готов. Нажмите «Проверить все примеры».';
   });
 });
+el('cancelCase').onclick = () => { closeCase(); resetVerification(); notify(''); };
 el('suiteFile').onchange = () => action(async () => {
-  el('caseEditor').replaceChildren();
-  clearChecks();
-  el('suite').value = '';
-  el('suite').value = await read('suiteFile');
+  const suite = await read('suiteFile');
+  closeCase();
+  resetVerification();
+  el('suite').value = suite;
 });
-el('suite').oninput = () => {el('caseEditor').replaceChildren();clearChecks();};
-el('repairs').onchange = () => {
-  clearChecks();
-  el('repairConsent').hidden = el('repairs').value === '0';
-  el('repairAllow').checked = false;
+el('suite').oninput = () => {
+  el('suiteFile').value = '';
+  closeCase();
+  resetVerification();
 };
+el('repairs').onchange = () => {
+  resetVerification();
+  el('repairConsent').hidden = el('repairs').value === '0';
+};
+
+function preparedSuite() {
+  if (!el('caseEditor').hidden) throw Error('Сначала примените контрольный пример или отмените редактирование.');
+  const raw = el('suite').value;
+  if (!raw.trim()) throw Error('Задайте контрольный пример по форме или загрузите набор JSON.');
+  // Preserve duplicate keys and number literals for the strict server parser.
+  try { JSON.parse(raw); } catch { throw Error('Проверьте формат JSON контрольного набора.'); }
+  return raw;
+}
 
 function comparisons(report: CheckReport) {
   for (const [i, attempt] of [...report.previous, report].entries()) {
@@ -511,14 +562,12 @@ function comparisons(report: CheckReport) {
 el('verify').onclick = () => action(async () => {
   if (!current) return;
   clearChecks();
+  const suite = preparedSuite();
   const repairs = Number(el('repairs').value);
   if (repairs && !el('repairAllow').checked) throw new Error('Подтвердите отправку плана для исправления.');
-  if (current.runtime && !el('allow').checked) throw new Error('Подтвердите передачу контрольных входов модели.');
-  const suite = el('suite').value;
+  if (current.runtime && !el('verifyAllow').checked) throw new Error('Подтвердите передачу контрольных входов модели.');
   const send = !!repairs || !!current.runtime;
-  el('allow').checked = el('repairAllow').checked = false;
-  // Validate one JSON value, then preserve duplicate keys and number literals for the strict server parser.
-  JSON.parse(suite);
+  el('verifyAllow').checked = el('repairAllow').checked = false;
   const report = await api<CheckReport>('/' + current.id + '/verify',
     `{"suite":${suite},"repairs":${repairs},"send":${send}}`);
   if (report.id !== current.id) {
@@ -993,7 +1042,7 @@ function setBenchmarkCases(raw:string){
 }
 el('copySuite').onclick=()=>action(async()=>{
   el('benchFile').value='';
-  setBenchmarkCases(el('suite').value);
+  setBenchmarkCases(preparedSuite());
 });
 el('benchFile').onchange=()=>action(async()=>{
   el('benchCases').textContent='';
