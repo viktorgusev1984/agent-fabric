@@ -372,7 +372,12 @@ pub fn execute_ready(
         }
         let args = fields(&values, &names);
         bounded(&args, MAX)?;
-        let Some(value) = run(s, args).map_err(|e| anyhow!("Шаг {id}: {e}"))? else {
+        progress::emit("step", id);
+        let Some(value) = run(s, args).map_err(|e| {
+            progress::emit("failed", id);
+            anyhow!("Шаг {id}: {e}")
+        })?
+        else {
             continue;
         };
         bounded(&value, MAX)?;

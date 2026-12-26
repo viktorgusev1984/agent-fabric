@@ -414,6 +414,7 @@ fn verify(db: &Connection, id: &str, b: &V) -> Result<V> {
                 head(db, name(&doc)?)?.0 == doc["base"],
                 "Можно исправлять только актуальный черновик"
             );
+            progress::emit("repair", &(previous.len() + 1).to_string());
             let fixed = checks::repair(&doc, &report)?;
             checks::validate(&fixed, &b["suite"])?;
             doc["plan"] = fixed;

@@ -1116,3 +1116,14 @@ test('dialog guidance is previewed, secret checked and bound to the selected tur
   await request('api/agents/preview',{...b,guidance:'password=test'},400);
   await request('api/agents/draft',{...b,guidance:'Different',fingerprint:p.fingerprint,send:true},409);
 });
+
+test('progress reports failures, never request bodies, and rejects reused IDs',async t=>{
+  const {request}=await start(t);
+  const id='6b6ad172-9191-40b1-8680-5efdf439d77e';
+  const headers={'X-Fabric-Watch':id};
+  await request('api/agents/invoke',{name:'missing',expected:'none',inputs:{value:'sensitive'}},404,headers);
+  const log=await request('api/agents/progress/'+id);
+  assert.deepEqual(log.map(e=>e.kind),['start','error']);
+  assert.doesNotMatch(JSON.stringify(log),/missing|sensitive/);
+  await request('api/agents/invoke',{name:'missing',expected:'none',inputs:{}},400,headers);
+});

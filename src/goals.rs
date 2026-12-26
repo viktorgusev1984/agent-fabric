@@ -314,6 +314,7 @@ impl Run<'_> {
         Ok(current)
     }
     fn event(&mut self, mut event: V) {
+        progress::emit("goal", event["action"].as_str().unwrap_or_default());
         event["at"] = json!(now());
         if let Some(node) = self.d["reserved"].as_str() {
             event["node"] = json!(node);

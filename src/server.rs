@@ -144,6 +144,7 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
         ["api", "agents"] => catalog::handle(f, "list", "", &V::Null)?,
         ["api", "agents", "factory-map"] => overview::map(f, None)?,
         ["api", "agents", "factory-map", id] => overview::map(f, Some(id))?,
+        ["api", "agents", "progress", id] => progress::read(id),
         ["api", "agents", "history"] => history::index()?,
         ["api", "agents", "history", id] => history::inspect(id)?,
         ["api", "agents", "clients"] => harness::clients()?,
@@ -270,6 +271,9 @@ async fn route(f: Factory, r: Request) -> Result<Response> {
             .filter(|v| !v.is_empty())
             .map(|v| format!("api:{v}"))
     };
+    let watch = h
+        .get("x-fabric-watch")
+        .map(|_| header(h, "x-fabric-watch").to_owned());
     let body = match r.method().as_str() {
         "POST" => {
             if !header(h, "content-type")
@@ -305,7 +309,7 @@ async fn route(f: Factory, r: Request) -> Result<Response> {
                 parse(std::str::from_utf8(&raw)?)
                     .map_err(|_| Status(422, "Проверьте формат JSON"))?
             };
-            Ok(Json(post(&f, &parts, &b, key)?).into_response())
+            Ok(Json(progress::observe(watch, || post(&f, &parts, &b, key))?).into_response())
         } else {
             get(&f, &parts)
         }

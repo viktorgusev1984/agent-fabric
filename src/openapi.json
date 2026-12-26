@@ -1427,6 +1427,32 @@
           }
         ]
       }
+    },
+    "/api/agents/progress/{id}": {
+      "get": {
+        "summary": "Recent events for the X-Fabric-Watch UUID",
+        "operationId": "watch_progress",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {

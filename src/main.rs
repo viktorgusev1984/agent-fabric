@@ -82,6 +82,7 @@ mod overview;
 mod package;
 mod patterns;
 mod plan;
+mod progress;
 mod provider;
 mod server;
 mod session;

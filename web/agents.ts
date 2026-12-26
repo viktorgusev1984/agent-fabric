@@ -9,20 +9,58 @@ let source: DraftSource | null,
   rollback = false,
   busy = false;
 
+type Progress = {kind:string;detail:string;at:string};
+const eventLabels:Record<string,string> = {
+  start:'Запуск',generate:'Попытка генерации',invalid:'План отклонён',repair:'Исправление',case:'Проверка',
+  step:'Шаг',failed:'Ошибка шага',mismatch:'Расхождение',goal:'Цель',error:'Ошибка',done:'Запрос завершён',model:'Профиль'
+};
+function monitor(){
+  const id=crypto.randomUUID();
+  const panel=el('activity') as unknown as HTMLDetailsElement;
+  panel.hidden=false;
+  el('activityTitle').textContent='Ход выполнения…';
+  el('events').replaceChildren();
+  let stopped=false;
+  let timer:number;
+  async function refresh(final=false){
+    try{
+      const events=await api<Progress[]>('/progress/'+id);
+      if((stopped && !final)||!events.length)return;
+      const lines=events.map(e=>[new Date(e.at).toLocaleTimeString(),eventLabels[e.kind]||e.kind,
+        e.kind==='goal'?goalLabels[e.detail]||e.detail:e.detail].join(' · ').replace(/ · $/,''));
+      el('activityTitle').textContent=lines.at(-1)+' · Журнал ('+events.length+')';
+      el('events').replaceChildren(...events.map((e,i)=>{
+        const line=document.createElement('span');
+        line.textContent=lines[i];
+        if(['error','failed','invalid','mismatch'].includes(e.kind))line.className='danger';
+        return line;
+      }));
+      el('events').scrollTop=el('events').scrollHeight;
+      if(!final)notify(lines.at(-1)!);
+    }catch{el('activityTitle').textContent='Журнал временно недоступен';}
+    finally{if(!stopped)timer=window.setTimeout(refresh,600);}
+  }
+  timer=window.setTimeout(refresh,300);
+  return {id,finish:async()=>{stopped=true;window.clearTimeout(timer);await refresh(true);}};
+}
+
 async function api<T>(path = '', data?: unknown, eventKey?: string): Promise<T> {
+  const watch = typeof window!=='undefined' && data!==undefined && /\/(draft|invoke|trial|verify|goals|recover|benchmark)$/.test(path) ? monitor() : null;
+  try {
   const res = await fetch(
     '/api/agents' + path,
     data === undefined
       ? {}
       : {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...(eventKey ? {'Idempotency-Key': eventKey} : {}) },
+          headers: { 'Content-Type': 'application/json', ...(watch ? {'X-Fabric-Watch': watch.id} : {}), ...(eventKey ? {'Idempotency-Key': eventKey} : {}) },
           body: typeof data === 'string' ? data : JSON.stringify(data),
         },
   );
   const result = await res.json();
   if (!res.ok) throw new Error(result.detail || 'Ошибка запроса');
   return result;
+  } finally {await watch?.finish();}
 }
 
 function notify(text: string, error = false) {
@@ -635,7 +673,25 @@ function showControl(run: GoalRun) {
   }
 }
 
+let goalTimer:number, goalEpoch=0;
 function showGoal(run: GoalRun) {
+  const epoch=++goalEpoch;
+  if(typeof window!=='undefined'){
+    window.clearTimeout(goalTimer);
+    if(['queued','running'].includes(run.status)){
+      const refresh=async()=>{
+        if(epoch!==goalEpoch)return;
+        if(!busy){
+          try{
+            const next=await api<GoalRun>('/goals/'+run.id);
+            if(!busy && epoch===goalEpoch)return showGoal(next);
+          }catch{el('goalState').textContent='Повторяю запрос состояния…';}
+        }
+        if(epoch===goalEpoch)goalTimer=window.setTimeout(refresh,1200);
+      };
+      goalTimer=window.setTimeout(refresh,1000);
+    }
+  }
   showControl(run);
   const { steps, attempts, model_calls } = run.spent;
   el('goalState').textContent = [run.agent, run.mode, ...(run.trigger ? [run.trigger.trigger, run.trigger.period] : []), goalLabels[run.status], run.reason,

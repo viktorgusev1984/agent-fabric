@@ -234,3 +234,6 @@ dialog .actions {justify-content:flex-end;gap:10px;padding:16px 24px;border-top:
 .flow button::first-line {font-weight:650;color:var(--blue)}
 .interaction {display:grid;grid-template-columns:1fr 2fr 1fr 1fr;gap:8px;font-size:13px;border-bottom:1px solid var(--line);padding:6px 0}
 .interaction span:nth-child(2) {color:var(--blue);text-align:center}
+#activity {padding:12px 16px;margin-bottom:14px;border:1px solid var(--line);border-radius:10px;background:white}
+#activity summary {cursor:pointer;color:var(--blue)}
+#events {margin-top:8px;font-size:13px;font-variant-numeric:tabular-nums}
