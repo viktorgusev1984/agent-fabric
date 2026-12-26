@@ -1388,7 +1388,7 @@
     },
     "/api/agents/history": {
       "get": {
-        "summary": "history",
+        "summary": "List local sessions from enabled CLI profiles",
         "operationId": "history",
         "responses": {
           "200": {
@@ -1404,7 +1404,7 @@
     },
     "/api/agents/history/{id}": {
       "get": {
-        "summary": "history_turns",
+        "summary": "Inspect turn snippets and team events for a session revision",
         "operationId": "history_turns",
         "responses": {
           "200": {
@@ -1451,12 +1451,13 @@
               "type": "string"
             }
           }
-        ]
+        ],
+        "description": "Set X-Fabric-Watch to a fresh UUID on a POST and poll with the same ID. Up to 256 events, retained for up to 60 seconds after completion."
       }
     },
     "/api/agents/probe": {
       "post": {
-        "summary": "Probe",
+        "summary": "Send a fixed connectivity test to a reviewed profile",
         "operationId": "probe_post",
         "requestBody": {
           "content": {
@@ -1492,7 +1493,7 @@
     },
     "/api/agents/benchmark": {
       "post": {
-        "summary": "Benchmark",
+        "summary": "Compare two reviewed profiles on the same plan and cases",
         "operationId": "benchmark_post",
         "requestBody": {
           "content": {
