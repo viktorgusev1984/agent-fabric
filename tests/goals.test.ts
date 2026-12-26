@@ -969,3 +969,42 @@ test('isolated experiments pin the previous suite, client and extensions and rej
   restore(1,'candidate');
   assert.equal(readFileSync(client,'utf8'),'client-v1');
 });
+
+test('network snapshots resume at the next byte and reject wrong versions and ranges',async t=>{
+  const {home,file,args}=fixture(t);
+  const bytes=Buffer.from(JSON.stringify(source('copy',1,example('s3')).snapshot));
+  const offsets:number[]=[];
+  let fault='';
+  const server=createServer((req,res)=>{
+    const start=Number(req.headers.range!.match(/^bytes=(\d+)-/)![1]);
+    offsets.push(start);
+    res.writeHead(206,{'Content-Range':'bytes '+(fault==='range'?1:start)+'-'+(bytes.length-1)+'/'+bytes.length,
+      'x-amz-version-id':fault==='version'?'foreign':'stable'});
+    res.end(bytes.subarray(start,start===0?37:undefined));
+  }).listen(0,'127.0.0.1');
+  t.after(()=>server.close());
+  await once(server,'listening');
+  const g=goal({id:'copy',registered:true,priority:1,note:'approved'});
+  g.check.expected= {avg_hours:6,merged_count:3,missing_duration_count:1};
+  const url='http://127.0.0.1:'+server.address().port+'/snapshot?versionId=stable&private=hidden-marker';
+  const register=(expires:number)=>writeFileSync(join(home,'goal-sources.json'),JSON.stringify({
+    copy:{agent:g.agent,version:g.version,period,scope,connector:{kind:'s3',url,size:bytes.length,
+      version:'stable',sha256:sha(bytes),expires:new Date(Date.now()+expires).toISOString()}}
+  }));
+  writeFileSync(file,JSON.stringify(g));
+  const run=async(status:number)=>{
+    const result=await promisify(execFile)(bin,[...args,'goal',file],{env}).catch(e=>e);
+    assert.equal(result.code??0,status,result.stdout+result.stderr);
+    assert.doesNotMatch(result.stdout+result.stderr,/hidden-marker/);
+    return JSON.parse(result.stdout);
+  };
+  register(60000);
+  assert.equal((await run(0)).source_bytes,bytes.length);
+  assert.deepEqual(offsets,[0,37]);
+  for(fault of ['version','range']){
+    assert.equal((await run(2)).code,'verification_failed');
+  }
+  register(-10000);
+  assert.equal((await run(2)).code,'no_allowed_action');
+  assert.deepEqual(offsets,[0,37,0,0]);
+});

@@ -52,7 +52,7 @@ impl Run<'_> {
         tx.commit()?;
         Ok(())
     }
-    fn bytes(&self, key: &str) -> Result<Vec<u8>> {
+    pub(super) fn bytes(&self, key: &str) -> Result<Vec<u8>> {
         let raw = get(self.db, text(&self.d["id"])?, key)?;
         ensure!(
             self.d["checkpoint"][key] == digest(&raw),
