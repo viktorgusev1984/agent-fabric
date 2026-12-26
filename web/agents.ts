@@ -88,6 +88,7 @@ let sessions: SessionRow[] = [], selectedSession = '';
 function resetSession(){
   selectedSession = '';
   el('chosen').hidden = true;
+  el('chosenTitle').textContent = '';
   el('turnList').replaceChildren();
   el('teamGraph').replaceChildren();
   forgetPreview();
@@ -363,13 +364,17 @@ el('new').onclick = () =>
   });
 for (const id of ['name', 'turns', 'session', 'replies', 'client']) el(id).oninput = forgetPreview;
 
-el('session').oninput = resetSession;
+el('session').oninput = () => {
+  if(selectedSession) el('turns').value = '';
+  resetSession();
+};
 el('preview').onclick = () =>
   action(async () => {
     forgetPreview();
     if(el('answer').value.trim()) addAnswer();
-    const standalone = !selectedSession && !el('session').files?.length && answers.length;
-    if(!el('name').value.trim() && answers.length) el('name').value = 'agent-'+Date.now();
+    const standalone = !selectedSession && !el('session').files?.length;
+    if(standalone && !answers.length) throw Error('Опишите задачу, выберите сессию из истории или загрузите файл');
+    if(!el('name').value.trim()) el('name').value = 'agent-'+Date.now();
     const input = standalone ? {
       session:JSON.stringify({sessionId:'dialog',messages:answers.map(content=>({type:'user',message:{content}}))})
     } : {

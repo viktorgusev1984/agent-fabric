@@ -1075,6 +1075,9 @@ test('history is opt-in, excludes links, and rechecks the selected revision', as
   fs.mkdirSync(d,{recursive:true});
   const file=join(d,'sample.json');
   writeFileSync(file,read(sample('session')));
+  for(const suffix of ['runtime.json','title.json','ledger.jsonl','worktree.json']){
+    writeFileSync(join(d,'sample.'+suffix),'{}');
+  }
   fs.symlinkSync(file,join(d,'alias.json'));
   const config={...settings,HOME:dir,FABRIC_HISTORY:''};
   assert.deepEqual(await (await start(t,config)).request('api/agents/history'),[]);
@@ -1105,6 +1108,46 @@ test('native rollouts use owner events after rollback and reject mixed sessions'
   assert.deepEqual(JSON.parse(result.messages[1].content),[{turn:1,owner:'Count items',tools:[]}]);
   lines.push(lines[0]);
   await preview(400);
+});
+
+test('completed rollout items expose only owner text and optional replies in history', async t => {
+  const { dir, settings } = native(t);
+  const path = join(dir, '.codex', 'sessions', '2026', '01', '01');
+  (await import('node:fs')).mkdirSync(path, {recursive:true});
+  const header = {type:'session_meta',payload:{id:'sample',source:'cli'}};
+  const event = item => ({type:'event_msg',payload:{type:'item_completed',item}});
+  const lines = [
+    header,
+    {type:'response_item',payload:{role:'user',content:'private'}},
+    event({type:'UserMessage',content:[{type:'text',text:'Count items'},{type:'local_image',path:'private'}]}),
+    event({type:'Reasoning',content:[{type:'Text',text:'private'}]}),
+    event({type:'AgentMessage',content:[{type:'Text',text:'How many?'}]}),
+    event({type:'UserMessage',content:[{type:'text',text:'private'}]}),
+    {type:'event_msg',payload:{type:'thread_rolled_back',num_turns:1}},
+  ];
+  const raw = rows => rows.map(v=>JSON.stringify(v)).join('\n')+'\n';
+  writeFileSync(join(path,'owner.jsonl'),raw(lines));
+  writeFileSync(join(path,'empty.jsonl'),raw([header]));
+  writeFileSync(join(path,'worker.jsonl'),raw([{...header,payload:{id:'worker',source:{subagent:{}}}},...lines.slice(1)]));
+  const {request,url} = await start(t,{...settings,HOME:dir,FABRIC_HISTORY:'code'});
+  const rows = await request('api/agents/history');
+  assert.equal(rows.length,1);
+  const history=rows[0].id;
+  const detail=await request('api/agents/history/'+history);
+  assert.deepEqual(detail.turns,[{turn:1,label:'Count items'}]);
+  const preview=async source=>JSON.parse((await request('api/agents/preview',{name:'items',session:'',...source})).messages[1].content);
+  const expected={turn:1,owner:'Count items',tools:[]};
+  assert.deepEqual(await preview({history}),[expected]);
+  assert.deepEqual(await preview({history,replies:true}),[{...expected,assistant:['How many?']}]);
+  const mirrored=raw([...lines.slice(0,5),{type:'event_msg',payload:{type:'user_message',message:'Count items'}}]);
+  assert.deepEqual(await preview({session:mirrored}),[expected]);
+  await exec(process.execPath, ['tests/agents.ts', new URL(url).port, 'history'], {timeout:15000});
+  // Force the large-file projection while keeping individual events below 2 MiB.
+  const noise = event({type:'Reasoning',content:[{type:'Text',text:'x'.repeat(1024*1024)}]});
+  writeFileSync(join(path,'owner.jsonl'),raw(lines)+raw([noise]).repeat(13));
+  const [large] = await request('api/agents/history');
+  assert.deepEqual(await preview({history:large.id}),[expected]);
+  assert.deepEqual(await preview({history:large.id,replies:true}),[{...expected,assistant:['How many?']}]);
 });
 
 test('dialog guidance is previewed, secret checked and bound to the selected turns',async t=>{

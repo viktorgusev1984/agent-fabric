@@ -171,14 +171,14 @@
         <p>Файл откроется на локальном сервере. Перед отправкой модели проверьте, что в тексте нет конфиденциальных данных.</p>
         <div class="row">
           <label>Клиент<select id="client"></select></label>
-          <label class="fill">Идентификатор агента<input id="name" placeholder="urgent" maxlength="48"></label>
+          <label class="fill">Идентификатор агента<input id="name" placeholder="Автоматически" maxlength="48"></label>
           <label>Реплики владельца<input id="turns" placeholder="1:5 или все"></label>
         </div>
         <details id="localHistory">
           <summary>Выбрать из локальной истории CLI</summary>
           <section class="stack">
             <div class="row"><input class="fill" id="searchHistory" placeholder="Проект, профиль или дата" aria-label="Поиск сессий"><button id="loadHistory">Обновить список</button></div>
-            <small id="historyCount">Загрузите список. Содержимое открывается только при выборе сессии.</small>
+            <small id="historyCount">Обновите список и выберите сессию, чтобы увидеть реплики.</small>
             <div class="choices" id="sessions"></div>
             <div class="row"><button id="previousSessions" disabled>Предыдущие</button><button id="nextSessions" disabled>Следующие</button></div>
             <div id="teamGraph" class="stack"></div>

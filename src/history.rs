@@ -11,6 +11,36 @@ struct Entry {
     bytes: u64,
 }
 
+// Skip worker rollouts and newly opened empty sessions using only the header.
+fn owner_rollout(path: &Path) -> bool {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut line = String::new();
+    let Ok(n) = BufReader::new(file)
+        .take(2 * 1024 * 1024)
+        .read_line(&mut line)
+    else {
+        return false;
+    };
+    (n as u64) < meta.len()
+        && parse(&line).is_ok_and(|r| {
+            r["type"] == "session_meta" && r["payload"]["source"].get("subagent").is_none()
+        })
+}
+
 fn entries() -> Result<Vec<Entry>> {
     let ids = std::env::var("FABRIC_HISTORY").unwrap_or_default();
     let mut entries = vec![];
@@ -51,6 +81,21 @@ fn entries() -> Result<Vec<Entry>> {
             };
             for item in items.flatten() {
                 let path = item.path();
+                // Native clients store metadata and task ledgers beside the transcript.
+                if !codex
+                    && path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+                        [
+                            ".runtime.json",
+                            ".title.json",
+                            ".ledger.jsonl",
+                            ".worktree.json",
+                        ]
+                        .iter()
+                        .any(|suffix| s.ends_with(suffix))
+                    })
+                {
+                    continue;
+                }
                 if !item.file_type().is_ok_and(|t| t.is_file())
                     || !matches!(
                         path.extension().and_then(|v| v.to_str()),
@@ -64,7 +109,7 @@ fn entries() -> Result<Vec<Entry>> {
                     continue;
                 };
                 let bytes = meta.len();
-                if !(1..=64 * 1024 * 1024).contains(&bytes) {
+                if !(1..=64 * 1024 * 1024).contains(&bytes) || (codex && !owner_rollout(&path)) {
                     continue;
                 }
                 let project = if codex {

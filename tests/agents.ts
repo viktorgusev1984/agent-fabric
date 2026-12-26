@@ -62,6 +62,26 @@ async function click(id) {
     fs.readFileSync(import.meta.dirname + '/..' + '/dist/agents.js', 'utf8').replace('export {};', '').replace(/^import .*from '.\/graph.js';/m,''),
     context,
   );
+  if (process.argv[3] === 'history') {
+    await dom.preview.onclick();
+    assert.match(dom.status.textContent, /выберите сессию/);
+    await click('loadHistory');
+    assert.equal(dom.sessions.children.length, 1);
+    await dom.sessions.children[0].onclick();
+    await dom.turnList.children[0].onclick();
+    assert.equal(dom.turns.value, '1:1');
+    await click('preview');
+    assert.match(dom.name.value, /^agent-\d+$/);
+    assert.deepEqual(JSON.parse(dom.selection.textContent), [{turn:1,owner:'Count items',tools:[]}]);
+    dom.session.files = [new Blob([file('session')])];
+    dom.session.oninput();
+    assert.equal(dom.turns.value, '');
+    assert.equal(dom.chosen.hidden, true);
+    assert.equal(dom.review.hidden, true);
+    await click('preview');
+    assert.deepEqual(JSON.parse(dom.selection.textContent).map(row=>row.turn), [1,2]);
+    return;
+  }
   dom.answer.value='Count rows';
   await click('say');
   dom.answer.value='Array of items';
