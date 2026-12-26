@@ -81,7 +81,8 @@
                   <label>Исполняемый файл<input id="profileBin" placeholder="/opt/bin/qwen"></label>
                   <label>Модель<input id="profileModel" placeholder="qwen3:8b"></label>
                   <label>Способ входа CLI<input id="profileAuth" placeholder="Пусто для Ollama"></label>
-                  <label>Каталог проекта CLI<input id="profileDir" placeholder=".qwen"></label>
+                  <label>Папка настроек CLI<input id="profileDir" placeholder=".qwen"></label>
+                  <label>Доверенный проект для исполнения<input id="profileProject" placeholder="/opt/projects/reader"></label>
                   <label class="check"><input id="profileTeams" type="checkbox">Поддерживает Teams</label>
                   <label class="check"><input id="profileSandbox" type="checkbox">Песочница bash</label>
                 </div>
@@ -192,8 +193,11 @@
         <div id="chosen" hidden><span id="chosenTitle"></span> <button id="removeSession">Убрать сессию</button></div>
         <label>Сессия CLI<input id="session" type="file" accept=".json,.jsonl"></label>
         <label class="check"><input id="replies" type="checkbox">Добавить текст ответов ассистента</label>
-        <label class="check"><input id="autonomous" type="checkbox">Автономно через CLI. Модель выбирает действия по ходу запуска, до 6 решений. Включает сверку плана.</label>
-        <label class="check"><input id="mcp" type="checkbox">Использовать разрешённые MCP из сессии. Только чтение, со сверкой плана.</label>
+        <label class="check"><input id="native" type="checkbox">Исполнять в выбранном CLI с MCP и навыками проекта. Включает сверку плана.</label>
+        <small id="nativeHint" hidden>Для исполнения нужен профиль с полем native_project и папкой настроек CLI.</small>
+        <label class="check" id="teamOption" hidden><input id="team" type="checkbox">Teams · поручить участнику команды проверку результата и передать ему необходимые данные</label>
+        <label class="check"><input id="autonomous" type="checkbox">Пошаговое исполнение через фабрику. До 6 решений CLI со сверкой плана.</label>
+        <label class="check"><input id="mcp" type="checkbox">Вызывать MCP из сессии через фабрику. Только чтение, со сверкой плана.</label>
         <label class="check"><input id="audit" type="checkbox">Сверить план с репликами владельца до сохранения. Отдельный запрос модели, в том числе при импорте плана.</label>
         <div><button id="preview" class="primary">Проверить фрагмент</button></div>
         <section id="review" hidden>

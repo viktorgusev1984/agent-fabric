@@ -78,7 +78,9 @@ export interface AgentSummary {
 export interface Agent extends Omit<AgentSummary, 'title'> {
   history: { revision: number; id: string; created: string | null; rollback: boolean; suite: string | null }[];
   trials: { id: number; status: 'pending' | 'failed' | 'succeeded'; run: number | null; started: string }[];
-  autonomous?: {rounds:number;seconds:number};
+  autonomous?: {rounds:number;seconds:number} & (
+    {native?:false} | {native:true;skills:string[];roles:string[];team:boolean;mcp:string[];max_tool_calls:number}
+  );
   tools?: Record<string,{params:Record<string,string>; description:string}>;
   grounding?: { reviewer: Provider; targets: Record<string,number> };
   attempts?: number;
@@ -113,6 +115,7 @@ export interface DraftSource {
   fingerprint: string;
 }
 export interface Preview {
+  autonomous?: Agent['autonomous'];
   tools?: Agent['tools'];
   excluded?: { filtered: number; outside_range: number };
   generation: { max_attempts: number; profile: string } | null;
