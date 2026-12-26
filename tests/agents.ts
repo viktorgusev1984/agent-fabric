@@ -121,6 +121,7 @@ async function click(id) {
   spec.mode = 'ask';
   spec.sources[0].priority = 2;
   dom.goalSpec.value = JSON.stringify(spec);
+  dom.goalKey.value = 'shift-test';
   await click('goalStart');
   assert.equal(dom.goalChoices.children.length, 3);
   await dom.goalChoices.children[1].onclick();
@@ -129,6 +130,13 @@ async function click(id) {
   await dom.recentGoals.children[0].onclick();
   assert.match(dom.goalState.textContent, /проверен/);
   assert.equal(dom.goalChoices.children.length, 0);
+  const completed = JSON.parse(dom.goalResult.textContent);
+  await click('goalStart');
+  assert.equal(JSON.parse(dom.goalResult.textContent).id, completed.id);
+  dom.goalKey.value = 'new-shift';
+  await click('goalQueue');
+  assert.match(dom.goalState.textContent, /очереди/);
+  assert.notEqual(JSON.parse(dom.goalResult.textContent).id, completed.id);
   assert.equal(dom.history.children.length, 2);
   await click('new');
   dom.session.files = [new Blob([file('session')])];

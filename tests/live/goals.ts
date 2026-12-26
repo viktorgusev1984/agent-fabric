@@ -1,7 +1,7 @@
 // Opt in only. Use a fresh home, the bundled synthetic example and invented observations.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -38,10 +38,33 @@ test('a native client generates the plan and resolves five independent source ch
       agent: 'urgent', version: draft.id, objective: 'Посчитай срочные заявки только по утверждённым итогам смены.',
       scope, period, mode: 'auto', client, retry_choice: true, max_age_seconds: 300, sources, allowed: sources.map(s => s.id),
       budget: { steps: 32, attempts: 2, seconds: 150, model_calls: 2 },
-      check: { expected: { total: i + 1, by_team: { A: i + 1 } } }, targets: ['workspace'],
+      check: { expected: { total: i + 1, by_team: { A: i + 1 } } }, targets: ['workspace', 'archive'],
     }));
     try {
-      const run = cli('goal', file, '--send');
+      const submit = () => cli('goal', file, '--key', period, '--send', '--queue');
+      const queued = submit();
+      assert.equal(queued.status, 'queued');
+      assert.equal(submit().id, queued.id);
+      const dir = join(home, 'goals', queued.id);
+      mkdirSync(dir, {recursive: true});
+      const block = join(dir, 'archive');
+      writeFileSync(block, 'unavailable');
+      assert.throws(() => cli('recover-goal', queued.id, '--send'));
+      const partial = cli('goals', queued.id);
+      assert.equal(partial.code, 'delivery_unconfirmed');
+      const first = join(home, partial.receipts.workspace.path);
+      const inode = statSync(first).ino;
+      assert.equal(readFileSync(block, 'utf8'), 'unavailable');
+      rmSync(block);
+      const run = cli('recover-goal', queued.id);
+      assert.equal(run.id, queued.id);
+      assert.equal(run.output_hash, partial.output_hash);
+      assert.equal(run.input_hash, partial.input_hash);
+      assert.equal(run.spent.model_calls, partial.spent.model_calls);
+      assert.equal(run.spent.steps, partial.spent.steps + 1);
+      assert.deepEqual(readFileSync(first), readFileSync(join(home, run.receipts.archive.path)));
+      assert.deepEqual(submit().receipts, run.receipts);
+      assert.equal(statSync(first).ino, inode);
       assert.equal(run.status, 'succeeded');
       assert.equal(run.result.total, i + 1);
       assert.equal(run.receipts.workspace.hash, run.output_hash);
@@ -51,7 +74,7 @@ test('a native client generates the plan and resolves five independent source ch
       assert.equal(log.trace.filter((e: any) => e.action === 'retry_choice').length, log.spent.model_calls - 1);
       assert.ok(log.trace.some((e: any) => e.by === 'model' && e.choice === good.id));
       passed++;
-      t.diagnostic('verified choice ' + (i + 1) + ', calls ' + log.spent.model_calls);
+      t.diagnostic('recovered both copies and verified choice ' + (i + 1) + ', calls ' + log.spent.model_calls);
     } catch {
       const latest = cli('goals')[0];
       if (!latest) throw new Error('No recorded goal');

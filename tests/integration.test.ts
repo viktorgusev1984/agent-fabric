@@ -73,7 +73,7 @@ async function start(t: TestContext, serverEnv = env) {
     }
     assert.fail('Timed out waiting for ' + status);
   }
-  return { request, wait, url };
+  return { request, wait, url, dir };
 }
 
 test('loopback API checks origin, content type and request schema', async (t) => {
@@ -87,6 +87,48 @@ test('loopback API checks origin, content type and request schema', async (t) =>
   await request('api/runs/unknown/task', undefined, 404);
   assert.ok((await request('openapi.json')).paths['/api/runs']);
 });
+test('CLI and HTTP share event identity and the server drains queued goals with fresh consent', async t => {
+  const { request, dir } = await start(t);
+  const scope = 'dept', period = '2026-W51';
+  const snapshot = { scope, period, complete: true, captured_at: new Date().toISOString(),
+    data: JSON.parse(read('examples/empty.json')) };
+  const goal = {
+    scope, period, agent: 'weekly-report', version: 1, max_age_seconds: 300, mode: 'auto',
+    objective: 'Weekly report', allowed: ['main'],
+    sources: [{ id: 'main', priority: 0, note: 'main', snapshot }],
+    budget: { steps: 10, seconds: 60, attempts: 2, model_calls: 1 }, targets: ['archive'],
+    check: { expected: { avg_hours: null, merged_count: 0, missing_duration_count: 0 } },
+  };
+  const url = 'api/agents/goals';
+  const key = { 'idempotency-key': 'shift-01' };
+  const file = join(dir, 'goal.json');
+  writeFileSync(file, JSON.stringify(goal));
+  const queued = JSON.parse((await exec(bin, ['--home',dir,'goal',file,'--queue','--key','shift-01'],{env})).stdout);
+  const check = async (id: string, expected: string) => {
+    for (let i=0; i<100; i++) {
+      const current = await request(url + '/' + id);
+      if (current.status === expected) return current;
+      await delay(50);
+    }
+    assert.fail('Timed out waiting for ' + expected);
+  };
+  const done = await check(queued.id,'succeeded');
+  assert.equal((await request(url,{ goal },200,key)).id,queued.id);
+  await request(url,{ goal,send:true },409,key);
+  await request(url,{ goal:{...goal,targets:[]} },409,key);
+  await request(url,{ goal },400,{'idempotency-key':''});
+  const recovery = url + '/' + queued.id + '/recover';
+  assert.deepEqual(await request(recovery,{}),done);
+  await request(recovery,{goal},422);
+  const queuedModel = await request(url, {queue:true,send:true,goal:{...goal,client:'http',
+    allowed:['main','copy'],sources:[...goal.sources,{...goal.sources[0],id:'copy'}]}});
+  const paused = await check(queuedModel.id,'paused');
+  assert.equal(paused.code,'consent_required');
+  assert.equal(paused.spent.model_calls,0);
+  assert.equal((await request(url + '/' + paused.id + '/recover',{})).status,'paused');
+  assert.doesNotMatch(JSON.stringify(paused),/bot_ids|captured_at/);
+});
+
 test('decision, release, workbook download, rollback and replay', async (t) => {
   const { request, wait } = await start(t);
   for (const path of ['', 'app.css', 'app.js', 'agents', 'agents.js'])

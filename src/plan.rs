@@ -249,7 +249,7 @@ fn compare(a: &V, op: &str, b: &V) -> Result<bool> {
         _ => bail!("Неверное сравнение"),
     })
 }
-fn perform(s: &V, args: V, model: &V, timeout: Duration) -> Result<V> {
+pub(crate) fn perform(s: &V, args: V, model: &V, timeout: Duration) -> Result<V> {
     let op = text(&s["op"])?;
     match op {
         "bundle" => return Ok(args),
@@ -332,14 +332,11 @@ fn perform(s: &V, args: V, model: &V, timeout: Duration) -> Result<V> {
     }
 }
 pub fn execute(plan: &V, data: &V, model: &V) -> Result<V> {
-    execute_guarded(plan, data, model, |_| Ok(Duration::from_secs(120)))
+    execute_guarded(plan, data, |s, args| {
+        perform(s, args, model, Duration::from_secs(120))
+    })
 }
-pub fn execute_guarded(
-    plan: &V,
-    data: &V,
-    model: &V,
-    mut before: impl FnMut(&str) -> Result<Duration>,
-) -> Result<V> {
+pub fn execute_guarded(plan: &V, data: &V, mut run: impl FnMut(&V, V) -> Result<V>) -> Result<V> {
     check_inputs(plan, data)?;
     let mut values = data.clone();
     let mut trace = vec![];
@@ -351,8 +348,7 @@ pub fn execute_guarded(
             .collect::<Result<Vec<_>>>()?;
         let args = fields(&values, &names);
         bounded(&args, MAX)?;
-        let timeout = before(text(&s["op"])?)?;
-        let value = perform(s, args, model, timeout).map_err(|e| anyhow!("Шаг {id}: {e}"))?;
+        let value = run(s, args).map_err(|e| anyhow!("Шаг {id}: {e}"))?;
         bounded(&value, MAX)?;
         values[id] = value;
         trace.push(fields(s, &["op", "id"]));

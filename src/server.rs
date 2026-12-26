@@ -159,6 +159,7 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "agents", "preview"] => "Preview",
         ["api", "agents", "draft"] => "Draft",
         ["api", "agents", "goals"] => "Goal",
+        ["api", "agents", "goals", _, "recover"] => "RecoverGoal",
         ["api", "agents", "invoke"] => "Invoke",
         ["api", "agents", _, "trial"] => "Trial",
         ["api", "agents", _, "verify"] => "Verify",
@@ -187,7 +188,8 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
                 json!({"version":f.revise(b["base"].as_i64().unwrap(),&manifest,"Решение владельца")?}),
             )
         }
-        ["api", "agents", "goals"] => goals::start(f, b),
+        ["api", "agents", "goals"] => goals::start(f, b, key.as_deref()),
+        ["api", "agents", "goals", id, "recover"] => goals::recover(f, id, b["send"] == true),
         ["api", "agents", action] => catalog::handle(f, action, "", b),
         ["api", "agents", id, action] => catalog::handle(f, action, id, b),
         _ => Err(absent("Команда не найдена")),
@@ -207,9 +209,19 @@ async fn route(f: Factory, r: Request) -> Result<Response> {
         return Err(Status(403, "Только запросы из локальной консоли").into());
     }
     let path = r.uri().path().to_string();
-    let key = Some(header(h, "idempotency-key"))
-        .filter(|v| !v.is_empty())
-        .map(|v| format!("api:{v}"));
+    let key = if path.trim_start_matches('/') == "api/agents/goals"
+        && h.contains_key("idempotency-key")
+    {
+        ensure!(
+            h.get_all("idempotency-key").iter().count() == 1,
+            "Некорректный ключ события"
+        );
+        Some(header(h, "idempotency-key").to_owned())
+    } else {
+        Some(header(h, "idempotency-key"))
+            .filter(|v| !v.is_empty())
+            .map(|v| format!("api:{v}"))
+    };
     let body = match r.method().as_str() {
         "POST" => {
             if !header(h, "content-type")
@@ -292,9 +304,13 @@ pub fn serve(f: Factory, port: u16, demo: bool) -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async move {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
         eprintln!("http://{}/", listener.local_addr()?);
+        let goals_factory = f.clone();
         std::thread::spawn(move || {
             loop {
-                match worker.tick() {
+                match worker
+                    .tick()
+                    .and_then(|done| goals::tick(&goals_factory).map(|ran| ran || done))
+                {
                     Ok(true) => continue,
                     Ok(false) => (),
                     Err(e) => eprintln!("Ошибка исполнителя — {e}"),
