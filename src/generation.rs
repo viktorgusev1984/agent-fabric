@@ -121,6 +121,7 @@ pub fn generate(preview: &V) -> Result<(V, bool, u64)> {
     let turns = &preview["source"]["turns"];
     let mut messages = preview["messages"].clone();
     for attempt in 1..=limit {
+        progress::emit("generate", &format!("{attempt}/{limit}"));
         let content = provider::request(
             &preview["provider"],
             &messages,
@@ -157,6 +158,7 @@ pub fn generate(preview: &V) -> Result<(V, bool, u64)> {
             },
             Err(error) => (None, error),
         };
+        progress::emit("invalid", &attempt.to_string());
         ensure!(
             attempt < limit,
             "План отклонён после {attempt} запросов. {error}"

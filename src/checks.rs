@@ -120,10 +120,15 @@ pub(crate) fn compare(case: &V, actual: &V) -> V {
 pub fn evaluate(doc: &V, suite: &V) -> Result<V> {
     let mut cases = vec![];
     for (i, case) in list(&suite["cases"])?.iter().enumerate() {
+        progress::emit("case", &(i + 1).to_string());
         let output = plan::execute(&doc["plan"], &case["inputs"], &doc["runtime"])
             .with_context(|| format!("Проверка {} не выполнена", i + 1))?;
         provider::check(&output["result"])?;
-        cases.push(compare(case, &output["result"]));
+        let result = compare(case, &output["result"]);
+        if result["passed"] != true {
+            progress::emit("mismatch", &(i + 1).to_string());
+        }
+        cases.push(result);
     }
     let failures = cases.iter().filter(|c| c["passed"] == false).count();
     let review = cases.iter().any(|c| c["review"] == true);

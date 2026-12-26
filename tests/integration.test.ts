@@ -1067,3 +1067,115 @@ test('text steps distinguish JSON inputs from output and refuse wrapped results 
   assert.deepEqual(JSON.parse(calls[0].messages[1].content), {notes:'Release approved'});
   assert.ok((await cli('verify', id, suite, '--send')).approval);
 });
+
+test('history is opt-in, excludes links, and rechecks the selected revision', async t => {
+  const { dir, settings } = native(t);
+  const d = join(dir,'.qwen','projects','sample','chats');
+  const fs = await import('node:fs');
+  fs.mkdirSync(d,{recursive:true});
+  const file=join(d,'sample.json');
+  writeFileSync(file,read(sample('session')));
+  fs.symlinkSync(file,join(d,'alias.json'));
+  const config={...settings,HOME:dir,FABRIC_HISTORY:''};
+  assert.deepEqual(await (await start(t,config)).request('api/agents/history'),[]);
+  const {request}=await start(t,{...config,FABRIC_HISTORY:'work'});
+  const items=await request('api/agents/history');
+  assert.equal(items.length,1);
+  assert.ok(!JSON.stringify(items).includes(dir));
+  const history=items[0].id;
+  const detail=await request('api/agents/history/'+history);
+  assert.equal(detail.count,3);
+  assert.doesNotMatch(JSON.stringify(detail),/нашлась/);
+  const body={name:'urgent',session:'',history,turns:'1:2'};
+  const {fingerprint}=await request('api/agents/preview',body);
+  await request('api/agents/preview',{...body,history:file},409);
+  writeFileSync(file,read(sample('session'))+' ');
+  await request('api/agents/draft',{...body,fingerprint,response:read(sample('plan'))},409);
+});
+
+test('native rollouts use owner events after rollback and reject mixed sessions', async t => {
+  const {request}=await start(t);
+  const lines=[{type:'session_meta',payload:{id:'sample'}},
+    {type:'response_item',payload:{type:'message',role:'user',content:'private'}},
+    ...['Count items','private'].map(message=>({type:'event_msg',payload:{type:'user_message',message}})),
+    {type:'event_msg',payload:{type:'thread_rolled_back',num_turns:1}}];
+  const preview=(status=200)=>request('api/agents/preview',{name:'items',session:lines.map(v=>JSON.stringify(v)).join('\n')},status);
+  const result=await preview();
+  assert.equal(result.source.format,'rollout');
+  assert.deepEqual(JSON.parse(result.messages[1].content),[{turn:1,owner:'Count items',tools:[]}]);
+  lines.push(lines[0]);
+  await preview(400);
+});
+
+test('dialog guidance is previewed, secret checked and bound to the selected turns',async t=>{
+  const {request}=await start(t);
+  const b={name:'urgent',session:read(sample('session')),turns:'2:2',guidance:'Return a total'};
+  const p=await request('api/agents/preview',b);
+  assert.deepEqual(p.source.turns,[2,4]);
+  assert.equal(JSON.parse(p.messages[1].content)[1].owner,b.guidance);
+  await request('api/agents/preview',{...b,guidance:'password=test'},400);
+  await request('api/agents/draft',{...b,guidance:'Different',fingerprint:p.fingerprint,send:true},409);
+});
+
+test('progress reports failures, never request bodies, and rejects reused IDs',async t=>{
+  const {request}=await start(t);
+  const id='6b6ad172-9191-40b1-8680-5efdf439d77e';
+  const headers={'X-Fabric-Watch':id};
+  await request('api/agents/invoke',{name:'missing',expected:'none',inputs:{value:'sensitive'}},404,headers);
+  const log=await request('api/agents/progress/'+id);
+  assert.deepEqual(log.map(e=>e.kind),['start','error']);
+  assert.doesNotMatch(JSON.stringify(log),/missing|sensitive/);
+  await request('api/agents/invoke',{name:'missing',expected:'none',inputs:{}},400,headers);
+});
+
+test('profile probes require consent and an unchanged registered client',async t=>{
+  const {profiles,settings,save}=native(t);
+  Object.assign(profiles.clients.work,{auth_type:'account'});
+  save();
+  const {request}=await start(t,settings);
+  const info=await request('api/agents/clients');
+  assert.equal(info.auth_modes.work,'account');
+  const profile=info.clients.find(p=>p.client==='work');
+  await request('api/agents/probe',{profile,send:false},400);
+  await request('api/agents/probe',{profile:{...profile,model:'foreign'},send:true},400);
+  await request('api/agents/probe',{profile,bin:'/bin/sh',send:true},422);
+});
+
+test('model benchmark isolates expectations and cannot publish or change the runtime', async t=>{
+  const {profiles,settings}=native(t);
+  writeFileSync(profiles.clients.work.bin,`#!/usr/bin/env node
+const input=require('fs').readFileSync(0,'utf8');
+if (!input.includes('test data') || input.includes('golden')) process.exit(1);
+if(process.argv[2]==='exec'){
+  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'incorrect'}}));
+  console.log(JSON.stringify({type:'turn.completed'}));
+}else{
+  console.log(JSON.stringify([{type:'result',subtype:'success',is_error:false,result:'golden',usage:{total_tokens:7},stats:{tools:{totalCalls:0}}}]));
+}
+`);
+  const {request}=await start(t,settings);
+  const {clients}=await request('api/agents/clients');
+  const left=clients.find(p=>p.client==='work'),right=clients.find(p=>p.client==='code');
+  const src={name:'notes',session:read(sample('session')),client:'work'};
+  const {fingerprint}=await request('api/agents/preview',src);
+  const response=JSON.stringify({name:'Note',purpose:'Summarize notes',
+    inputs:[{name:'notes',type:'text',description:'Source'}],
+    steps:[{id:'decision',op:'llm',sources:['notes'],returns:'text',evidence:[1],instruction:'Summarize'}],
+    output:'decision',example:{notes:'example'}});
+  const {id}=await request('api/agents/draft',{...src,fingerprint,response});
+  const suite={cases:[{inputs:{notes:'test data'},expected:'golden'}]};
+  const data={id,suite,left,right,send:true};
+  const url='api/agents/benchmark';
+  await request(url,{...data,send:false},400);
+  await request(url,{...data,right:left},400);
+  await request(url,{...data,right:{...right,model:'other'}},400);
+  const before=await request('api/agents/'+id);
+  const report=await request(url,data);
+  assert.equal(report.cases,1);
+  assert.deepEqual(report.results[0].errors,[]);
+  assert.equal(report.results[0].usage.tokens,7);
+  assert.equal(report.results[0].usage.cost_micros,null);
+  assert.deepEqual(report.results[1].errors,[{case:1,execution_error:false}]);
+  assert.doesNotMatch(JSON.stringify(report),/golden|incorrect|test data|approval/);
+  assert.deepEqual(await request('api/agents/'+id),before);
+});

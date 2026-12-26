@@ -53,8 +53,41 @@
       <button id="new" class="primary">Создать агента</button>
     </div>
     <div id="status" role="status"></div>
+    <details id="activity" hidden>
+      <summary id="activityTitle"></summary>
+      <div id="events" class="choices" role="log"></div>
+    </details>
     <div class="studio">
       <div class="card" id="goals">
+        <details id="settings">
+          <summary>Харнесы, модели и авторизация</summary>
+          <section>
+            <label>Доверенный профиль<select id="preferred"></select></label>
+            <p id="profileInfo"></p>
+            <div class="row"><button id="prefer">Использовать в этом браузере</button>
+              <button id="probe">Отправить тест «Return only OK»</button></div>
+            <small>Тест может тарифицироваться. Вход в учётную запись выполняется в самом CLI. Ключи и пароли здесь не нужны.</small>
+            <details>
+              <summary>Собрать файл профилей CLI</summary>
+              <section>
+                <p>Добавьте один или несколько профилей. Для применения сохраните файл вне Git, задайте FABRIC_CLIENTS_FILE и перезапустите сервер. Сервер не запускает программы из формы.</p>
+                <div class="triggerInputs">
+                  <label>Имя профиля<input id="profileName" placeholder="local"></label>
+                  <label>Харнес<select id="profileKind"><option value="qwen-code">Qwen Code / совместимый CLI</option><option value="codex">Codex</option></select></label>
+                  <label>Исполняемый файл<input id="profileBin" placeholder="/opt/bin/qwen"></label>
+                  <label>Модель<input id="profileModel" placeholder="qwen3:8b"></label>
+                  <label>Способ входа CLI<input id="profileAuth" placeholder="Пусто для Ollama"></label>
+                  <label>Каталог проекта CLI<input id="profileDir" placeholder=".qwen"></label>
+                  <label class="check"><input id="profileTeams" type="checkbox">Поддерживает Teams</label>
+                  <label class="check"><input id="profileSandbox" type="checkbox">Песочница bash</label>
+                </div>
+                <button id="profileAdd">Добавить или обновить</button>
+                <label>По умолчанию в файле<select id="fileDefault"></select></label>
+                <div class="row"><button id="profileDelete">Удалить выбранный из файла</button><button id="downloadProfiles">Скачать clients.local.json</button></div>
+              </section>
+            </details>
+          </section>
+        </details>
         <details>
           <summary>Карта фабрики и сравнение версий</summary>
           <section>
@@ -126,13 +159,33 @@
       </div>
       <aside class="card"><h2>Версии агентов</h2><div id="versions"></div></aside>
       <section id="create" class="card">
-        <h2>1. Выберите фрагмент сессии</h2>
+        <h2>1. Опишите задачу или выберите сессию</h2>
+        <section class="stack">
+          <div id="conversation" class="stack"></div>
+          <label><span id="question">Что должен делать агент при каждом запуске?</span>
+            <textarea id="answer" rows="3" placeholder="Например, переводить отчёт на русский язык"></textarea>
+          </label>
+          <div class="row"><button id="say">Добавить ответ</button><button id="restart">Очистить диалог</button></div>
+          <small>Ответы останутся здесь до отправки. Если выбрать сессию, диалог дополнит её постоянными правилами.</small>
+        </section>
         <p>Файл откроется на локальном сервере. Перед отправкой модели проверьте, что в тексте нет конфиденциальных данных.</p>
         <div class="row">
           <label>Клиент<select id="client"></select></label>
           <label class="fill">Идентификатор агента<input id="name" placeholder="urgent" maxlength="48"></label>
           <label>Реплики владельца<input id="turns" placeholder="1:5 или все"></label>
         </div>
+        <details id="localHistory">
+          <summary>Выбрать из локальной истории CLI</summary>
+          <section class="stack">
+            <div class="row"><input class="fill" id="searchHistory" placeholder="Проект, профиль или дата" aria-label="Поиск сессий"><button id="loadHistory">Обновить список</button></div>
+            <small id="historyCount">Загрузите список. Содержимое открывается только при выборе сессии.</small>
+            <div class="choices" id="sessions"></div>
+            <div class="row"><button id="previousSessions" disabled>Предыдущие</button><button id="nextSessions" disabled>Следующие</button></div>
+            <div id="teamGraph" class="stack"></div>
+            <div id="turnList" class="choices"></div>
+          </section>
+        </details>
+        <div id="chosen" hidden><span id="chosenTitle"></span> <button id="removeSession">Убрать сессию</button></div>
         <label>Сессия CLI<input id="session" type="file" accept=".json,.jsonl"></label>
         <label class="check"><input id="replies" type="checkbox">Добавить текст ответов ассистента</label>
         <div><button id="preview" class="primary">Проверить фрагмент</button></div>
@@ -152,9 +205,12 @@
       <section id="editor" class="card" hidden>
         <h2 id="title"></h2>
         <p id="description"></p>
+        <div class="graph" id="planGraph" aria-label="Граф выполнения"></div>
+        <p id="nodeInfo"></p>
         <div><h3>Последовательность действий</h3><ol id="steps"></ol></div>
         <details><summary>Инструкции, схема входов и полный план</summary><pre id="plan"></pre></details>
-        <label>Входные данные в JSON<textarea id="inputs" rows="8" spellcheck="false"></textarea></label>
+        <div id="inputForm" class="stack"></div>
+        <details><summary>Входные данные в JSON</summary><textarea aria-label="Входные данные в JSON" id="inputs" rows="8" spellcheck="false"></textarea></details>
         <label id="permission" class="check"><input id="allow" type="checkbox"><span id="target"></span></label>
         <div class="row">
           <button id="run" class="primary"></button>
@@ -164,6 +220,8 @@
         <section id="verification">
           <h3 id="verifyTitle">Проверка перед активацией</h3>
           <p id="verifyHelp"></p>
+          <button id="makeCase">Задать контрольный пример по форме</button>
+          <div class="stack" id="caseEditor"></div>
           <label>Контрольный набор JSON<input type="file" id="suiteFile" accept=".json"></label>
           <label>Независимые входы и ожидаемые результаты<textarea id="suite" rows="7" spellcheck="false" placeholder='{"cases":[{"inputs":{"values":[2,3]},"expected":5}]}'></textarea></label>
           <label id="budget">Исправления плана при расхождении<select id="repairs">
@@ -175,6 +233,20 @@
           <label id="manual" class="check" hidden><input id="reviewed" type="checkbox">Проверил текст и подтверждаю его содержание</label>
           <div><button id="publish" hidden>Подтвердить результат и активировать версию</button></div>
         </section>
+        <details id="benchmark" hidden>
+          <summary>Сравнить две модели на одном плане</summary>
+          <div class="stack">
+            <label>Профиль A<select id="benchLeft"></select></label>
+            <label>Профиль B<select id="benchRight"></select></label>
+            <label>Контрольный набор JSON<input type="file" id="benchFile" accept=".json"></label>
+            <button id="copySuite">Взять примеры из проверки выше</button>
+            <pre id="benchCases"></pre>
+            <label class="check"><input type="checkbox" id="benchConsent"><span id="benchBudget"></span></label>
+            <button id="compareModels">Сравнить на контрольных примерах</button>
+            <div id="benchReport" style="overflow:auto"></div>
+            <small>Цена указана в миллионных долях расчётной единицы провайдера. Время и расход суммируются по примерам. Эталоны остаются локально. Сравнение не меняет версию и не заменяет проверку перед выпуском.</small>
+          </div>
+        </details>
         <div id="history"></div>
       </section>
     </div>

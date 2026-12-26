@@ -98,6 +98,13 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
             ));
         }
         #[cfg(web_assets)]
+        ["graph.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/graph.js"),
+            ));
+        }
+        #[cfg(web_assets)]
         ["agents.js"] => {
             return Ok(asset(
                 "text/javascript; charset=utf-8",
@@ -137,6 +144,9 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
         ["api", "agents"] => catalog::handle(f, "list", "", &V::Null)?,
         ["api", "agents", "factory-map"] => overview::map(f, None)?,
         ["api", "agents", "factory-map", id] => overview::map(f, Some(id))?,
+        ["api", "agents", "progress", id] => progress::read(id),
+        ["api", "agents", "history"] => history::index()?,
+        ["api", "agents", "history", id] => history::inspect(id)?,
         ["api", "agents", "clients"] => harness::clients()?,
         ["api", "agents", "triggers"] => goals::triggers::show(f, None)?,
         ["api", "agents", "triggers", id] => goals::triggers::show(f, Some(id))?,
@@ -160,6 +170,8 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "learning", "apply"] => "Approval",
         ["api", "releases"] => "Revision",
         ["api", "releases", _, "activate"] => "Base",
+        ["api", "agents", "benchmark"] => "Benchmark",
+        ["api", "agents", "probe"] => "Probe",
         ["api", "agents", "discuss"] => "Discuss",
         ["api", "agents", "preview"] => "Preview",
         ["api", "agents", "draft"] => "Draft",
@@ -222,7 +234,15 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "agents", "goals", id, "recover"] => {
             goals::recover(f, id, b["send"] == true, b["target"].as_str())
         }
+        ["api", "agents", "benchmark"] => lab::benchmark(f, b),
+        ["api", "agents", "probe"] => overview::probe(b),
         ["api", "agents", "discuss"] => overview::discuss(b),
+        ["api", "agents", action @ ("preview" | "draft")] if b["history"].is_string() => {
+            ensure!(b["session"] == "", "Выберите один источник сессии");
+            let mut selected = b.clone();
+            selected["session"] = history::open(text(&b["history"])?, b["replies"] == true)?.into();
+            catalog::handle(f, action, "", &selected)
+        }
         ["api", "agents", action] => catalog::handle(f, action, "", b),
         ["api", "agents", id, action] => catalog::handle(f, action, id, b),
         _ => Err(absent("Команда не найдена")),
@@ -255,6 +275,9 @@ async fn route(f: Factory, r: Request) -> Result<Response> {
             .filter(|v| !v.is_empty())
             .map(|v| format!("api:{v}"))
     };
+    let watch = h
+        .get("x-fabric-watch")
+        .map(|_| header(h, "x-fabric-watch").to_owned());
     let body = match r.method().as_str() {
         "POST" => {
             if !header(h, "content-type")
@@ -290,7 +313,7 @@ async fn route(f: Factory, r: Request) -> Result<Response> {
                 parse(std::str::from_utf8(&raw)?)
                     .map_err(|_| Status(422, "Проверьте формат JSON"))?
             };
-            Ok(Json(post(&f, &parts, &b, key)?).into_response())
+            Ok(Json(progress::observe(watch, || post(&f, &parts, &b, key))?).into_response())
         } else {
             get(&f, &parts)
         }

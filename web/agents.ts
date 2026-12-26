@@ -1,4 +1,5 @@
 import type { AgentSummary, Agent, DraftSource, Preview, Provider, Trial, CheckReport } from './types';
+import {graph, interactions, type TeamEvent} from './graph.js';
 const el = (id: string) => document.getElementById(id) as HTMLInputElement;
 const pretty = (data: unknown) => JSON.stringify(data, null, 2);
 const destination = (p: Provider) => (p.client ? p.client + " · " : "") + p.model + ' · ' + p.base;
@@ -8,20 +9,58 @@ let source: DraftSource | null,
   rollback = false,
   busy = false;
 
+type Progress = {kind:string;detail:string;at:string};
+const eventLabels:Record<string,string> = {
+  start:'Запуск',generate:'Попытка генерации',invalid:'План отклонён',repair:'Исправление',case:'Проверка',
+  step:'Шаг',failed:'Ошибка шага',mismatch:'Расхождение',goal:'Цель',error:'Ошибка',done:'Запрос завершён',model:'Профиль'
+};
+function monitor(){
+  const id=crypto.randomUUID();
+  const panel=el('activity') as unknown as HTMLDetailsElement;
+  panel.hidden=false;
+  el('activityTitle').textContent='Ход выполнения…';
+  el('events').replaceChildren();
+  let stopped=false;
+  let timer:number;
+  async function refresh(final=false){
+    try{
+      const events=await api<Progress[]>('/progress/'+id);
+      if((stopped && !final)||!events.length)return;
+      const lines=events.map(e=>[new Date(e.at).toLocaleTimeString(),eventLabels[e.kind]||e.kind,
+        e.kind==='goal'?goalLabels[e.detail]||e.detail:e.detail].join(' · ').replace(/ · $/,''));
+      el('activityTitle').textContent=lines.at(-1)+' · Журнал ('+events.length+')';
+      el('events').replaceChildren(...events.map((e,i)=>{
+        const line=document.createElement('span');
+        line.textContent=lines[i];
+        if(['error','failed','invalid','mismatch'].includes(e.kind))line.className='danger';
+        return line;
+      }));
+      el('events').scrollTop=el('events').scrollHeight;
+      if(!final)notify(lines.at(-1)!);
+    }catch{el('activityTitle').textContent='Журнал временно недоступен';}
+    finally{if(!stopped)timer=window.setTimeout(refresh,600);}
+  }
+  timer=window.setTimeout(refresh,300);
+  return {id,finish:async()=>{stopped=true;window.clearTimeout(timer);await refresh(true);}};
+}
+
 async function api<T>(path = '', data?: unknown, eventKey?: string): Promise<T> {
+  const watch = typeof window!=='undefined' && data!==undefined && /\/(draft|invoke|trial|verify|goals|recover|benchmark)$/.test(path) ? monitor() : null;
+  try {
   const res = await fetch(
     '/api/agents' + path,
     data === undefined
       ? {}
       : {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...(eventKey ? {'Idempotency-Key': eventKey} : {}) },
+          headers: { 'Content-Type': 'application/json', ...(watch ? {'X-Fabric-Watch': watch.id} : {}), ...(eventKey ? {'Idempotency-Key': eventKey} : {}) },
           body: typeof data === 'string' ? data : JSON.stringify(data),
         },
   );
   const result = await res.json();
   if (!res.ok) throw new Error(result.detail || 'Ошибка запроса');
   return result;
+  } finally {await watch?.finish();}
 }
 
 function notify(text: string, error = false) {
@@ -43,6 +82,54 @@ async function action(work: () => Promise<string | void>) {
     document.querySelector<HTMLElement>('.studio')!.inert = false;
   }
 }
+
+type SessionRow = {id:string;client:string;project:string;modified:string;bytes:number};
+let sessions: SessionRow[] = [], selectedSession = '';
+function resetSession(){
+  selectedSession = '';
+  el('chosen').hidden = true;
+  el('turnList').replaceChildren();
+  el('teamGraph').replaceChildren();
+  forgetPreview();
+}
+function renderHistory(page=0){
+  const start=page*100;
+  const query = el('searchHistory').value.trim().toLowerCase();
+  const matches = sessions.filter(row => [row.client,row.modified,row.project].join(' ').toLowerCase().includes(query));
+  el('historyCount').textContent = sessions.length
+    ? 'Показано ' + (matches.length ? (start+1)+'–'+Math.min(start+100,matches.length) : '0') + ' из ' + matches.length + '. Для поиска по дате используйте ГГГГ-ММ-ДД (UTC).'
+    : 'История пуста. Укажите профили в FABRIC_HISTORY через запятую перед запуском сервера или выберите файл ниже.';
+  el('sessions').replaceChildren();
+  el('previousSessions').disabled=page===0;
+  el('nextSessions').disabled=start+100>=matches.length;
+  el('previousSessions').onclick=()=>renderHistory(page-1);
+  el('nextSessions').onclick=()=>renderHistory(page+1);
+  el('sessions').scrollTop=0;
+  for(const row of matches.slice(start,start+100)){
+    const title = [new Date(row.modified).toLocaleString(),row.client,row.project, Math.ceil(row.bytes/1024)+' КиБ'].join(' · ');
+    goalButton(el('sessions'),title,async()=>{
+      resetSession();
+      el('session').value = el('turns').value = '';
+      const info = await api<{count:number;team:TeamEvent[];turns:{turn:number;label:string}[]}>('/history/'+row.id);
+      selectedSession = row.id;
+      interactions(el('teamGraph'),info.team);
+      el('chosen').hidden = false;
+      el('chosenTitle').textContent = title;
+      el('turnList').textContent = 'Реплик — '+info.count+'. Нажмите для выбора одной или задайте диапазон выше. Показаны первые '+info.turns.length+'.';
+      for(const item of info.turns) goalButton(el('turnList'),item.turn+' · '+item.label,async()=>{
+        el('turns').value = item.turn+':'+item.turn;
+        forgetPreview();
+        return 'Выбрана реплика '+item.turn;
+      });
+    });
+  }
+}
+el('removeSession').onclick = () => {resetSession();el('turns').value='';};
+el('searchHistory').oninput = ()=>renderHistory();
+el('loadHistory').onclick = () => action(async()=>{
+  sessions = await api<SessionRow[]>('/history');
+  renderHistory();
+});
 
 async function read(id: string) {
   const file = el(id).files?.[0];
@@ -85,13 +172,102 @@ async function list() {
   }
 }
 
+// Bind edits to the exact example structure. Advanced JSON edits switch to raw mode.
+function inputForm(example:object,root:HTMLElement=el('inputForm'),update=(data:object)=>{el('inputs').value=pretty(data);clearResult();}){
+  root.replaceChildren();
+  const data=JSON.parse(JSON.stringify(example));
+  const changed=()=>update(data);
+  let count=0;
+  let incomplete=false;
+  function fields(parent:HTMLElement,value:Record<string,unknown>,depth:number){
+    for(const [key,item] of Object.entries(value)){
+      if(++count>100 || depth>5){incomplete=true;return;}
+      if(item===null || (typeof item==='object' && !Array.isArray(item) && !Object.keys(item).length))incomplete=true;
+      const title=Array.isArray(value)?'Строка '+(Number(key)+1):key;
+      if(item!==null && typeof item==='object'){
+        const block=document.createElement('fieldset');
+        const legend=document.createElement('legend');
+        legend.textContent=title;
+        block.append(legend);
+        fields(block,item as Record<string,unknown>,depth+1);
+        if(Array.isArray(item) && !item.length){
+          for(const [label,initial] of [['текст',''],['число',0]]){
+            const button=document.createElement('button');
+            button.textContent='Добавить '+label;
+            button.onclick=()=>{item.push(initial);changed();inputForm(data,root,update);};
+            block.append(button);
+          }
+        }else if(Array.isArray(item)){
+          const button=document.createElement('button');
+          button.textContent='Добавить строку';
+          button.onclick=()=>{item.push(JSON.parse(JSON.stringify(item[item.length-1])));changed();inputForm(data,root,update);};
+          block.append(button);
+        }
+        parent.append(block);
+      }else if(item!==null){
+        const label=document.createElement('label');
+        label.textContent=title;
+        const field=typeof item==='string'?document.createElement('textarea'):document.createElement('input');
+        if(field.tagName==='INPUT'){
+          const control=field as HTMLInputElement;
+          control.type=typeof item==='boolean'?'checkbox':'number';
+          control.checked=item===true;
+        }
+        field.value=String(item);
+        field.oninput=()=>{
+          value[key]=typeof item==='number'?(field as HTMLInputElement).valueAsNumber:
+            typeof item==='boolean'?(field as HTMLInputElement).checked:field.value;
+          changed();
+        };
+        label.append(field);
+        parent.append(label);
+      }
+      if(Array.isArray(value)){
+        const remove=document.createElement('button');
+        remove.textContent='Удалить строку '+(Number(key)+1);
+        remove.onclick=()=>{value.splice(Number(key),1);changed();inputForm(data,root,update);};
+        parent.append(remove);
+      }
+    }
+  }
+  fields(root,data,0);
+  if(incomplete)root.textContent='Для пустых структур и больших примеров используйте редактор JSON.';
+}
+
 function sample() {
   clearResult();
   el('inputs').value = pretty(current!.plan.example);
+  inputForm(current!.plan.example);
 }
 
-async function openPlan(doc: Agent) {
+const questions = ['Что должен делать агент при каждом запуске?', 'Какие данные вы передадите на вход?', 'Как должен выглядеть результат?', 'Какие ещё правила нужно учесть?'];
+let answers: string[] = [];
+function resetDialog(){
+  answers = [];
+  el('conversation').replaceChildren();
+  el('question').textContent = questions[0];
+  el('answer').value = '';
   forgetPreview();
+}
+function addAnswer(){
+  const answer = el('answer').value.trim();
+  if(!answer) throw Error('Введите ответ');
+  const prompt = el('question').textContent || questions[0];
+  const row = document.createElement('p');
+  row.textContent = prompt + ' — ' + answer;
+  el('conversation').append(row);
+  answers.push(questions.includes(prompt) ? prompt + '\n' + answer : answer);
+  el('answer').value = '';
+  el('question').textContent = questions[Math.min(answers.length,questions.length-1)];
+  forgetPreview();
+}
+el('restart').onclick = resetDialog;
+el('say').onclick = () => action(async()=>addAnswer());
+el('answer').oninput = forgetPreview;
+
+async function openPlan(doc: Agent) {
+  resetDialog();
+  resetSession();
   el('session').value = '';
   el('create').hidden = true;
   el('editor').hidden = false;
@@ -100,6 +276,11 @@ async function openPlan(doc: Agent) {
   const { plan, active, runtime } = doc;
   el('title').textContent = plan.name + ' · ' + doc.name;
   el('description').textContent = plan.purpose;
+  el('nodeInfo').textContent = 'Выберите узел, чтобы увидеть его зависимости.';
+  graph(el('planGraph'),plan.steps,node=>{
+    const consumers=plan.steps.filter(s=>s.sources.includes(node.id)).map(s=>s.id);
+    el('nodeInfo').textContent=[node.sources.join(' + ')||'Вход',node.id,consumers.join(', ')||'Результат'].join(' → ');
+  });
   el('steps').replaceChildren();
   for (const s of plan.steps) {
     const item = document.createElement('li');
@@ -125,12 +306,17 @@ async function openPlan(doc: Agent) {
   el('run').textContent = active ? 'Запустить v' + doc.revision : 'Пробный запуск';
   rollback = !active && doc.history.some(row => row.id === doc.id);
   el('verification').hidden = active || (!rollback && doc.revision !== doc.base);
+  el('benchmark').hidden = !runtime;
+  el('copySuite').hidden = el('verification').hidden;
+  el('benchFile').value = el('benchCases').textContent = '';
+  resetBenchmark();
   el('verifyTitle').textContent = rollback ? 'Проверка перед откатом' : 'Проверка перед активацией';
   el('verifyHelp').textContent = rollback
     ? 'Загрузите контрольный набор текущего выпуска. После проверки можно вернуть этот план для будущих запусков.'
     : 'Укажите от 1 до 10 новых примеров. Каждый обязателен. Для шагов модели разрешите передачу входов выше. Эталоны проверяются локально.';
   el('publish').textContent = rollback ? 'Подтвердить откат с v' + doc.revision : 'Подтвердить результат и активировать версию';
   el('suiteFile').value = el('suite').value = '';
+  el('caseEditor').replaceChildren();
   el('repairs').value = '0';
   el('repairAllow').checked = false;
   el('repairConsent').hidden = true;
@@ -165,7 +351,8 @@ async function openPlan(doc: Agent) {
 
 el('new').onclick = () =>
   action(async () => {
-    forgetPreview();
+    resetDialog();
+    resetSession();
     clearResult();
     current = null;
     el('inputs').value = el('turns').value = el('name').value = el('session').value = '';
@@ -176,14 +363,24 @@ el('new').onclick = () =>
   });
 for (const id of ['name', 'turns', 'session', 'replies', 'client']) el(id).oninput = forgetPreview;
 
+el('session').oninput = resetSession;
 el('preview').onclick = () =>
   action(async () => {
     forgetPreview();
+    if(el('answer').value.trim()) addAnswer();
+    const standalone = !selectedSession && !el('session').files?.length && answers.length;
+    if(!el('name').value.trim() && answers.length) el('name').value = 'agent-'+Date.now();
+    const input = standalone ? {
+      session:JSON.stringify({sessionId:'dialog',messages:answers.map(content=>({type:'user',message:{content}}))})
+    } : {
+      ...(selectedSession ? {history:selectedSession,session:''} : {session:await read('session')}),
+      ...(answers.length ? {guidance:answers.join('\n')} : {})
+    };
     const request = {
       ...(el("client").value ? { client: el("client").value } : {}),
       name: el('name').value.trim(),
-      session: await read('session'),
-      turns: el('turns').value.trim() || null,
+      ...input,
+      turns: standalone ? null : el('turns').value.trim() || null,
       replies: el('replies').checked,
     };
     const { fingerprint, provider, generation, messages, excluded, source: meta } = await api<Preview>('/preview', request);
@@ -205,11 +402,22 @@ el('preview').onclick = () =>
     el('review').hidden = false;
   });
 
-el('send').onclick = () => action(async () => openPlan(await api('/draft', { ...source, send: true })));
+el('send').onclick = () => action(async () => {
+  try {
+    return await openPlan(await api('/draft', { ...source, send: true }));
+  } catch(error) {
+    const prefix = 'Вопрос модели перед созданием плана — ';
+    if(!(error instanceof Error) || !error.message.startsWith(prefix)) throw error;
+    forgetPreview();
+    el('question').textContent = error.message.slice(prefix.length);
+    el('answer').scrollIntoView({block:'center'});
+    return 'Модель попросила уточнение. Дополните диалог и проверьте фрагмент снова.';
+  }
+});
 el('import').onclick = () =>
   action(async () => openPlan(await api('/draft', { ...source, response: await read('response') })));
 el('reset').onclick = sample;
-el('inputs').oninput = clearResult;
+el('inputs').oninput = () => {clearResult();el('inputForm').replaceChildren();};
 el('run').onclick = () =>
   action(async () => {
     const send = el('allow').checked;
@@ -228,12 +436,38 @@ el('run').onclick = () =>
     el('output').textContent = pretty(r.result);
     if (!active) return 'Пробный запуск завершён. Для выпуска проверьте независимые примеры.';
   });
+el('makeCase').onclick = () => action(async()=>{
+  if(!current || el('result').hidden) throw Error('Сначала выполните пробный запуск для определения структуры результата.');
+  const editor=el('caseEditor');
+  editor.replaceChildren();
+  editor.textContent='Измените вход и самостоятельно укажите эталон. Кнопка ниже заменит текущий набор одним примером.';
+  let inputs:object=JSON.parse(el('inputs').value);
+  let expected:object={результат:JSON.parse(el('output').textContent!)};
+  const form=document.createElement('div'), target=document.createElement('div');
+  form.className=target.className='stack';
+  const confirm=document.createElement('label');
+  confirm.className='check';
+  const checked=document.createElement('input');
+  checked.type='checkbox';
+  const dirty=()=>{checked.checked=false;clearChecks();el('suite').value='';};
+  inputForm(inputs,form,data=>{inputs=data;dirty();});
+  inputForm(expected,target,data=>{expected=data;dirty();});
+  confirm.append(checked,'Я проверил эталон для нового входа. Исходное значение взято из пробы.');
+  editor.append(form,target,confirm);
+  goalButton(editor,'Использовать контрольный пример',async()=>{
+    if(!checked.checked)throw Error('Проверьте эталон для нового входа');
+    clearChecks();
+    el('suite').value=pretty({cases:[{inputs,expected:(expected as {результат:unknown}).результат}]});
+    editor.replaceChildren();
+  });
+});
 el('suiteFile').onchange = () => action(async () => {
+  el('caseEditor').replaceChildren();
   clearChecks();
   el('suite').value = '';
   el('suite').value = await read('suiteFile');
 });
-el('suite').oninput = clearChecks;
+el('suite').oninput = () => {el('caseEditor').replaceChildren();clearChecks();};
 el('repairs').onchange = () => {
   clearChecks();
   el('repairConsent').hidden = el('repairs').value === '0';
@@ -375,7 +609,7 @@ const goalLabels: Record<string, string> = {
   succeeded: 'Готово', partial: 'Доставка не завершена', stopped: 'Остановлен',
 };
 
-function goalButton(parent: HTMLElement, label: string, work: () => Promise<void>) {
+function goalButton(parent: HTMLElement, label: string, work: () => Promise<void|string>) {
   const button = document.createElement('button');
   button.textContent = label;
   button.onclick = () => action(work);
@@ -464,7 +698,25 @@ function showControl(run: GoalRun) {
   }
 }
 
+let goalTimer:number, goalEpoch=0;
 function showGoal(run: GoalRun) {
+  const epoch=++goalEpoch;
+  if(typeof window!=='undefined'){
+    window.clearTimeout(goalTimer);
+    if(['queued','running'].includes(run.status)){
+      const refresh=async()=>{
+        if(epoch!==goalEpoch)return;
+        if(!busy){
+          try{
+            const next=await api<GoalRun>('/goals/'+run.id);
+            if(!busy && epoch===goalEpoch)return showGoal(next);
+          }catch{el('goalState').textContent='Повторяю запрос состояния…';}
+        }
+        if(epoch===goalEpoch)goalTimer=window.setTimeout(refresh,1200);
+      };
+      goalTimer=window.setTimeout(refresh,1000);
+    }
+  }
   showControl(run);
   const { steps, attempts, model_calls } = run.spent;
   el('goalState').textContent = [run.agent, run.mode, ...(run.trigger ? [run.trigger.trigger, run.trigger.period] : []), goalLabels[run.status], run.reason,
@@ -677,6 +929,10 @@ for (const mode of ['structure','runningMap','pastMap']) {
           context.replaceChildren();
           const runs=data.runs.filter(r=>r.version===v.version && r.agent===v.agent);
           inspectNode({...v,runs:runs.map(r=>({id:r.id,usage:r.usage,status:r.status,spent:r.spent}))});
+          const diagram=document.createElement('div');
+          diagram.className='graph';
+          graph(diagram,v.steps,step=>inspectNode({agent:v.agent,version:v.version,step,consumers:data.consumers[step.op]}));
+          context.append(diagram);
           for(const step of v.steps)goalButton(context,step.sources.join(' + ')+' → '+step.op+' → '+step.id,async()=>{
             inspectNode({agent:v.agent,version:v.version,step,consumers:data.consumers[step.op]});
           });
@@ -706,14 +962,152 @@ for (const mode of ['structure','runningMap','pastMap']) {
   });
 }
 
+interface BenchmarkResult {
+  errors: {case:number;execution_error:boolean}[];
+  review:boolean;
+  model_calls:number;
+  usage:{active_us:number;tokens:number|null;cost_micros:number|null};
+}
+function resetBenchmark(){
+  el('benchConsent').checked=false;
+  el('benchReport').replaceChildren();
+  const raw=el('benchCases').textContent;
+  const cases=raw && JSON.parse(raw)?.cases;
+  const calls=2*(current?.plan.steps.filter(s=>s.op==='llm').length??0)*(Array.isArray(cases)?cases.length:0);
+  el('benchBudget').textContent='Разрешаю передачу инструкций и данных шагов llm обоим профилям. До '+calls+' вызовов.';
+  el('compareModels').disabled=!calls || calls>80;
+  if(calls>80)el('benchBudget').textContent+=' Уменьшите набор до 80 вызовов.';
+}
+for(const id of ['benchLeft','benchRight'])el(id).onchange=resetBenchmark;
+function setBenchmarkCases(raw:string){
+  el('benchCases').textContent='';
+  resetBenchmark();
+  if(!Array.isArray(JSON.parse(raw||'null')?.cases))throw Error('Нужен набор контрольных примеров');
+  el('benchCases').textContent=raw;
+  resetBenchmark();
+}
+el('copySuite').onclick=()=>action(async()=>{
+  el('benchFile').value='';
+  setBenchmarkCases(el('suite').value);
+});
+el('benchFile').onchange=()=>action(async()=>{
+  el('benchCases').textContent='';
+  resetBenchmark();
+  setBenchmarkCases(await read('benchFile'));
+});
+el('compareModels').onclick=()=>action(async()=>{
+  const left=discussProfiles.get(el('benchLeft').value);
+  const right=discussProfiles.get(el('benchRight').value);
+  if(!current || !left || !right || left===right)throw Error('Выберите два разных доверенных профиля');
+  if(!el('benchConsent').checked)throw Error('Подтвердите отправку обоим профилям');
+  const suite=el('benchCases').textContent;
+  const body=JSON.stringify({id:current.id,left,right,send:true});
+  resetBenchmark();
+  const report=await api<{cases:number;results:BenchmarkResult[]}>('/benchmark',body.slice(0,-1)+',"suite":'+suite+'}');
+  const table=document.createElement('table');
+  const row=(labels:string[],header=false)=>{
+    const line=document.createElement('tr');
+    for(const label of labels){
+      const cell=document.createElement(header?'th':'td');
+      cell.textContent=label;
+      line.append(cell);
+    }
+    table.append(line);
+  };
+  row(['Профиль','Пройдено','Время, мс','Вызовы','Токены','Цена, ×10⁻⁶','Замечания'],true);
+  report.results.forEach(({errors,usage,model_calls,review},i)=>{
+    const notes=errors.map(e=>'№'+e.case+(e.execution_error?' ошибка запуска':' расхождение'));
+    if(review)notes.push('Нужна ручная оценка текста');
+    const profile=[left,right][i];
+    row([profile.client+' · '+profile.model,(report.cases-errors.length)+'/'+report.cases,
+      String(Math.round(usage.active_us/1000)),String(model_calls),String(usage.tokens??'Нет данных'),
+      String(usage.cost_micros??'Нет данных'),notes.join(', ')||'—']);
+  });
+  el('benchReport').replaceChildren(table);
+  return 'Сравнение завершено';
+});
+
+function profileInfo(){
+  const profile=discussProfiles.get(el('preferred').value);
+  el('profileInfo').textContent=profile ? destination(profile)+(profile.teams?' · Teams':'') : 'Для подключения создайте файл профилей.';
+}
+el('preferred').onchange=profileInfo;
+el('prefer').onclick=()=>action(async()=>{
+  const id=el('preferred').value, profile=discussProfiles.get(id);
+  if(!profile)throw Error('Выберите профиль');
+  localStorage.setItem('fabric.profile',JSON.stringify(profile));
+  el('client').value=el('mapClient').value=id;
+  forgetPreview();
+  return 'Профиль сохранён для новых агентов. Действующие версии сохранили свои привязки.';
+});
+el('probe').onclick=()=>action(async()=>{
+  const profile=discussProfiles.get(el('preferred').value);
+  if(!profile)throw Error('Выберите профиль');
+  const result=await api<{elapsed_ms:number}>('/probe',{profile,send:true});
+  return 'Профиль ответил OK · '+result.elapsed_ms+' мс';
+});
+
+// The server never accepts executable paths or mutates the trusted registry.
+const profileFile=new Map<string,object>();
+function renderFile(){
+  el('fileDefault').replaceChildren();
+  for(const name of profileFile.keys()){
+    const option=document.createElement('option');
+    option.value=option.textContent=name;
+    el('fileDefault').append(option);
+  }
+}
+el('profileKind').onchange=()=>{
+  for(const field of ['profileAuth','profileDir','profileTeams','profileSandbox'])
+    el(field).disabled=el('profileKind').value==='codex';
+};
+el('profileAdd').onclick=()=>action(async()=>{
+  const name=el('profileName').value.trim(), kind=el('profileKind').value;
+  const model=el('profileModel').value.trim(), bin=el('profileBin').value.trim();
+  const auth=el('profileAuth').value.trim(), project=el('profileDir').value.trim();
+  const slug=/^[a-z][a-z0-9-]{0,47}$/;
+  if(!slug.test(name)||name==='http'||!bin.startsWith('/')||!(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/).test(model))
+    throw Error('Укажите имя латиницей, абсолютный путь и модель.');
+  if(kind==='qwen-code' && ((auth&&!slug.test(auth)) || (project&&!/^\.[a-z][a-z0-9-]{0,47}$/.test(project))))
+    throw Error('Проверьте название способа входа и каталог проекта.');
+  profileFile.set(name,{kind,model,bin,...(kind==='qwen-code'?{
+    auth_type:auth||undefined,project_dir:project||undefined,
+    teams:el('profileTeams').checked,sandbox:el('profileSandbox').checked?'bash':undefined
+  }:{})});
+  const previous=el('fileDefault').value;
+  renderFile();
+  el('fileDefault').value=previous||name;
+  return 'Профилей в файле — '+profileFile.size;
+});
+el('profileDelete').onclick=()=>{profileFile.delete(el('fileDefault').value);renderFile();};
+el('downloadProfiles').onclick=()=>action(async()=>{
+  if(!profileFile.size)throw Error('Сначала добавьте профиль');
+  const data=pretty({default:el('fileDefault').value,clients:Object.fromEntries(profileFile)});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([data],{type:'application/json'}));
+  a.download='clients.local.json';
+  a.click();
+  window.setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+});
+
 action(async () => {
   await list();
-  const profiles = await api<{ default: string; clients: Provider[] }>('/clients');
+  const profiles = await api<{ default: string; clients: Provider[]; auth_modes: Record<string,string> }>('/clients');
   for (const profile of profiles.clients) {
     const option = document.createElement('option');
     option.value = profile.client!;
     option.textContent = option.value + ' · ' + profile.model;
     el('client').append(option);
+    for(const id of ['benchLeft','benchRight']){
+      const choice=document.createElement('option');
+      choice.value=option.value;
+      choice.textContent=destination(profile);
+      el(id).append(choice);
+    }
+    const preference=document.createElement('option');
+    preference.value=option.value;
+    preference.textContent=[option.value, profile.kind, profile.model,profiles.auth_modes[option.value]??'HTTP'].join(' · ');
+    el('preferred').append(preference);
     const chatOption=document.createElement('option');
     chatOption.value=option.value;
     chatOption.textContent=destination(profile);
@@ -730,6 +1124,15 @@ action(async () => {
     option.value = '';
     el('client').append(option);
   } else {
-    el('client').value = profiles.default;
+    let chosen=profiles.default;
+    try{
+      const saved=localStorage.getItem('fabric.profile');
+      if(saved && profiles.clients.some(p=>JSON.stringify(p)===saved)) chosen=JSON.parse(saved).client;
+    }catch{ /* Storage is optional. */ }
+    if(!discussProfiles.has(chosen))chosen=profiles.clients[0].client!;
+    el('preferred').value=el('mapClient').value=el('client').value=chosen;
+    el('benchLeft').value=chosen;
+    el('benchRight').value=profiles.clients.find(p=>p.client!==chosen)?.client??'';
+    profileInfo();
   }
 });

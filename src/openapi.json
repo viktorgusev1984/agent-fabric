@@ -819,15 +819,57 @@
       }
     },
     "/api/agents/discuss": {
-      "post": {"summary":"Discuss a previewed node without executing changes","operationId":"discuss_node",
-        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Discuss"}}}},
-        "responses":{"200":{"description":"Advisory text"}}}
+      "post": {
+        "summary": "Discuss a previewed node without executing changes",
+        "operationId": "discuss_node",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Discuss"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Advisory text"
+          }
+        }
+      }
     },
     "/api/agents/factory-map": {
-      "get": {"summary":"Versions, shared components and measured runs","operationId":"factory_map","responses":{"200":{"description":"Factory map"}}}
+      "get": {
+        "summary": "Versions, shared components and measured runs",
+        "operationId": "factory_map",
+        "responses": {
+          "200": {
+            "description": "Factory map"
+          }
+        }
+      }
     },
     "/api/agents/factory-map/{pid}": {
-      "get": {"summary":"Origin by goal ID or artifact hash","operationId":"factory_origin","parameters":[{"name":"pid","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"Filtered map"}}}
+      "get": {
+        "summary": "Origin by goal ID or artifact hash",
+        "operationId": "factory_origin",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Filtered map"
+          }
+        }
+      }
     },
     "/api/agents/clients": {
       "get": {
@@ -1120,7 +1162,12 @@
             "name": "Idempotency-Key",
             "in": "header",
             "description": "Event key scoped to this agent across the CLI and HTTP API. Visible ASCII except commas.",
-            "schema": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-+\\x2d-~]+$" }
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[!-+\\x2d-~]+$"
+            }
           }
         ],
         "requestBody": {
@@ -1134,7 +1181,190 @@
           "required": true
         },
         "responses": {
-          "409": { "description": "Conflicting event or stale decision" },
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicting event or stale decision"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/goals/{pid}/stop": {
+      "post": {
+        "summary": "Stop this goal at an action boundary",
+        "operationId": "stop_goal",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StopGoal"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Goal state"
+          },
+          "409": {
+            "description": "Conflicting action or stale decision"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        }
+      }
+    },
+    "/api/agents/goals/{pid}/suggest": {
+      "post": {
+        "summary": "Suggest a source without granting approval",
+        "operationId": "suggest_goal",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuggestGoal"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Suggestion"
+          },
+          "409": {
+            "description": "Conflicting action or stale decision"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        }
+      }
+    },
+    "/api/agents/goals/{pid}/review": {
+      "post": {
+        "summary": "Review a future rule or roll it back",
+        "operationId": "review_goal",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewGoal"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Goal state"
+          },
+          "409": {
+            "description": "Conflicting action or stale decision"
+          },
+          "422": {
+            "description": "Validation error"
+          }
+        }
+      }
+    },
+    "/api/agents/goals/{pid}/recover": {
+      "post": {
+        "summary": "Continue an interrupted goal or reconcile a partial delivery",
+        "operationId": "recover_goal",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoverGoal"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current goal state"
+          },
+          "409": {
+            "description": "Run busy or not recoverable"
+          }
+        }
+      }
+    },
+    "/api/agents/goals/{pid}": {
+      "get": {
+        "summary": "Goal decisions and receipts",
+        "operationId": "get_goal",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
@@ -1156,99 +1386,125 @@
         }
       }
     },
-    "/api/agents/goals/{pid}/stop": {
-      "post": {
-        "summary": "Stop this goal at an action boundary",
-        "operationId": "stop_goal",
-        "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": { "schema": { "$ref": "#/components/schemas/StopGoal" } }
-          }
-        },
-        "responses": {
-          "200": { "description": "Goal state" },
-          "409": { "description": "Conflicting action or stale decision" },
-          "422": { "description": "Validation error" }
-        }
-      }
-    },
-    "/api/agents/goals/{pid}/suggest": {
-      "post": {
-        "summary": "Suggest a source without granting approval",
-        "operationId": "suggest_goal",
-        "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": { "schema": { "$ref": "#/components/schemas/SuggestGoal" } }
-          }
-        },
-        "responses": {
-          "200": { "description": "Suggestion" },
-          "409": { "description": "Conflicting action or stale decision" },
-          "422": { "description": "Validation error" }
-        }
-      }
-    },
-    "/api/agents/goals/{pid}/review": {
-      "post": {
-        "summary": "Review a future rule or roll it back",
-        "operationId": "review_goal",
-        "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": { "schema": { "$ref": "#/components/schemas/ReviewGoal" } }
-          }
-        },
-        "responses": {
-          "200": { "description": "Goal state" },
-          "409": { "description": "Conflicting action or stale decision" },
-          "422": { "description": "Validation error" }
-        }
-      }
-    },
-    "/api/agents/goals/{pid}/recover": {
-      "post": {
-        "summary": "Continue an interrupted goal or reconcile a partial delivery",
-        "operationId": "recover_goal",
-        "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": { "schema": { "$ref": "#/components/schemas/RecoverGoal" } }
-          }
-        },
-        "responses": {
-          "200": { "description": "Current goal state" },
-          "409": { "description": "Run busy or not recoverable" }
-        }
-      }
-    },
-    "/api/agents/goals/{pid}": {
+    "/api/agents/history": {
       "get": {
-        "summary": "Goal decisions and receipts",
-        "operationId": "get_goal",
+        "summary": "List local sessions from enabled CLI profiles",
+        "operationId": "history",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/history/{id}": {
+      "get": {
+        "summary": "Inspect turn snippets and team events for a session revision",
+        "operationId": "history_turns",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
         "parameters": [
           {
-            "name": "pid",
+            "name": "id",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string",
-              "title": "Pid"
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/agents/progress/{id}": {
+      "get": {
+        "summary": "Recent events for the X-Fabric-Watch UUID",
+        "operationId": "watch_progress",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
             }
           }
         ],
+        "description": "Set X-Fabric-Watch to a fresh UUID on a POST and poll with the same ID. Up to 256 events, retained for up to 60 seconds after completion."
+      }
+    },
+    "/api/agents/probe": {
+      "post": {
+        "summary": "Send a fixed connectivity test to a reviewed profile",
+        "operationId": "probe_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Probe"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/benchmark": {
+      "post": {
+        "summary": "Compare two reviewed profiles on the same plan and cases",
+        "operationId": "benchmark_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Benchmark"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1350,9 +1606,24 @@
         "title": "Decision"
       },
       "Discuss": {
-        "type":"object","additionalProperties":false,
-        "properties":{"prompt":{"type":"string"},"profile":{"type":"object"},"send":{"type":"boolean"}},
-        "required":["prompt","profile","send"]
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prompt": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "object"
+          },
+          "send": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "prompt",
+          "profile",
+          "send"
+        ]
       },
       "Draft": {
         "properties": {
@@ -1403,6 +1674,12 @@
           "client": {
             "type": "string",
             "title": "Client"
+          },
+          "history": {
+            "type": "string"
+          },
+          "guidance": {
+            "type": "string"
           }
         },
         "additionalProperties": false,
@@ -1486,6 +1763,12 @@
           "client": {
             "type": "string",
             "title": "Client"
+          },
+          "history": {
+            "type": "string"
+          },
+          "guidance": {
+            "type": "string"
           }
         },
         "additionalProperties": false,
@@ -1959,8 +2242,12 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "target": { "type": "string" },
-          "send": { "type": "boolean" }
+          "target": {
+            "type": "string"
+          },
+          "send": {
+            "type": "boolean"
+          }
         }
       },
       "Goal": {
@@ -1990,6 +2277,50 @@
             "type": "string"
           }
         }
+      },
+      "Probe": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "type": "object"
+          },
+          "send": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "profile",
+          "send"
+        ]
+      },
+      "Benchmark": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "left": {
+            "type": "object"
+          },
+          "right": {
+            "type": "object"
+          },
+          "suite": {
+            "type": "object"
+          },
+          "send": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "left",
+          "right",
+          "suite",
+          "send"
+        ]
       }
     }
   }

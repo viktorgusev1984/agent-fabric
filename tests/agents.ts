@@ -5,13 +5,14 @@ import vm from 'node:vm';
 import http from 'node:http';
 import { Blob } from 'node:buffer';
 import { TextDecoder } from 'node:util';
+import * as graphs from '../dist/graph.js';
 const html = fs.readFileSync(import.meta.dirname + '/..' + '/web/agents.html', 'utf8');
 const element = () => ({
   children: [],
   value: '',
   setAttribute() {},
-  append(item) {
-    this.children.push(item);
+  append(...items) {
+    this.children.push(...items);
   },
   replaceChildren() {
     this.children = [];
@@ -20,6 +21,7 @@ const element = () => ({
 const dom = Object.fromEntries([...html.matchAll(/ id="(\w+)"/g)].map((m) => [m[1], element()]));
 const studio = element();
 const context = {
+  ...graphs, graph() {},
   TextDecoder,
   document: {
     getElementById(id) {
@@ -57,9 +59,16 @@ async function click(id) {
 }
 (async () => {
   await vm.runInNewContext(
-    fs.readFileSync(import.meta.dirname + '/..' + '/dist/agents.js', 'utf8').replace('export {};', ''),
+    fs.readFileSync(import.meta.dirname + '/..' + '/dist/agents.js', 'utf8').replace('export {};', '').replace(/^import .*from '.\/graph.js';/m,''),
     context,
   );
+  dom.answer.value='Count rows';
+  await click('say');
+  dom.answer.value='Array of items';
+  await click('preview');
+  assert.match(dom.selection.textContent,/Count rows/);
+  assert.match(dom.selection.textContent,/Array of items/);
+  await click('new');
   dom.name.value = 'urgent';
   dom.session.files = [new Blob([file('session')])];
   await click('preview');
@@ -77,6 +86,19 @@ async function click(id) {
   assert.equal(dom.messages.textContent, '');
   await click('run');
   assert.equal(dom.publish.hidden, true);
+  await click('makeCase');
+  const useCase=dom.caseEditor.children.at(-1);
+  await useCase.onclick();
+  assert.match(dom.status.textContent,/Проверьте эталон/);
+  const confirmation=dom.caseEditor.children[2].children[0];
+  confirmation.checked=true;
+  const input=dom.caseEditor.children[0].children[0].children[1].children[1].children[0];
+  input.value='changed';
+  input.oninput();
+  assert.equal(confirmation.checked,false);
+  confirmation.checked=true;
+  await useCase.onclick();
+  assert.match(dom.suite.value,/changed/);
   dom.suite.value = file('checks').replace('"total":3', '"total":0,"total":3');
   await dom.verify.onclick();
   assert.equal(dom.status.className, 'danger');
