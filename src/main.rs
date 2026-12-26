@@ -71,6 +71,7 @@ mod checks;
 mod cli;
 mod generation;
 mod gitlab;
+mod goals;
 mod harness;
 mod learning;
 mod mcp;

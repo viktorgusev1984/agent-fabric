@@ -163,7 +163,8 @@ fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
         .context(fail)
 }
 
-pub fn request(config: &V, messages: &V, object: bool) -> Result<String> {
+pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) -> Result<String> {
+    let start = std::time::Instant::now();
     let r = registry()?;
     let id = text(&config["client"])?;
     let c = r.clients.get(id).context("Неизвестный клиент")?;
@@ -253,20 +254,21 @@ pub fn request(config: &V, messages: &V, object: bool) -> Result<String> {
     let mut output = tempfile::tempfile_in(dir.path())?;
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let limit = timeout.min(Duration::from_secs(120));
+    ensure!(start.elapsed() < limit, "Время вызова истекло");
     let mut child = cmd
         .stdin(input)
         .stdout(output.try_clone()?)
         .stderr(Stdio::null())
         .spawn()
         .context("Не удалось запустить клиент")?;
-    let start = std::time::Instant::now();
     const MAX: u64 = 2 * 1024 * 1024;
     loop {
         if let Some(status) = child.try_wait()? {
             ensure!(status.success(), "Клиент завершился с ошибкой");
             break;
         }
-        if start.elapsed() > Duration::from_secs(120) || output.metadata()?.len() > MAX {
+        if start.elapsed() >= limit || output.metadata()?.len() > MAX {
             #[cfg(unix)]
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);

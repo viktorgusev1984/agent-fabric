@@ -309,6 +309,105 @@ el('publish').onclick = () =>
     await openPlan(await api('/' + id));
     return 'Агент ' + name + ' активирован · v' + result.revision;
   });
+type GoalOption = { id: string; note: string };
+type GoalRun = {
+  id: string; agent: string; started: string; status: string; reason: string; deadline: string;
+  spent: { steps: number; model_calls: number; attempts: number };
+  trace: { action: string; options?: GoalOption[]; choice?: string; reason?: string }[];
+  pending?: { token: string; options: GoalOption[]; targets: string[] };
+  result?: unknown; receipts: object;
+};
+
+el('goalTemplate').onclick = () => action(async () => {
+  const agent = current?.active ? current : null;
+  const version = agent?.id ?? (await (await fetch('/api/state')).json()).active;
+  const scope = 'demo', period = '2026-W51';
+  const empty = { source: 'gitlab', period, bot_ids: [], pages: [{cursor: 1, next: null, items: []}] };
+  el('goalSpec').value = pretty({
+    agent: agent?.name ?? 'weekly-report', version, mode: 'auto',
+    ...(el('goalClient').value ? {client: el('goalClient').value} : {}),
+    objective: agent?.plan.purpose ?? 'Подготовить отчёт о слияниях за неделю', scope, period,
+    max_age_seconds: 3600, allowed: ['primary', 'backup'],
+    sources: [
+      { id: 'primary', priority: 1, note: 'Основной источник недоступен' },
+      { id: 'backup', priority: 2, note: 'Проверенная копия', snapshot: {
+        scope, period, complete: true, captured_at: new Date().toISOString(),
+        data: agent ? JSON.parse(el('inputs').value) : empty,
+      } },
+    ],
+    budget: { steps: 32, attempts: 2, seconds: 180, model_calls: 2 },
+    check: { expected: agent ? 'Замените независимым эталоном' :
+      { merged_count: 0, missing_duration_count: 0, avg_hours: null } },
+    targets: ['workspace'],
+  });
+  el('goalSend').checked = false;
+});
+
+const goalLabels: Record<string, string> = {
+  read: 'Чтение входа', reject: 'Вход отклонён', unavailable: 'нет снимка',
+  incomplete: 'неполные данные', freshness: 'неподходящая дата снимка',
+  scope: 'другая область', period: 'другой период', invalid_snapshot: 'ошибка проверки выгрузки',
+  invalid_inputs: 'неверный формат входа', unavailable_or_invalid: 'нет проверенного источника',
+  evaluate: 'Проверка и расчёт метрик', workbook: 'Сборка и проверка Excel',
+  retry_choice: 'Запрошен повтор выбора', missing_response: 'нет проверяемого ответа',
+  choose: 'Запрос выбора у модели', verify: 'Проверка результата', deliver: 'Локальная доставка',
+  gitlab_page: 'Запрос страницы GitLab', waiting: 'Ожидает решения', running: 'Выполняется',
+  succeeded: 'Готово', partial: 'Частичная доставка', stopped: 'Остановлен',
+};
+
+function showGoal(run: GoalRun) {
+  const { steps, attempts, model_calls } = run.spent;
+  el('goalState').textContent = [run.agent, goalLabels[run.status], run.reason,
+    'Шаги ' + steps, 'Попытки ' + attempts, 'Вызовы модели ' + model_calls].join(' · ');
+  el('goalChoices').replaceChildren();
+  el('goalLog').replaceChildren();
+  for (const event of run.trace) {
+    const row = document.createElement('p');
+    row.textContent = event.options ? 'Варианты — ' + event.options.map(o => o.id + ' (' + o.note + ')').join(', ')
+      : event.choice ? 'Выбор — ' + event.choice + ' · ' + event.reason
+      : [goalLabels[event.action] ?? event.action, event.reason && (goalLabels[event.reason] ?? event.reason)]
+          .filter(Boolean).join(' · ');
+    el('goalLog').append(row);
+  }
+  el('goalResult').hidden = false;
+  el('goalResult').textContent = pretty({ id: run.id, result: run.result, receipts: run.receipts });
+  const pending = run.pending;
+  if (run.status !== 'waiting' || !pending) return;
+  el('goalState').textContent += ' · До ' + new Date(run.deadline).toLocaleString()
+    + ' · Доставка — ' + (pending.targets.join(', ') || 'только на экран')
+    + '. Для ответа нужен исходный JSON и прежнее разрешение отправки.';
+  for (const option of [...pending.options, {id: '!stop', note: 'Отказаться'}]) {
+    const button = document.createElement('button');
+    button.textContent = option.id === '!stop' ? option.note : option.id + ' · ' + option.note;
+    button.onclick = () => runGoal({ resume: run.id, token: pending.token, choice: option.id });
+    el('goalChoices').append(button);
+  }
+}
+
+function runGoal(decision = {}) {
+  return action(async () => {
+    const spec = el('goalSpec').value;
+    JSON.parse(spec);
+    const send = !!el('goalSend').checked;
+    el('goalSend').checked = false;
+    // Keep number literals and duplicate keys intact for strict parsing on the server.
+    const options = JSON.stringify({ send, ...decision });
+    showGoal(await api<GoalRun>('/goals', '{"goal":' + spec + ',' + options.slice(1)));
+  });
+}
+el('goalStart').onclick = () => runGoal();
+el('goalHistory').onclick = () => action(async () => {
+  const recent = await api<GoalRun[]>('/goals');
+  el('recentGoals').replaceChildren();
+  for (const run of recent) {
+    const button = document.createElement('button');
+    button.textContent = [run.agent, new Date(run.started).toLocaleString(), goalLabels[run.status]].join(' · ');
+    button.onclick = () => action(async () => showGoal(await api<GoalRun>('/goals/' + run.id)));
+    el('recentGoals').append(button);
+  }
+  if (!recent.length) return 'История пока пуста.';
+});
+
 action(async () => {
   await list();
   const profiles = await api<{ default: string; clients: Provider[] }>('/clients');
@@ -317,6 +416,10 @@ action(async () => {
     option.value = profile.client!;
     option.textContent = option.value + ' · ' + profile.model;
     el('client').append(option);
+    const goalProfile = document.createElement('option');
+    goalProfile.value = option.value;
+    goalProfile.textContent = destination(profile);
+    el('goalClient').append(goalProfile);
   }
   if (!profiles.clients.length) {
     const option = document.createElement('option');

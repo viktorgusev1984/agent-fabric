@@ -140,6 +140,20 @@ enum Command {
         #[arg(long)]
         approve: String,
     },
+    Goal {
+        file: PathBuf,
+        #[arg(long)]
+        send: bool,
+        #[arg(long, requires_all=["choice","token"])]
+        resume: Option<String>,
+        #[arg(long, requires = "resume")]
+        choice: Option<String>,
+        #[arg(long, requires = "resume")]
+        token: Option<String>,
+    },
+    Goals {
+        id: Option<String>,
+    },
     Invoke {
         name: String,
         input: PathBuf,
@@ -319,6 +333,23 @@ pub fn run() -> Result<i32> {
             approve,
             review,
         } => catalog("publish", &id, json!({"approval":approve,"review":review}))?,
+        Goals { id } => goals::history(&f, id.as_deref())?,
+        Goal {
+            file,
+            send,
+            resume,
+            choice,
+            token,
+        } => {
+            let r = goals::start(
+                &f,
+                &json!({"goal":input(file)?,"send":send,"resume":resume,"choice":choice,"token":token}),
+            )?;
+            if r["status"] != "succeeded" {
+                code = 2
+            }
+            r
+        }
         Invoke {
             name,
             input: file,

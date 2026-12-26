@@ -209,7 +209,7 @@ test('MCP stdio exposes limited results, deduplicates events and rejects owner a
     ).result;
   }
   assert.ok(call('initialize', { protocolVersion: '2025-06-18' }).capabilities.tools);
-  assert.equal(call('tools/list').tools.length, 4);
+  assert.equal(call('tools/list').tools.length, 5);
   const args = {
     name: 'start_report',
     arguments: { example: 's3', header: 'Прошло, ч', event_key: 'e' },
@@ -277,6 +277,32 @@ test('local LLM generation, redaction, consent, model pin and render without rec
   assert.equal((await invoke()).result, '{{summary}}\nДата открыта.');
   assert.equal(calls.length, 3);
   assert.deepEqual(JSON.parse(calls[2].body.messages[1].content), { notes: 'Ждём дату' });
+
+  // One shared allowance across the selector and the published model step.
+  const goal = join(dir, 'goal.json');
+  const snapshot = { scope: 'editor', period: 'today', captured_at: new Date().toISOString(),
+    complete: true, data: { title: 'Итоги', notes: 'Нужна дата' } };
+  const writeGoal = (model_calls: number) => writeFileSync(goal, JSON.stringify({
+    agent: 'minutes', version: doc.id, client: 'http', mode: 'auto', objective: 'Use final minutes',
+    scope: snapshot.scope, period: snapshot.period, max_age_seconds: 300, allowed: ['first', 'second'],
+    sources: [{ id: 'first', priority: 1, note: 'final', snapshot },
+      { id: 'second', priority: 1, note: 'draft', snapshot }],
+    budget: { steps: 12, seconds: 60, attempts: 1, model_calls },
+    check: { expected: 'Итоги\nДата открыта.' },
+  }));
+  const decision = JSON.stringify({ choice: 'first', observation: 1, evidence: 'final' });
+  answers.push(decision, decision, 'Дата открыта.');
+  writeGoal(1);
+  await assert.rejects(cli('goal', goal));
+  assert.equal((await cli('goals'))[0].code, 'no_allowed_action');
+  await assert.rejects(cli('goal', goal, '--send'));
+  assert.equal((await cli('goals'))[0].code, 'budget_exhausted');
+  assert.equal(calls.length, 4);
+  writeGoal(2);
+  assert.equal((await cli('goal', goal, '--send')).spent.model_calls, 2);
+  assert.equal(calls.length, 6);
+  assert.doesNotMatch(JSON.stringify(calls[4]), /Нужна дата|Дата открыта/);
+  assert.deepEqual(JSON.parse(calls[5].body.messages[1].content), { notes: 'Нужна дата' });
 });
 
 test('refusals, tool calls and truncated model responses never create drafts', async (t) => {
