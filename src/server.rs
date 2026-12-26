@@ -98,6 +98,13 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
             ));
         }
         #[cfg(web_assets)]
+        ["graph.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/graph.js"),
+            ));
+        }
+        #[cfg(web_assets)]
         ["agents.js"] => {
             return Ok(asset(
                 "text/javascript; charset=utf-8",

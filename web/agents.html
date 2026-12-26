@@ -147,6 +147,7 @@
             <div class="row"><input class="fill" id="searchHistory" placeholder="Проект, профиль или дата" aria-label="Поиск сессий"><button id="loadHistory">Обновить список</button></div>
             <small id="historyCount">Загрузите список. Содержимое открывается только при выборе сессии.</small>
             <div class="choices" id="sessions"></div>
+            <div id="teamGraph" class="stack"></div>
             <div id="turnList" class="choices"></div>
           </section>
         </details>
@@ -170,6 +171,8 @@
       <section id="editor" class="card" hidden>
         <h2 id="title"></h2>
         <p id="description"></p>
+        <div class="graph" id="planGraph" aria-label="Граф выполнения"></div>
+        <p id="nodeInfo"></p>
         <div><h3>Последовательность действий</h3><ol id="steps"></ol></div>
         <details><summary>Инструкции, схема входов и полный план</summary><pre id="plan"></pre></details>
         <div id="inputForm" class="stack"></div>

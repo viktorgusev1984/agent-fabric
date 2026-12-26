@@ -128,5 +128,83 @@ pub fn inspect(id: &str) -> Result<V> {
             json!({"turn":i+1,"label":label})
         })
         .collect::<Vec<_>>();
-    Ok(json!({"count":turns.len(),"turns":snippets}))
+    Ok(json!({"count":turns.len(),"turns":snippets,"team":team(&raw)}))
+}
+
+// A read-only view of native team telemetry. Correlate by response, not
+// adjacency: several workers can be active at the same time.
+fn team(raw: &str) -> Vec<V> {
+    let mut authors = HashMap::new();
+    let mut actions = vec![];
+    let label = |v: &V| {
+        v.as_str()
+            .filter(|s| re!("^[a-zA-Z0-9_.-]{1,64}$").is_match(s) && provider::check(v).is_ok())
+            .map(str::to_owned)
+    };
+    for line in raw.lines().filter(|s| s.contains("ui_telemetry")) {
+        let Ok(row) = parse(line) else { continue };
+        if row["type"] != "system" || row["subtype"] != "ui_telemetry" {
+            continue;
+        }
+        let e = &row["systemPayload"]["uiEvent"];
+        let Some(id) = e["response_id"].as_str() else {
+            continue;
+        };
+        if e["input_token_count"].is_number() || e["subagent_name"].is_string() {
+            authors.insert(
+                id.to_owned(),
+                label(&e["subagent_name"]).unwrap_or_else(|| "leader".into()),
+            );
+        }
+        let Some(tool) = e["function_name"].as_str() else {
+            continue;
+        };
+        let args = &e["function_args"];
+        let target = match tool {
+            "agent" => label(&args["name"]),
+            "send_message" | "request_shutdown" => label(&args["to"]),
+            "task_create" | "task_list" | "task_update" => Some("tasks".into()),
+            "team_create" | "team_delete" => Some("team".into()),
+            _ => continue,
+        };
+        let status = if e["success"] == true {
+            "ok"
+        } else if e["execution_status"] == "cancelled" {
+            "cancelled"
+        } else if e["success"] == false {
+            "error"
+        } else {
+            "unknown"
+        };
+        let task = label(&args["taskId"]).filter(|s| s.bytes().all(|b| b.is_ascii_digit()));
+        let state = args["status"]
+            .as_str()
+            .filter(|s| matches!(*s, "completed" | "in_progress" | "pending"));
+        let who = authors.get(id).map(String::as_str).unwrap_or("unknown");
+        actions.push(
+            json!({"from":who,"to":target,"tool":tool,"status":status,"task":task,"state":state}),
+        );
+        if actions.len() == 500 {
+            break;
+        }
+    }
+    actions
+}
+
+#[test]
+fn team_interleaving_and_private_payloads() {
+    let event = |e: V| {
+        json!({"type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":e}}).to_string()
+    };
+    let raw=[
+        event(json!({"response_id":"a","subagent_name":"worker-a"})),
+        event(json!({"response_id":"b","subagent_name":"worker-b"})),
+        event(json!({"response_id":"a","function_name":"send_message","function_args":{"to":"leader","message":"private"},"success":true})),
+        event(json!({"response_id":"b","function_name":"task_update","function_args":{"taskId":"5"},"success":false})),
+    ].join("\n");
+    let events = team(&raw);
+    assert_eq!(events[0]["from"], "worker-a");
+    assert_eq!(events[1]["from"], "worker-b");
+    assert_eq!(events[1]["status"], "error");
+    assert!(!json!(events).to_string().contains("private"));
 }

@@ -1,4 +1,5 @@
 import type { AgentSummary, Agent, DraftSource, Preview, Provider, Trial, CheckReport } from './types';
+import {graph, interactions, type TeamEvent} from './graph.js';
 const el = (id: string) => document.getElementById(id) as HTMLInputElement;
 const pretty = (data: unknown) => JSON.stringify(data, null, 2);
 const destination = (p: Provider) => (p.client ? p.client + " · " : "") + p.model + ' · ' + p.base;
@@ -50,6 +51,7 @@ function resetSession(){
   selectedSession = '';
   el('chosen').hidden = true;
   el('turnList').replaceChildren();
+  el('teamGraph').replaceChildren();
   forgetPreview();
 }
 function renderHistory(){
@@ -64,8 +66,9 @@ function renderHistory(){
     goalButton(el('sessions'),title,async()=>{
       resetSession();
       el('session').value = el('turns').value = '';
-      const info = await api<{count:number;turns:{turn:number;label:string}[]}>('/history/'+row.id);
+      const info = await api<{count:number;team:TeamEvent[];turns:{turn:number;label:string}[]}>('/history/'+row.id);
       selectedSession = row.id;
+      interactions(el('teamGraph'),info.team);
       el('chosen').hidden = false;
       el('chosenTitle').textContent = title;
       el('turnList').textContent = 'Реплик — '+info.count+'. Нажмите для выбора одной или задайте диапазон выше. Показаны первые '+info.turns.length+'.';
@@ -220,6 +223,11 @@ async function openPlan(doc: Agent) {
   const { plan, active, runtime } = doc;
   el('title').textContent = plan.name + ' · ' + doc.name;
   el('description').textContent = plan.purpose;
+  el('nodeInfo').textContent = 'Выберите узел, чтобы увидеть его зависимости.';
+  graph(el('planGraph'),plan.steps,node=>{
+    const consumers=plan.steps.filter(s=>s.sources.includes(node.id)).map(s=>s.id);
+    el('nodeInfo').textContent=[node.sources.join(' + ')||'Вход',node.id,consumers.join(', ')||'Результат'].join(' → ');
+  });
   el('steps').replaceChildren();
   for (const s of plan.steps) {
     const item = document.createElement('li');
@@ -840,6 +848,10 @@ for (const mode of ['structure','runningMap','pastMap']) {
           context.replaceChildren();
           const runs=data.runs.filter(r=>r.version===v.version && r.agent===v.agent);
           inspectNode({...v,runs:runs.map(r=>({id:r.id,usage:r.usage,status:r.status,spent:r.spent}))});
+          const diagram=document.createElement('div');
+          diagram.className='graph';
+          graph(diagram,v.steps,step=>inspectNode({agent:v.agent,version:v.version,step,consumers:data.consumers[step.op]}));
+          context.append(diagram);
           for(const step of v.steps)goalButton(context,step.sources.join(' + ')+' → '+step.op+' → '+step.id,async()=>{
             inspectNode({agent:v.agent,version:v.version,step,consumers:data.consumers[step.op]});
           });
