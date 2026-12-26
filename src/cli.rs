@@ -364,10 +364,30 @@ fn submit(f: &Factory, p: V, opts: Options, v: i64) -> Result<String> {
         Some(v),
     )
 }
+// Concurrent first launches may race when SQLite switches to WAL. Retry
+// only initialization on SQLITE_BUSY, before dispatching any user command.
+fn open_factory(home: PathBuf) -> Result<Factory> {
+    let start = std::time::Instant::now();
+    for delay in [10, 25, 50, 100, 200] {
+        match Factory::open(home.clone()) {
+            Err(e)
+                if start.elapsed() < Duration::from_secs(1)
+                    && e.downcast_ref::<rusqlite::Error>()
+                        .and_then(|e| e.sqlite_error_code())
+                        == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    Factory::open(home)
+}
+
 pub fn run() -> Result<i32> {
     use Command::*;
     let cli = Cli::parse();
-    let f = Factory::open(cli.home)?;
+    let f = open_factory(cli.home)?;
     let version = || engine::active(&f.db()?);
     let catalog = |action: &str, id: &str, b: V| catalog::handle(&f, action, id, &b);
     let mut code = 0;
