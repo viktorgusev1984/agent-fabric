@@ -44,6 +44,23 @@ test('a pinned native client compares two instructions without changing the depl
   assert.equal(extension.id,base.id);
   const skill=Object.keys(extension.files).find(x=>x.endsWith('/SKILL.md'))!;
   assert.ok(readFileSync(join(path,skill),'utf8').includes(base.id));
+  const fresh=cli('verify',next.id,suite,'--send');
+  assert.equal(fresh.usage.model_calls,2);
+  assert.ok(fresh.usage.active_us>0);
+  assert.deepEqual(cli('factory-map').versions.find((v:any)=>v.version===next.id).tests[0].usage,fresh.usage);
+  t.diagnostic('candidate check tokens '+(fresh.usage.tokens ?? 'unreported'));
+  const release=cli('publish',next.id,'--approve',fresh.approval);
+  assert.equal(cli('agents',next.id).active,true);
+  const old=cli('verify',base.id,suite,'--send');
+  const rollback=cli('rollback',base.id,'--base',String(release.revision),'--approve',old.approval);
+  assert.equal(rollback.revision,release.revision+1);
+  assert.equal(cli('agents',base.id).active,true);
+  assert.equal(cli('agents',next.id).active,false);
+  assert.throws(()=>cli('invoke','decision',file('stale',{notes:'Выпуск одобрен.'}),
+    '--expected',next.id,'--send'));
+  const restored=cli('extension',report.id,'--out',join(home,'restored'));
+  assert.equal(restored.id,base.id);
+  assert.deepEqual(restored.files,extension.files);
   const recipient=process.env.FABRIC_RECEIVING_CLIENT;
   if(recipient){
     assert.notEqual(recipient,client);
