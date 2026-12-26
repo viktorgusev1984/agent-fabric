@@ -316,6 +316,7 @@ type GoalSuggestion = {
   before?: string; base: number; proof?: string; question: string;
 };
 type GoalRun = {
+  trigger?: {trigger: string; event: string; period: string};
   mode?: string; scope?: string; version: number | string; selected?: string; stop_requested?: boolean;
   question?: { id: string; options: GoalOption[] }; suggestions?: GoalSuggestion[];
   policy?: GoalPolicy; current_policy?: GoalPolicy; verified_question?: string;
@@ -461,7 +462,7 @@ function showControl(run: GoalRun) {
 function showGoal(run: GoalRun) {
   showControl(run);
   const { steps, attempts, model_calls } = run.spent;
-  el('goalState').textContent = [run.agent, run.mode, goalLabels[run.status], run.reason,
+  el('goalState').textContent = [run.agent, run.mode, ...(run.trigger ? [run.trigger.trigger, run.trigger.period] : []), goalLabels[run.status], run.reason,
     'Шаги ' + steps, 'Попытки ' + attempts, 'Вызовы модели ' + model_calls].join(' · ');
   el('goalChoices').replaceChildren();
   el('goalLog').replaceChildren();
@@ -490,14 +491,98 @@ function showGoal(run: GoalRun) {
   if (run.status !== 'waiting' || !pending) return;
   el('goalState').textContent += ' · До ' + new Date(run.deadline).toLocaleString()
     + ' · Доставка — ' + (pending.targets.join(', ') || 'только на экран')
-    + '. Для ответа нужен исходный JSON и прежнее разрешение отправки.';
+    + (run.trigger ? '' : '. Для ответа нужен исходный JSON и прежнее разрешение отправки.');
   for (const option of [...pending.options, {id: '!stop', note: 'Отказаться'}]) {
     const button = document.createElement('button');
     button.textContent = option.id === '!stop' ? option.note : 'Только сейчас · ' + option.id + ' · ' + option.note;
-    button.onclick = () => runGoal({ resume: run.id, token: pending.token, choice: option.id });
+    button.onclick = () => run.trigger
+      ? action(async () => showGoal(await api<GoalRun>('/goals/' + run.id + '/answer', {choice: option.id, token: pending.token})))
+      : runGoal({ resume: run.id, token: pending.token, choice: option.id });
     el('goalChoices').append(button);
   }
 }
+
+type Trigger = {
+  id: string; agent: string; paused: boolean; allow_choice: boolean; allow_steps?: string; client?: string;
+  artifact?: {name: string; source: string};
+  schedule?: {timezone: string; time: string; weekday?: number}; next_at?: string;
+};
+type TriggerEvent = {
+  period: string; planned?: string; version?: string; local_date?: string;
+  skip?: string; status: string; run?: string;
+};
+const skipLabels: Record<string, string> = {
+  paused: 'на паузе', cycle: 'повтор агента в цепочке', scope: 'другая область данных',
+  version_changed: 'сменилась версия агента', client_changed: 'изменился профиль CLI',
+  invalid_goal: 'неверный период или цель', superseded: 'есть более поздний запуск',
+  missed: 'время прошло', dst_gap: 'такого местного времени не было',
+};
+async function triggerHistory(id: string) {
+  const {events} = await api<{events: TriggerEvent[]}>('/triggers/' + id);
+  const log = el('triggerEvents');
+  log.replaceChildren();
+  log.textContent = id + (events.length ? ' · Последние события' : ' · Событий пока нет');
+  for (const e of events) {
+    const row = document.createElement('p');
+    row.textContent = [e.skip === 'dst_gap' ? e.local_date : e.planned || e.version, e.period,
+      e.skip ? 'Пропуск — ' + (skipLabels[e.skip] || e.skip) : goalLabels[e.status] || e.status].join(' · ');
+    if (e.run) goalButton(row, 'Открыть запуск', async () => showGoal(await api<GoalRun>('/goals/' + e.run)));
+    log.append(row);
+  }
+}
+
+async function listTriggers() {
+  const list = await api<Trigger[]>('/triggers');
+  const box = el('triggers');
+  box.replaceChildren();
+  box.textContent = list.length ? '' : 'Триггеров пока нет';
+  el('triggerEvents').replaceChildren();
+  for (const item of list) {
+    const row = document.createElement('p');
+    const s = item.schedule;
+    const when = s ? [['Каждый день','Пн','Вт','Ср','Чт','Пт','Сб','Вс'][s.weekday || 0],
+      s.time, s.timezone, '· Следующий слот', item.next_at].join(' ')
+      : item.artifact?.name + ' → ' + item.artifact?.source;
+    row.textContent = [item.id, item.agent, when, item.allow_choice && 'Выбор через ' + item.client,
+      item.allow_steps && 'Шаги модели через ' + item.allow_steps, item.paused ? 'На паузе' : 'Активен'].filter(Boolean).join(' · ');
+    goalButton(row, 'События и пропуски', () => triggerHistory(item.id));
+    goalButton(row, item.paused ? 'Возобновить' : 'Приостановить', async () => {
+      await api('/triggers/' + item.id + (item.paused ? '/resume' : '/pause'), {});
+      await listTriggers();
+      await triggerHistory(item.id);
+    });
+    box.append(row);
+  }
+}
+el('triggerKind').onchange = () => {
+  el('scheduleInputs').hidden = el('triggerKind').value !== 'schedule';
+  el('artifactInputs').hidden = !el('scheduleInputs').hidden;
+};
+el('triggerList').onclick = () => action(listTriggers);
+el('triggerAdd').onclick = () => action(async () => {
+  const raw = el('goalSpec').value;
+  JSON.parse(raw);
+  const id = el('triggerId').value.trim(), weekday = Number(el('triggerDay').value);
+  const config = el('triggerKind').value === 'schedule' ? {schedule: {
+    time: el('triggerTime').value, timezone: el('triggerZone').value.trim(), weekday: weekday || undefined,
+    period: el('triggerPeriod').value, catch_up: el('triggerCatch').value,
+  }} : {artifact: {name: el('artifactName').value.trim(), source: el('artifactSource').value.trim()}};
+  const consent = !!el('triggerChoice').checked;
+  el('triggerChoice').checked = false;
+  const grants = {allow_choice: consent, allow_steps: el('triggerSteps').value.trim() || undefined};
+  el('triggerSteps').value = '';
+  const trigger = '{"goal":' + raw + ',' + JSON.stringify({id, ...config}).slice(1);
+  await api('/triggers', '{"trigger":' + trigger + ',' + JSON.stringify(grants).slice(1));
+  await listTriggers();
+  return 'Создан триггер ' + id;
+});
+el('artifactPublish').onclick = () => action(async () => {
+  const file = el('artifactFile').files?.[0];
+  if (!file) throw new Error('Выберите файл версии');
+  const receipt = await api<{name: string; version: string; events: TriggerEvent[]}>('/artifacts', await file.text());
+  await listTriggers();
+  return [receipt.name, receipt.version, 'Подписок — ' + receipt.events.length].join(' · ');
+});
 
 function runGoal(decision = {}, queue = false) {
   return action(async () => {

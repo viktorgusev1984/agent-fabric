@@ -584,3 +584,162 @@ test('a verified proposal cannot be approved after a new agent release', t=>{
   assert.notEqual(publish(),g.version);
   assert.equal(spawnSync(bin,[...args,'review-goal',w.id,p.id,'approve'],{env}).status,1);
 });
+
+function triggerFixture(t: TestContext) {
+  const {cli, args, file, ...rest} = fixture(t);
+  const input = (value: unknown) => {
+    writeFileSync(file, JSON.stringify(value));
+    return file;
+  };
+  const entry = {id: 'main', priority: 1, note: 'published'};
+  const spec = {id: 'feed', goal: goal(entry), artifact: {name: 'inbox', source: entry.id}};
+  const version = {name: 'inbox', version: 'v1', snapshot: source().snapshot};
+  const drain = () => execFileSync(bin, [...args, 'drain'], {env});
+  const reject = (...opts: string[]) => assert.equal(spawnSync(bin, [...args, ...opts], {env}).status, 1);
+  return {...rest, cli, args, file, input, entry, spec, version, drain, reject};
+}
+
+test('concurrent artifact replay, pauses, scope and output cycles never duplicate a delivery', async t => {
+  const {cli, args, file, input, spec, version, drain, reject} = triggerFixture(t);
+  cli('add-trigger', input(spec));
+  cli('add-trigger', input({...spec, id: 'loop', artifact: {...spec.artifact, name: 'goal:weekly-report'}}));
+  reject('publish-artifact', input({...version, name: 'goal:weekly-report'}));
+  reject('publish-artifact', input({...version, snapshot: {...version.snapshot, complete: false}}));
+  input(version);
+  const publish = async () => JSON.parse((await promisify(execFile)(bin, [...args, 'publish-artifact', file], {env})).stdout);
+  const [a,b] = await Promise.all([publish(), publish()]);
+  assert.deepEqual(a, b);
+  assert.equal(a.events.length, 1);
+  assert.equal(cli('goals').length, 1);
+  assert.equal(cli('triggers', 'loop').events.length, 0);
+  drain();
+  const run = cli('goals', a.events[0].run);
+  assert.equal(run.status, 'succeeded');
+  assert.equal(run.trigger.trigger, 'feed');
+  assert.equal(Object.keys(run.receipts).length, 2);
+  assert.equal(cli('triggers', 'loop').events[0].skip, 'cycle');
+  assert.deepEqual(await publish(), a);
+  const outside = {...version.snapshot, scope: 'different'};
+  reject('publish-artifact', input({...version, snapshot: outside}));
+  const issue = (name: string, snapshot = version.snapshot) =>
+    cli('publish-artifact', input({...version, version: name, snapshot})).events[0];
+  assert.equal(issue('v2', outside).skip, 'scope');
+  assert.equal(issue('bad', {...version.snapshot, period: 'today'}).skip, 'invalid_goal');
+  cli('pause-trigger', 'feed');
+  const skipped = issue('v3');
+  assert.equal(skipped.skip, 'paused');
+  cli('resume-trigger', 'feed');
+  assert.deepEqual(issue('v3'), skipped);
+  assert.ok(issue('v4').run);
+  drain();
+  const log = cli('triggers', 'feed');
+  assert.equal(log.events[0].status, 'succeeded');
+  assert.equal(log.events.length, 5);
+  assert.equal(cli('goals').length, 2);
+  assert.doesNotMatch(JSON.stringify(log), /captured_at|bot_ids|objective/);
+});
+
+test('owner can answer a triggered goal once without resubmitting its private artifact', t => {
+  const {cli, input, entry, spec, version, drain, reject} = triggerFixture(t);
+  cli('add-trigger', input({...spec, goal: {...goal(entry, source('second')), mode: 'ask'}}));
+  const {run} = cli('publish-artifact', input(version)).events[0];
+  drain();
+  const wait = cli('goals', run);
+  assert.equal(wait.status, 'waiting');
+  assert.doesNotMatch(JSON.stringify(wait), /captured_at|bot_ids/);
+  const answer = (token: string) => ['answer-goal', run, '--token', token, '--choice', 'main'];
+  reject(...answer('stale'));
+  assert.equal(cli(...answer(wait.pending.token)).status, 'succeeded');
+  reject(...answer(wait.pending.token));
+  assert.equal(cli('goals').length, 1);
+});
+
+test('resume consumes downtime on pause and a changed profile prevents background admission', t => {
+  const {home, cli, args, input, spec, version, drain, reject} = triggerFixture(t);
+  const start_at = new Date(Date.now() - 3*86400000).toISOString().slice(0,10) + 'T00:00:00Z';
+  const schedule = {time: '00:00', timezone: 'UTC', catch_up: 'latest', period: 'fixed', start_at};
+  const daily = {id: 'daily', goal: goal(source()), schedule};
+  cli('add-trigger', input(daily));
+  cli('pause-trigger', 'daily');
+  cli('resume-trigger', 'daily');
+  drain();
+  const events = cli('triggers', 'daily').events;
+  assert.ok(events.length >= 4 && events.every((e: any) => e.skip === 'paused'));
+  assert.equal(cli('goals').length, 0);
+  reject('add-trigger', input(spec), '--allow-choice');
+  const profile = join(home, 'client.json');
+  const settings = {...env, FABRIC_CLIENTS_FILE: profile};
+  const configure = (model: string) => writeFileSync(profile, JSON.stringify({
+    default: 'local', clients: {local: {kind: 'codex', bin: process.execPath, model}},
+  }));
+  const withClient = (...opts: string[]) => JSON.parse(execFileSync(bin, [...args, ...opts], {encoding: 'utf8', env: settings}));
+  configure('first');
+  withClient('add-trigger', input({...spec, goal: {...spec.goal, client: 'local'}}), '--allow-choice');
+  configure('second');
+  assert.equal(withClient('publish-artifact', input(version)).events[0].skip, 'client_changed');
+  assert.equal(cli('goals').length, 0);
+});
+
+test('a trigger skips a changed agent version while a queued run keeps its approved release', t => {
+  const {cli, input, spec, version, drain, reject} = triggerFixture(t);
+  const publish = () => {
+    const {id} = cli('generate','urgent','examples/agents/tickets-session.json','--response','examples/agents/tickets-plan.json');
+    const {approval} = cli('verify', id, 'examples/agents/tickets-checks.json');
+    cli('publish', id, '--approve', approval);
+    return id;
+  };
+  const first = publish();
+  const trigger = {...spec, goal: {...spec.goal, agent: 'urgent', version: first, check: {fields: {total: 'number'}}}};
+  cli('add-trigger', input(trigger));
+  const artifact = {...version, snapshot: {...version.snapshot, data: example('agents/tickets-input'), period: 'shift'}};
+  const {run} = cli('publish-artifact', input(artifact)).events[0];
+  assert.notEqual(publish(), first);
+  reject('add-trigger', input({...trigger, id: 'stale'}));
+  assert.equal(cli('publish-artifact', input({...artifact, version: 'v2'})).events[0].skip, 'version_changed');
+  drain();
+  assert.equal(cli('goals', run).version, first);
+  assert.equal(cli('goals', run).status, 'succeeded');
+  assert.equal(cli('goals').length, 1);
+});
+
+test('only a fully delivered result starts a downstream agent and a return edge is skipped', t => {
+  const {home, cli, input, spec, drain, run} = triggerFixture(t);
+  const generate = (name: string, plan: unknown) =>
+    cli('generate', name, 'examples/agents/tickets-session.json', '--response', input(plan)).id;
+  const urgent = generate('urgent', example('agents/tickets-plan'));
+  const {approval} = cli('verify', urgent, 'examples/agents/tickets-checks.json');
+  cli('publish', urgent, '--approve', approval);
+  const result = {total: 3, by_team: {North: 2, South: 1}};
+  const summary = generate('summary', {
+    name: 'Summary', purpose: 'Forward the verified totals',
+    inputs: [{name: 'total', type: 'number', description: 'Count'}, {name: 'by_team', type: 'object', description: 'Teams'}],
+    steps: [{id: 'result', op: 'bundle', sources: ['total', 'by_team'], evidence: [1, 2]}],
+    output: 'result', example: {total: 0, by_team: {}},
+  });
+  const cases = [result, {total: 1, by_team: {East: 1}}].map(inputs => ({inputs, expected: inputs}));
+  cli('publish', summary, '--approve', cli('verify', summary, input({cases})).approval);
+  const check = {expected: result};
+  for (const [agent, version, upstream] of [['summary', summary, 'urgent'], ['urgent', urgent, 'summary']]) {
+    cli('add-trigger', input({id: agent, goal: {...spec.goal, agent, version, check},
+      artifact: {...spec.artifact, name: 'goal:' + upstream}}));
+  }
+  const task = {...goal(source('first', 1, example('agents/tickets-input'))), agent: 'urgent', version: urgent, check};
+  const queued = run(task, 0, '--queue');
+  const path = join(home, 'goals', queued.id, 'archive');
+  mkdirSync(join(home, 'goals', queued.id), {recursive: true});
+  writeFileSync(path, 'blocked');
+  drain();
+  assert.equal(cli('goals', queued.id).code, 'delivery_unconfirmed');
+  assert.deepEqual(cli('triggers', 'summary').events, []);
+  rmSync(path);
+  cli('recover-goal', queued.id);
+  drain();
+  const downstream = cli('triggers', 'summary').events;
+  assert.equal(downstream.length, 1);
+  assert.equal(downstream[0].version, queued.id);
+  assert.equal(downstream[0].status, 'succeeded');
+  const cycle = cli('triggers', 'urgent').events[0];
+  assert.deepEqual(cycle.chain, ['urgent', 'summary']);
+  assert.equal(cycle.skip, 'cycle');
+  assert.equal(cli('goals').length, 2);
+});

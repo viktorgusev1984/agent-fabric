@@ -25,22 +25,30 @@ fn lookup(f: &Factory, id: &str) -> Result<V> {
     Ok(registry.get(id).context("Неизвестный источник")?.clone())
 }
 
-fn binding(f: &Factory, g: &Goal, id: &str) -> Result<(String, Connector)> {
+fn binding(f: &Factory, g: &Goal, id: &str, trigger: &V) -> Result<(String, Connector)> {
     let raw = lookup(f, id)?;
     let b: Binding = serde_json::from_value(raw.clone())?;
+    let rolling = b.period == "previous_week"
+        && matches!(b.connector, Connector::Gitlab { .. })
+        && trigger["kind"] == "schedule"
+        && trigger["period_mode"] == "previous_week"
+        && trigger["period"] == g.period;
     ensure!(
-        g.agent == b.agent && g.version == b.version && g.scope == b.scope && g.period == b.period,
+        g.agent == b.agent
+            && g.version == b.version
+            && g.scope == b.scope
+            && (g.period == b.period || rolling),
         "Привязка вне области цели"
     );
     Ok((hash(&raw), b.connector))
 }
 
-pub(super) fn pins(f: &Factory, g: &Goal) -> V {
+pub(super) fn pins(f: &Factory, g: &Goal, trigger: &V) -> V {
     let mut pins = json!({});
     for s in &g.sources {
         if s.registered
             && g.allowed.contains(&s.id)
-            && let Ok((pin, _)) = binding(f, g, &s.id)
+            && let Ok((pin, _)) = binding(f, g, &s.id, trigger)
         {
             pins[&s.id] = json!(pin);
         }
@@ -51,12 +59,13 @@ pub(super) fn pins(f: &Factory, g: &Goal) -> V {
 impl Run<'_> {
     pub(super) fn authorized(&self, s: &Source) -> bool {
         !s.registered
-            || binding(self.f, self.g, &s.id).is_ok_and(|(pin, _)| self.d["bindings"][&s.id] == pin)
+            || binding(self.f, self.g, &s.id, &self.d["trigger"])
+                .is_ok_and(|(pin, _)| self.d["bindings"][&s.id] == pin)
     }
     pub(super) fn fetch(&mut self, source: &Source) -> Result<Snapshot> {
         let id = &source.id;
         let g = self.g;
-        let Ok((pin, connector)) = binding(self.f, g, id) else {
+        let Ok((pin, connector)) = binding(self.f, g, id, &self.d["trigger"]) else {
             return Err(self.fail("no_allowed_action", "Привязка источника отозвана"));
         };
         if self.d["bindings"][id] != pin {
