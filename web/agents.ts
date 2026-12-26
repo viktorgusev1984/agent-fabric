@@ -310,7 +310,15 @@ el('publish').onclick = () =>
     return 'Агент ' + name + ' активирован · v' + result.revision;
   });
 type GoalOption = { id: string; note: string };
+type GoalPolicy = { revision: number; choice?: string; proposal?: string; action?: string; run?: string };
+type GoalSuggestion = {
+  id: string; kind: 'once' | 'always'; choice: string; by: string; status: string;
+  before?: string; base: number; proof?: string; question: string;
+};
 type GoalRun = {
+  mode?: string; scope?: string; version: number | string; selected?: string; stop_requested?: boolean;
+  question?: { id: string; options: GoalOption[] }; suggestions?: GoalSuggestion[];
+  policy?: GoalPolicy; current_policy?: GoalPolicy; verified_question?: string;
   code: string;
   id: string; agent: string; started: string; status: string; reason: string; deadline: string;
   spent: { steps: number; model_calls: number; attempts: number };
@@ -354,16 +362,106 @@ const goalLabels: Record<string, string> = {
   retry_choice: 'Запрошен повтор выбора', missing_response: 'нет проверяемого ответа',
   choose: 'Запрос выбора у модели', verify: 'Проверка результата', deliver: 'Локальная доставка',
   gitlab_page: 'Запрос страницы GitLab', waiting: 'Ожидает решения', running: 'Выполняется',
-  queued: 'В очереди', paused: 'Нужно подтверждение', dequeue: 'Получено из очереди',
+  cancel: 'Остановка по запросу', queued: 'В очереди', paused: 'Нужно подтверждение', dequeue: 'Получено из очереди',
   recover: 'Продолжение с контрольной точки', reconcile: 'Сверка доставки',
   retry_delivery: 'Повтор неподтверждённой доставки', confirmed_existing: 'Найден и проверен ранее записанный файл',
   confirmed: 'Доставка подтверждена', unconfirmed: 'Доставка не подтверждена',
   succeeded: 'Готово', partial: 'Доставка не завершена', stopped: 'Остановлен',
 };
 
+function goalButton(parent: HTMLElement, label: string, work: () => Promise<void>) {
+  const button = document.createElement('button');
+  button.textContent = label;
+  button.onclick = () => action(work);
+  parent.append(button);
+}
+
+function showControl(run: GoalRun) {
+  const bar = el('goalControl'), rules = el('goalRules');
+  bar.replaceChildren();
+  rules.replaceChildren();
+  const path = '/goals/' + run.id;
+  const refresh = async () => showGoal(await api<GoalRun>(path));
+  const line = (value: string) => {
+    const p = document.createElement('p');
+    p.textContent = value;
+    rules.append(p);
+  };
+  if (['queued','running','paused','waiting'].includes(run.status) || run.code === 'delivery_unconfirmed') {
+    goalButton(bar, 'Обновить состояние', refresh);
+    if (run.stop_requested) {
+      line('Остановка запрошена. Исполнитель завершит начатое действие.');
+      return;
+    }
+    goalButton(bar, 'Остановить запуск', async () => showGoal(await api<GoalRun>(path + '/stop', {})));
+  }
+  const policy = run.current_policy ?? run.policy;
+  if (policy?.revision) {
+    line('Правило для новых запусков · v' + policy.revision + ' · ' + (policy.choice || 'без предпочтения'));
+    if (policy.run && policy.run !== run.id) {
+      goalButton(rules, 'Открыть решение о правиле', async () => showGoal(await api<GoalRun>('/goals/' + policy.run)));
+    }
+  }
+  const q = run.question;
+  if (!q) return;
+  const items = run.suggestions || [];
+  if (['waiting','succeeded'].includes(run.status) || run.code === 'no_allowed_action') {
+    line('Правило на будущее · ' + run.scope + ' · версия агента ' + run.version);
+    line('При таком же выборе источников правило сработает до обращения к модели. Предложение само по себе не запускает действие.');
+    const buttons = document.createElement('div');
+    buttons.className = 'row';
+    for (const option of q.options) {
+      if (items.some(p => p.kind === 'always' && p.question === q.id && p.choice === option.id)) continue;
+      goalButton(buttons, 'Предложить всегда выбирать ' + option.id, async () => {
+        await api(path + '/suggest', {question: q.id, choice: option.id, kind: 'always'});
+        await refresh();
+      });
+    }
+    rules.append(buttons);
+  }
+  const states: Record<string,string> = { proposed: 'предложено', approved: 'принято', rejected: 'отклонено',
+    closed: 'вопрос закрыт', accepted: 'подтверждено', declined: 'отклонено', rolled_back: 'отменено' };
+  for (const p of items) {
+    const who = p.by === 'mcp' ? 'Клиент' : 'Владелец';
+    const state = states[p.status] ?? p.status;
+    if (p.kind === 'once') {
+      line(who + ' · разовый выбор ' + p.choice + ' · ' + state);
+      continue;
+    }
+    line(who + ' · v' + p.base + ' · ' + (p.before || 'без предпочтения') + ' → ' + p.choice + ' · ' + state);
+    const buttons = document.createElement('div');
+    buttons.className = 'row';
+    const review = (operation: string, proof?: string) => async () =>
+      showGoal(await api<GoalRun>(path + '/review', {proposal: p.id, action: operation, proof}));
+    if (p.status === 'proposed' && !['running','queued','partial','paused'].includes(run.status)) {
+      if (p.base !== policy?.revision) {
+        line('Правило изменилось. Нужен новый запуск для сравнения.');
+      } else if (run.status === 'succeeded' && run.selected === p.choice && run.verified_question === p.question) {
+        line('Проверка пройдена в этом запуске. Все обязательные доставки подтверждены.');
+        goalButton(buttons, 'Принять для будущих запусков', review('approve'));
+      } else {
+        const input = document.createElement('input');
+        input.placeholder = 'ID успешного запуска с этим выбором';
+        input.setAttribute('aria-label', input.placeholder);
+        buttons.append(input);
+        goalButton(buttons, 'Проверить запуск и принять правило', async () => {
+          if (!input.value.trim()) throw new Error('Для принятия нужен ID успешного запуска.');
+          await review('approve', input.value.trim())();
+        });
+      }
+      goalButton(buttons, 'Отклонить', review('reject'));
+    }
+    if (p.proof) line('Подтверждающий запуск · ' + p.proof);
+    if (p.status === 'approved' && policy?.proposal === p.id && policy.action === 'approve')
+      goalButton(buttons, 'Вернуть предыдущее правило', review('rollback'));
+    rules.append(buttons);
+  }
+}
+
 function showGoal(run: GoalRun) {
+  showControl(run);
   const { steps, attempts, model_calls } = run.spent;
-  el('goalState').textContent = [run.agent, goalLabels[run.status], run.reason,
+  el('goalState').textContent = [run.agent, run.mode, goalLabels[run.status], run.reason,
     'Шаги ' + steps, 'Попытки ' + attempts, 'Вызовы модели ' + model_calls].join(' · ');
   el('goalChoices').replaceChildren();
   el('goalLog').replaceChildren();
@@ -378,10 +476,7 @@ function showGoal(run: GoalRun) {
   el('goalResult').hidden = false;
   el('goalResult').textContent = pretty({ id: run.id, result: run.result, receipts: run.receipts });
   if (['queued', 'running', 'paused'].includes(run.status) || run.code === 'delivery_unconfirmed') {
-    const refresh = document.createElement('button');
-    refresh.textContent = 'Обновить состояние';
-    refresh.onclick = () => action(async () => showGoal(await api<GoalRun>('/goals/' + run.id)));
-    el('goalChoices').append(refresh);
+    if (run.stop_requested) return;
     if (run.status === 'paused' || run.code === 'delivery_unconfirmed') {
       const recover = document.createElement('button');
       recover.textContent = run.status === 'paused' ? 'Подтвердить передачу модели и продолжить' : 'Сверить и завершить доставку';
@@ -398,7 +493,7 @@ function showGoal(run: GoalRun) {
     + '. Для ответа нужен исходный JSON и прежнее разрешение отправки.';
   for (const option of [...pending.options, {id: '!stop', note: 'Отказаться'}]) {
     const button = document.createElement('button');
-    button.textContent = option.id === '!stop' ? option.note : option.id + ' · ' + option.note;
+    button.textContent = option.id === '!stop' ? option.note : 'Только сейчас · ' + option.id + ' · ' + option.note;
     button.onclick = () => runGoal({ resume: run.id, token: pending.token, choice: option.id });
     el('goalChoices').append(button);
   }

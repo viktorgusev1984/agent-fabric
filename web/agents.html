@@ -28,7 +28,9 @@
     #comparisons pre {margin:6px 0 12px}
     #goals {grid-column:1/-1}
     #goals section {display:grid; gap:12px; min-width:0}
-    #goalChoices, #recentGoals {display:flex; flex-wrap:wrap; gap:8px}
+    #goalControl, #goalChoices, #recentGoals {display:flex; flex-wrap:wrap; gap:8px}
+    #goalRules {display:grid; gap:10px; overflow-wrap:anywhere}
+    #goalRules p {margin:0}
     #goalLog {max-height:300px; overflow:auto}
     #steps {padding-left:22px}
     #steps li {padding:6px}
@@ -63,7 +65,9 @@
             <small>Повторите запрос с тем же ключом, чтобы найти прежний запуск. Без ключа каждый запуск новый. Данные для продолжения временно сохраняются в локальной базе.</small>
             <div class="row"><button id="goalStart" class="primary">Выполнить цель</button><button id="goalQueue">В очередь</button></div>
             <strong id="goalState" role="status"></strong>
+            <div id="goalControl"></div>
             <div id="goalLog"></div><div id="goalChoices"></div>
+            <div id="goalRules"></div>
             <pre id="goalResult" hidden></pre>
           </section>
         </details>

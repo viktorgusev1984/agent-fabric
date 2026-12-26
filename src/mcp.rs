@@ -1,7 +1,24 @@
 //! JSON-RPC over stdio. The owner approves changes through the local UI or CLI.
 use super::*;
 use std::io::BufRead;
-fn tools() -> V {
+#[derive(Clone, Copy, Default)]
+struct Access<'a> {
+    goal: Option<&'a str>,
+    allow_stop: bool,
+}
+fn tools(access: Access<'_>) -> V {
+    if access.goal.is_some() {
+        let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+        let mut tools = json!([
+            {"name":"goal_status","description":"Read the assigned run, deadline, allowed source IDs and current question. No arguments.","inputSchema":empty},
+            {"name":"goal_suggest","description":"Suggest one of the source IDs for this question. once is a recommendation for this decision; always drafts a future rule. Neither authorizes or runs anything.","inputSchema":{
+                "type":"object","additionalProperties":false,"properties":{"question":{"type":"string"},"choice":{"type":"string"},"kind":{"type":"string","enum":["once","always"]}},"required":["question","choice","kind"]}}
+        ]);
+        if access.allow_stop {
+            tools.as_array_mut().unwrap().push(json!({"name":"goal_stop","description":"Stop the assigned run at its next action boundary. Only when explicitly requested.","inputSchema":empty}));
+        }
+        return tools;
+    }
     let mut start = server::submission();
     let properties = start["properties"].as_object_mut().unwrap();
     properties.remove("base");
@@ -19,11 +36,12 @@ pub(crate) fn report_status(f: &Factory, id: &str) -> Result<V> {
     call(
         f,
         &json!({"name":"report_status","arguments":{"run_id":id}}),
+        Access::default(),
     )
 }
-fn call(f: &Factory, p: &V) -> Result<V> {
+fn call(f: &Factory, p: &V, access: Access<'_>) -> Result<V> {
     let name = text(&p["name"])?;
-    let spec = tools();
+    let spec = tools(access);
     let tool = list(&spec)?
         .iter()
         .find(|t| t["name"] == name)
@@ -31,6 +49,35 @@ fn call(f: &Factory, p: &V) -> Result<V> {
     let empty = json!({});
     let b = p.get("arguments").unwrap_or(&empty);
     server::validate(b, &tool["inputSchema"])?;
+    if let Some(id) = access.goal {
+        // Do not forward source descriptions, the token or the goal body.
+        let d = match name {
+            "goal_status" => goals::history(f, Some(id))?,
+            "goal_stop" => goals::stop(f, id, "mcp")?,
+            "goal_suggest" => return goals::suggest(f, id, b, "mcp"),
+            _ => bail!("Недоступно для этой цели"),
+        };
+        let mut status = fields(
+            &d,
+            &[
+                "id",
+                "status",
+                "code",
+                "agent",
+                "version",
+                "mode",
+                "spent",
+                "deadline",
+                "targets",
+                "stop_requested",
+            ],
+        );
+        if let Some(options) = d["question"]["options"].as_array() {
+            status["question"] = d["question"]["id"].clone();
+            status["choices"] = json!(options.iter().map(|o| &o["id"]).collect::<Vec<_>>());
+        }
+        return Ok(status);
+    }
     let r = match name {
         "agent_status" => {
             let state = f.state()?;
@@ -91,7 +138,7 @@ fn call(f: &Factory, p: &V) -> Result<V> {
 fn error(id: &V, code: i32, message: &str) -> V {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
-fn reply(f: &Factory, r: &V) -> Option<V> {
+fn reply(f: &Factory, r: &V, access: Access<'_>) -> Option<V> {
     let id = &r["id"];
     if r["jsonrpc"] != "2.0" || !r["method"].is_string() {
         return Some(error(id, -32600, "Invalid request"));
@@ -108,8 +155,8 @@ fn reply(f: &Factory, r: &V) -> Option<V> {
             json!({"protocolVersion":v,"capabilities":{"tools":{}},"serverInfo":{"name":"Agent Fabric","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":tools()}),
-        "tools/call" => match call(f, p) {
+        "tools/list" => json!({"tools":tools(access)}),
+        "tools/call" => match call(f, p, access) {
             Ok(v) => {
                 json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
             }
@@ -119,7 +166,8 @@ fn reply(f: &Factory, r: &V) -> Option<V> {
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub fn serve(f: &Factory) -> Result<()> {
+pub fn serve(f: &Factory, goal: Option<&str>, allow_stop: bool) -> Result<()> {
+    let access = Access { goal, allow_stop };
     let mut stream = std::io::stdin().lock();
     let mut line = Vec::new();
     loop {
@@ -133,7 +181,7 @@ pub fn serve(f: &Factory) -> Result<()> {
         }
         ensure!(line.len() <= LIMIT + 2048, "Слишком большой запрос");
         let response = match parse(std::str::from_utf8(&line)?) {
-            Ok(r) => reply(f, &r),
+            Ok(r) => reply(f, &r, access),
             Err(_) => Some(error(&V::Null, -32700, "Parse error")),
         };
         if let Some(v) = response {

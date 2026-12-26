@@ -46,3 +46,13 @@ CREATE TABLE IF NOT EXISTS goal_work (
   PRIMARY KEY(run_id, kind)
 );
 CREATE INDEX IF NOT EXISTS goal_status ON goal_runs(status);
+
+-- Control requests are separate from the executor's in-memory run document.
+CREATE TABLE IF NOT EXISTS goal_stops (
+  run_id TEXT PRIMARY KEY, requested TEXT NOT NULL, actor TEXT NOT NULL
+);
+-- Append-only history. The largest revision for a context governs new runs.
+CREATE TABLE IF NOT EXISTS goal_rules (
+  context TEXT NOT NULL, revision INTEGER NOT NULL, doc BLOB NOT NULL,
+  PRIMARY KEY(context, revision)
+);

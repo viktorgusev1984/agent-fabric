@@ -206,3 +206,31 @@ fn resume_generated_plan_after_first_completed_step() -> Result<()> {
     assert_eq!(work(&f), 0);
     Ok(())
 }
+
+#[test]
+fn pending_stop_survives_worker_exit_and_preserves_partial_delivery() {
+    for point in ["written", "receipt"] {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Factory::open(dir.path().into()).unwrap();
+        let before = crash(&f, &json!({"goal":goal()}), point);
+        let id = before["id"].as_str().unwrap();
+        let path = f.root.join("goals").join(id);
+        let first = path.join("workspace/report.xlsx");
+        let inode = first.metadata().unwrap().ino();
+        let guard = recovery::lock(&f, id).unwrap().unwrap();
+        assert_eq!(stop(&f, id, "owner").unwrap()["stop_requested"], true);
+        assert!(!tick(&f).unwrap());
+        drop(guard);
+        assert!(tick(&f).unwrap());
+        assert!(!tick(&f).unwrap());
+        assert!(recover(&f, id, false).is_err());
+        let after = history(&f, Some(id)).unwrap();
+        assert_eq!(after["code"], "cancelled");
+        assert_eq!(after["status"], "partial");
+        assert_eq!(after["receipts"], before["receipts"]);
+        assert_eq!(after["effects"], before["effects"]);
+        assert_eq!(first.metadata().unwrap().ino(), inode);
+        assert!(!path.join("archive/report.xlsx").exists());
+        assert_eq!(work(&f), 0);
+    }
+}
