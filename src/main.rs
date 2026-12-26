@@ -62,6 +62,7 @@ fn fields(v: &V, keys: &[&str]) -> V {
 mod strict;
 use strict::parse;
 mod engine;
+mod exchange;
 mod pipeline;
 mod releases;
 mod workbook;
@@ -73,8 +74,10 @@ mod generation;
 mod gitlab;
 mod goals;
 mod harness;
+mod lab;
 mod learning;
 mod mcp;
+mod overview;
 mod package;
 mod patterns;
 mod plan;

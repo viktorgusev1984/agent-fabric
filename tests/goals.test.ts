@@ -4,7 +4,7 @@ import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -176,7 +176,7 @@ test('model sees only the authorized tier and cannot invent observations, tools 
     let raw = '';
     for await (const chunk of req) raw += chunk;
     seen.push(JSON.parse(raw));
-    res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(responses.shift() ?? output) } }] }));
+    res.end(JSON.stringify({ usage:{total_tokens:87,cost_micros:13}, choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(responses.shift() ?? output) } }] }));
   }).listen(0,'127.0.0.1');
   t.after(() => server.close());
   await once(server, 'listening');
@@ -220,6 +220,8 @@ test('model sees only the authorized tier and cannot invent observations, tools 
   responses.push('malformed', valid);
   const recovered = await send(retry, 0);
   assert.equal(recovered.spent.model_calls, 2);
+  assert.equal(recovered.usage.tokens,174);
+  assert.equal(recovered.usage.cost_micros,26);
   assert.deepEqual(recovered.tried, ['second']);
   assert.equal(recovered.trace.filter((e: any) => e.action === 'retry_choice').length, 1);
   responses.push({ ...valid, choice: 'private' });
@@ -742,4 +744,276 @@ test('only a fully delivered result starts a downstream agent and a return edge 
   assert.deepEqual(cycle.chain, ['urgent', 'summary']);
   assert.equal(cycle.skip, 'cycle');
   assert.equal(cli('goals').length, 2);
+});
+
+test('equivalent GitLab and manifest rows produce the same worksheet and formats; equal totals alone are insufficient', t => {
+  const {home, run,cli} = fixture(t);
+  const primary = source('group', 1, example('gitlab'));
+  const backup = source('backup', 2, example('s3'));
+  const g = goal(primary, backup);
+  const expected = {avg_hours:6, merged_count:3, missing_duration_count:1};
+  const first = run({...g, check:{expected}});
+  assert.equal(first.report.format, 'gitlab');
+  assert.match(first.report.rows_hash, /^[a-f0-9]{64}$/);
+  const check = {expected, rows_hash:first.report.rows_hash};
+  primary.snapshot.data.pages[0].items[1].iid = 99;
+  const changed = run({...g, check:{expected}});
+  assert.deepEqual(changed.result, expected);
+  assert.notEqual(changed.report.rows_hash, check.rows_hash);
+  const second = run({...g,check});
+  assert.equal(second.trace.find((v:any) => v.action === 'reject').reason,'rows_mismatch');
+  assert.equal(second.report.format, 's3');
+  assert.deepEqual(cli('goals',second.id).report.metrics,expected);
+  assert.equal(second.report.rows_hash,check.rows_hash);
+  assert.notEqual(first.input_hash, second.input_hash);
+  for (const entry of ['xl/worksheets/sheet1.xml','xl/sharedStrings.xml','xl/styles.xml']) {
+    const extract = (r:any) => execFileSync('unzip',['-p',join(home,r.receipts.workspace.path),entry]);
+    assert.deepEqual(extract(first),extract(second));
+  }
+  assert.deepEqual(run({...g,allowed:['group'],check},2).receipts,{});
+  run({...g, check:{...check,rows_hash:'oops'}},1);
+});
+
+test('two blocked destinations retry independently and cannot be redirected', t => {
+  const {home,cli,args,run} = fixture(t);
+  const g = {...goal(source()),targets:['team','archive','workspace']};
+  const path = realpathSync(mkdtempSync(join(home,'team-')));
+  const config = join(home,'goal-targets.json');
+  const bind = (root:string) => writeFileSync(config,JSON.stringify({team:{path:root,scope,agent:g.agent,version:1}}));
+  run(g,1);
+  bind(path);
+  const q = run(g,0,'--queue');
+  const block = (base:string,id:string) => {
+    const dir=join(base,'goals',q.id);
+    mkdirSync(dir,{recursive:true});
+    const p=join(dir,id);
+    writeFileSync(p,'occupied');
+    return p;
+  };
+  const team=block(path,'team'),archive=block(home,'archive');
+  execFileSync(bin,[...args,'drain'],{env});
+  const get=()=>cli('goals',q.id);
+  const before=get();
+  assert.ok(before.receipts.workspace);
+  assert.equal(before.deliveries.team.status,'unconfirmed');
+  assert.equal(JSON.stringify(before).includes(path),false);
+  rmSync(team); rmSync(archive);
+  const retry=(id:string)=>spawnSync(bin,[...args,'recover-goal',q.id,'--target',id],{env}).status;
+  assert.equal(retry('workspace'),1);
+  bind(realpathSync(home));
+  assert.equal(retry('team'),2);
+  assert.ok(!existsSync(join(home,'goals',q.id,'team')));
+  bind(path);
+  assert.equal(retry('team'),2);
+  assert.ok(!existsSync(archive));
+  assert.equal(get().deliveries.archive.attempts.length,1);
+  assert.equal(retry('archive'),0);
+  const after=get();
+  assert.equal(after.status,'succeeded');
+  assert.deepEqual(after.deliveries.team.attempts.map((a:any)=>a.outcome),['unconfirmed','unconfirmed','confirmed']);
+  assert.deepEqual(after.deliveries.workspace,before.deliveries.workspace);
+  assert.equal(sha(readFileSync(join(path,after.receipts.team.path))),before.output_hash);
+  const next=run(g,0,'--queue');
+  rmSync(config);
+  execFileSync(bin,[...args,'drain'],{env});
+  assert.equal(cli('goals',next.id).spent.steps,0);
+});
+
+test('factory map links artifact origin to pinned transformations and measured work',t=>{
+  const {run,cli}=fixture(t);
+  const a=run(goal(source()));
+  const m=cli('factory-map',a.output_hash);
+  assert.equal(m.runs.length,1);
+  assert.equal(m.runs[0].input_hash,a.input_hash);
+  assert.ok(m.runs[0].usage.active_us>0);
+  assert.equal(m.runs[0].usage.tokens,null);
+  assert.ok(m.versions[0].steps.some((s:any)=>s.op==='xlsx'));
+  assert.ok(m.runs[0].path.some((e:any)=>e.choice==='first'));
+  assert.equal(cli('factory-map','missing').runs.length,0);
+  assert.doesNotMatch(JSON.stringify(m),/bot_ids|captured_at|copy first/);
+});
+
+function publishedTickets(t:TestContext){
+  const f=fixture(t);
+  const {id}=f.cli('generate','urgent','examples/agents/tickets-session.json','--response','examples/agents/tickets-plan.json');
+  f.cli('publish',id,'--approve',f.cli('verify',id,'examples/agents/tickets-checks.json').approval);
+  const store=(v:unknown)=>{writeFileSync(f.file,JSON.stringify(v));return f.file;};
+  const rejects=(...args:string[])=>assert.equal(spawnSync(bin,[...f.args,...args],{env}).status,1);
+  return {...f,id,store,rejects};
+}
+test('device can take only one step, unrelated branches finish, stale and revoked returns fail',t=>{
+  const {home,cli,args,id,run,store,rejects}=publishedTickets(t);
+  const grant={agent:'urgent',version:id,scope,step:'by_team',transfer:true};
+  const path=join(home,'goal-devices.json');
+  const g={...goal(source('first',1,example('agents/tickets-input'))),agent:'urgent',version:id,
+    handoff:{device:'desk',step:'by_team'},check:{expected:{by_team:{North:2,South:1},total:3}}};
+  run(g,1);
+  writeFileSync(path,JSON.stringify({desk:grant}));
+  const waiting=run(g,2);
+  assert.equal(waiting.status,'waiting_device');
+  assert.ok(waiting.checkpoint['step:total']);
+  assert.ok(!waiting.checkpoint['step:summary']);
+  rejects('lease-step',waiting.id,'elsewhere');
+  const work=()=>cli('work-step',store(cli('lease-step',waiting.id,'desk')),'desk');
+  const invalid=cli('lease-step',waiting.id,'desk');
+  invalid.step={...invalid.step,op:'render',template:'{{missing}}'};
+  rejects('work-step',store(invalid),'desk');
+  const deny=join(home,'goal-deny.json');
+  writeFileSync(deny,'["source:first"]');
+  rejects('lease-step',waiting.id,'desk');
+  rmSync(deny);
+  const first=work(),second=work();
+  assert.ok(!JSON.stringify(cli('goals',waiting.id)).includes(first.token));
+  rejects('return-step',store(first));
+  rmSync(path);
+  rejects('return-step',store(second));
+  writeFileSync(path,JSON.stringify({desk:grant}));
+  rejects('return-step',store({...second,result:{}}));
+  cli('return-step',store(second));
+  rejects('return-step',store(second));
+  execFileSync(bin,[...args,'drain'],{env});
+  assert.equal(cli('goals',waiting.id).status,'succeeded');
+  const next=run({...g,check:{expected:{...g.check.expected,by_team:{A:3}}}},2);
+  const correction=cli('work-step',store(cli('lease-step',next.id,'desk')),'desk');
+  cli('return-step',store({...correction,result:{A:3}}),'--corrected');
+  assert.equal(cli('recover-goal',next.id).result.by_team.A,3);
+});
+
+test('a pinned plan travels to just one other factory without context, examples or approvals',t=>{
+  const a=publishedTickets(t), b=fixture(t), c=fixture(t);
+  const peer=b.cli('factory-id').id;
+  const packet=a.cli('share-plan',a.id,'--to',peer);
+  assert.doesNotMatch(JSON.stringify(packet),/Alpha|Beta|example|generator|runtime|approval|session/);
+  const file=a.store(packet);
+  const sample=join(b.home,'example.json');
+  writeFileSync(sample,JSON.stringify(example('agents/tickets-plan').example));
+  const cmd=['receive-plan',file,sample,'--sha256',packet.sha256];
+  assert.equal(spawnSync(bin,[...c.args,...cmd],{env}).status,1);
+  a.store({...packet,package:{...packet.package,name:'foreign'}});
+  assert.equal(spawnSync(bin,[...b.args,...cmd],{env}).status,1);
+  a.store(packet);
+  const draft=b.cli(...cmd);
+  assert.notEqual(draft.id,a.id);
+  assert.equal(b.cli('agents',draft.id).active,false);
+  b.cli('publish',draft.id,'--approve',b.cli('verify',draft.id,'examples/agents/tickets-checks.json').approval);
+  assert.equal(b.cli('invoke','urgent','examples/agents/tickets-input.json').result.total,3);
+  assert.equal(a.cli('factory-id').transfers[0].factory,peer);
+  assert.deepEqual(c.cli('agents'),[]);
+  assert.deepEqual(b.cli('goals'),[]);
+});
+
+test('shadow rule holds out later independent examples, reports errors and never activates itself',t=>{
+  const {cli,run,reply,args}=fixture(t);
+  const observe=(n:number,choice:string)=>{
+    const data={...example('empty'),bot_ids:[n]};
+    const g={...goal(source('a',1,data),source('b',1,data)),mode:'ask',targets:[]};
+    const w=run(g,2);
+    return run(g,0,...reply(w,choice)).id;
+  };
+  const ids=[1,2,3,4].map(n=>observe(n,'b'));
+  const r=cli('shadow-rule',ids[3]);
+  assert.equal(r.holdout,2);
+  assert.equal(r.potential_questions_saved,2);
+  assert.deepEqual(r.errors,[]);
+  assert.equal(cli('goals',ids[3]).suggestions,null);
+  const p=cli('shadow-rule',ids[3],'--propose').proposal;
+  assert.equal(p.status,'proposed');
+  const bad=observe(5,'a');
+  assert.deepEqual(cli('shadow-rule',bad).errors,[bad]);
+  assert.equal(spawnSync(bin,[...args,'shadow-rule',bad,'--propose'],{env}).status,1);
+});
+
+test('isolated experiments pin the previous suite, client and extensions and reject regressions',t=>{
+  const {home,args,id,store,cli}=publishedTickets(t);
+  const registry=join(home,'registry.json'),client=join(home,'client');
+  const profile={kind:'codex',bin:client,model:'local'};
+  writeFileSync(client,'client-v1');
+  writeFileSync(registry,JSON.stringify({default:'local',clients:{local:profile}}));
+  const run=(status:number,...opts:string[])=>{
+    const result=spawnSync(bin,[...args,...opts],{encoding:'utf8',env:{...env,FABRIC_CLIENTS_FILE:registry}});
+    assert.equal(result.status,status,result.stderr+result.stdout);
+    return status===1 ? null: JSON.parse(result.stdout);
+  };
+  const draft=(value:string)=>{
+    const plan=example('agents/tickets-plan');
+    plan.steps[0].value=value;
+    return cli('generate','urgent','examples/agents/tickets-session.json','--response',store(plan)).id;
+  };
+  const suite='examples/agents/tickets-checks.json';
+  const options=['--client','local','--mode','agent'];
+  const bad=draft('low');
+  const rejected=run(2,'experiment',bad,suite,...options);
+  assert.equal(rejected.candidate.errors.length,2);
+  assert.equal(rejected.control.errors.length,0);
+  assert.equal(cli('agents',id).active,true);
+  const easier=example('agents/tickets-checks');
+  easier.cases=[{inputs:{tickets:[]},expected:{by_team:{},total:0}}];
+  const proof=cli('verify',bad,store(easier));
+  run(1,'publish',bad,'--approve',proof.approval);
+  const next=draft('high');
+  run(1,'experiment',next,store(easier),...options);
+  run(1,'experiment',next,suite,...options,'--steps','15');
+  const report=run(0,'experiment',next,suite,...options,'--challenge',store(easier));
+  assert.equal(report.cases,3);
+  assert.equal(report.candidate.steps,12);
+  assert.equal(cli('agents',next).trials.length,0);
+  assert.doesNotMatch(JSON.stringify(report),/North|South|West|Alpha/);
+  const restore=(status:number,folder:string)=>run(status,'extension',report.id,'--out',join(home,folder));
+  assert.equal(restore(0,'control').id,id);
+  const orig=cli('verify',next,suite);
+  run(1,'publish',next,'--approve',orig.approval);
+  const all=example('agents/tickets-checks');
+  all.cases.push(...easier.cases);
+  const publish=['publish',next,'--approve',cli('verify',next,store(all)).approval];
+  writeFileSync(client,'client-v2');
+  run(1,...publish);
+  restore(1,'changed');
+  assert.equal(existsSync(join(home,'changed')),false);
+  writeFileSync(client,'client-v1');
+  run(0,...publish);
+  assert.equal(restore(0,'candidate').id,next);
+  for(const [path,digest] of Object.entries(report.candidate.files)){
+    assert.equal(sha(readFileSync(join(home,'candidate',path))),digest);
+  }
+  restore(1,'candidate');
+  assert.equal(readFileSync(client,'utf8'),'client-v1');
+});
+
+test('network snapshots resume at the next byte and reject wrong versions and ranges',async t=>{
+  const {home,file,args}=fixture(t);
+  const bytes=Buffer.from(JSON.stringify(source('copy',1,example('s3')).snapshot));
+  const offsets:number[]=[];
+  let fault='';
+  const server=createServer((req,res)=>{
+    const start=Number(req.headers.range!.match(/^bytes=(\d+)-/)![1]);
+    offsets.push(start);
+    res.writeHead(206,{'Content-Range':'bytes '+(fault==='range'?1:start)+'-'+(bytes.length-1)+'/'+bytes.length,
+      'x-amz-version-id':fault==='version'?'foreign':'stable'});
+    res.end(bytes.subarray(start,start===0?37:undefined));
+  }).listen(0,'127.0.0.1');
+  t.after(()=>server.close());
+  await once(server,'listening');
+  const g=goal({id:'copy',registered:true,priority:1,note:'approved'});
+  g.check.expected= {avg_hours:6,merged_count:3,missing_duration_count:1};
+  const url='http://127.0.0.1:'+server.address().port+'/snapshot?versionId=stable&private=hidden-marker';
+  const register=(expires:number)=>writeFileSync(join(home,'goal-sources.json'),JSON.stringify({
+    copy:{agent:g.agent,version:g.version,period,scope,connector:{kind:'s3',url,size:bytes.length,
+      version:'stable',sha256:sha(bytes),expires:new Date(Date.now()+expires).toISOString()}}
+  }));
+  writeFileSync(file,JSON.stringify(g));
+  const run=async(status:number)=>{
+    const result=await promisify(execFile)(bin,[...args,'goal',file],{env}).catch(e=>e);
+    assert.equal(result.code??0,status,result.stdout+result.stderr);
+    assert.doesNotMatch(result.stdout+result.stderr,/hidden-marker/);
+    return JSON.parse(result.stdout);
+  };
+  register(60000);
+  assert.equal((await run(0)).source_bytes,bytes.length);
+  assert.deepEqual(offsets,[0,37]);
+  for(fault of ['version','range']){
+    assert.equal((await run(2)).code,'verification_failed');
+  }
+  register(-10000);
+  assert.equal((await run(2)).code,'no_allowed_action');
+  assert.deepEqual(offsets,[0,37,0,0]);
 });

@@ -50,7 +50,7 @@ fn downtime_uses_planned_week_and_commits_cursor_with_queue() -> Result<()> {
     assert_eq!(events[0]["status"], "queued");
     assert_eq!(history(&f, None)?.as_array().unwrap().len(), 1);
     // A snapshot from a different period must never be silently relabelled.
-    let run = recovery::recover(&f, text(&events[0]["run"])?, false)?;
+    let run = recovery::recover(&f, text(&events[0]["run"])?, false, None)?;
     assert_eq!(run["status"], "stopped");
     Ok(())
 }
@@ -91,7 +91,7 @@ fn two_weeks_one_schedule_and_distinct_pinned_snapshots() -> Result<()> {
         )?;
         schedule::poll(&f, &db, at(date))?;
         let event = &show(&f, Some("calendar"))?["events"][0];
-        let run = recovery::recover(&f, text(&event["run"])?, false)?;
+        let run = recovery::recover(&f, text(&event["run"])?, false, None)?;
         assert_eq!(run["status"], "succeeded", "{run}");
         assert_eq!(run["trigger"]["period"], period);
         assert_eq!(run["receipts"].as_object().unwrap().len(), 2);

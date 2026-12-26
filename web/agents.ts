@@ -325,7 +325,8 @@ type GoalRun = {
   spent: { steps: number; model_calls: number; attempts: number };
   trace: { action: string; target?: string; options?: GoalOption[]; choice?: string; reason?: string }[];
   pending?: { token: string; options: GoalOption[]; targets: string[] };
-  result?: unknown; receipts: object;
+  result?: unknown; receipts: object; report?: {rows_hash:string; metrics:unknown;format:string};
+  deliveries?: Record<string,{status:string;attempts?:{at:string;action:string;outcome?:string}[]}>;
 };
 
 el('goalTemplate').onclick = () => action(async () => {
@@ -355,6 +356,8 @@ el('goalTemplate').onclick = () => action(async () => {
 });
 
 const goalLabels: Record<string, string> = {
+  waiting_device:'Ожидание устройства', handoff:'Подготовка шага', lease:'Выдача шага', return_step:'Возврат шага',
+  rows_mismatch: 'строки расходятся с эталоном', target_changed: 'изменился получатель',
   read: 'Чтение входа', reject: 'Вход отклонён', unavailable: 'нет снимка',
   incomplete: 'неполные данные', freshness: 'неподходящая дата снимка',
   scope: 'другая область', period: 'другой период', invalid_snapshot: 'ошибка проверки выгрузки',
@@ -388,7 +391,7 @@ function showControl(run: GoalRun) {
     p.textContent = value;
     rules.append(p);
   };
-  if (['queued','running','paused','waiting'].includes(run.status) || run.code === 'delivery_unconfirmed') {
+  if (['queued','running','paused','waiting','waiting_device'].includes(run.status) || run.code === 'delivery_unconfirmed') {
     goalButton(bar, 'Обновить состояние', refresh);
     if (run.stop_requested) {
       line('Остановка запрошена. Исполнитель завершит начатое действие.');
@@ -475,7 +478,17 @@ function showGoal(run: GoalRun) {
     el('goalLog').append(row);
   }
   el('goalResult').hidden = false;
-  el('goalResult').textContent = pretty({ id: run.id, result: run.result, receipts: run.receipts });
+  el('goalResult').textContent = pretty({ id: run.id, report:run.report, result: run.result, receipts: run.receipts });
+  for (const [id,delivery] of Object.entries(run.deliveries ?? {})) {
+    const row = document.createElement('p');
+    row.textContent = [id, ...(delivery.attempts ?? []).map(a => new Date(a.at).toLocaleString()
+      + ' · ' + (goalLabels[a.outcome ?? ''] ?? 'Ожидает подтверждения'))].join(' · ');
+    el('goalLog').append(row);
+    if (!run.stop_requested && run.code === 'delivery_unconfirmed' && delivery.status === 'unconfirmed') {
+      goalButton(el('goalChoices'), 'Сверить и повторить для ' + id, async () =>
+        showGoal(await api<GoalRun>('/goals/' + run.id + '/recover', {target:id})));
+    }
+  }
   if (['queued', 'running', 'paused'].includes(run.status) || run.code === 'delivery_unconfirmed') {
     if (run.stop_requested) return;
     if (run.status === 'paused' || run.code === 'delivery_unconfirmed') {
@@ -611,6 +624,86 @@ el('goalHistory').onclick = () => action(async () => {
   if (!recent.length) return 'История пока пуста.';
 });
 
+
+type Inspection = {
+  agent:string;version:string|number;active:boolean;description:string;
+  steps:{id:string;op:string;sources:string[]}[];
+  tests:{suite:string;cases:number;failures:number;elapsed_ms:number}[];
+};
+type FactoryMap = {
+  transfers:unknown[];experiments:unknown[];
+  versions:Inspection[];consumers:Record<string,(string|number)[]>; transitions:string[][];
+  runs:(GoalRun & {path:{action:string;node?:string}[];output_hash?:string;usage?:{active_us:number}})[];
+};
+const discussProfiles=new Map<string,Provider>();
+let selection:unknown;
+let baseline:Inspection|undefined;
+function inspectNode(item:unknown) {
+  selection=item;
+  el('mapDetails').textContent=pretty(item);
+  el('mapDraft').textContent='';
+  el('mapReply').textContent='';
+}
+el('mapDiscuss').onclick=()=>action(async()=>{
+  const question=el('mapQuestion').value.trim();
+  if (!selection || !question) throw Error('Выберите узел и опишите желаемый результат');
+  el('mapDraft').textContent=pretty({node:selection,question,previous:el('mapReply').textContent||undefined,
+    request:'Предложите изменение и независимую проверку. Укажите затронутых потребителей. Не меняйте права.'});
+  return 'Черновик для диалога в вашем клиенте. Проверьте содержимое перед передачей.';
+});
+el('mapSend').onclick=()=>action(async()=>{
+  const prompt=el('mapDraft').textContent;
+  const profile=discussProfiles.get(el('mapClient').value);
+  if (!selection || !prompt || !profile) throw Error('Подготовьте запрос и выберите профиль');
+  const response=await api<{reply:string}>('/discuss',{prompt,profile,send:true});
+  el('mapReply').textContent=response.reply;
+  el('mapDraft').textContent='';
+  return 'Ответ модели. Изменения не применены.';
+});
+for (const mode of ['structure','runningMap','pastMap']) {
+  el(mode).onclick=()=>action(async()=>{
+    const origin=el('origin').value.trim();
+    const data=await api<FactoryMap>('/factory-map'+(origin?'/'+encodeURIComponent(origin):''));
+    const nodes=el('mapNodes'),context=el('mapContext');
+    nodes.replaceChildren();context.replaceChildren();
+    selection=undefined;
+    el('mapDetails').textContent='';el('mapDraft').textContent='';
+    if(mode==='structure'){
+      goalButton(nodes,'Переходы и общие операции',async()=>inspectNode({transitions:data.transitions,consumers:data.consumers,transfers:data.transfers,experiments:data.experiments}));
+      for(const v of data.versions){
+        goalButton(nodes,v.agent+' · '+String(v.version).slice(0,10)+(v.active?' · активна':''),async()=>{
+          context.replaceChildren();
+          const runs=data.runs.filter(r=>r.version===v.version && r.agent===v.agent);
+          inspectNode({...v,runs:runs.map(r=>({id:r.id,usage:r.usage,status:r.status,spent:r.spent}))});
+          for(const step of v.steps)goalButton(context,step.sources.join(' + ')+' → '+step.op+' → '+step.id,async()=>{
+            inspectNode({agent:v.agent,version:v.version,step,consumers:data.consumers[step.op]});
+          });
+          goalButton(context,'Запомнить для сравнения',async()=>{ baseline=v; inspectNode({baseline:v.version}); });
+          goalButton(context,'Сравнить с сохранённой',async()=>{
+            if(!baseline || baseline.agent!==v.agent) throw Error('Выберите базовую версию того же агента');
+            const left=baseline;
+            const matched=Array.isArray(v.tests)&&Array.isArray(left.tests)
+              ? v.tests.flatMap(test=>left.tests.filter(t=>t.suite===test.suite).slice(0,1).map(before=>({before,after:test}))) : [];
+            inspectNode({before:left,after:v,common_tests:matched.length?matched:'Сверьте контрольные данные',
+              measurements:data.runs.filter(r=>r.agent===v.agent&&(r.version===left.version||r.version===v.version))
+                .map(r=>({version:r.version,status:r.status,spent:r.spent,usage:r.usage}))});
+          });
+        });
+      }
+    } else {
+      for(const r of data.runs){
+        if(mode==='runningMap' && !['running','waiting','paused','queued','waiting_device'].includes(r.status))continue;
+        goalButton(nodes,r.agent+' · '+r.id.slice(0,8)+' · '+(goalLabels[r.status]??r.status),async()=>{
+          context.replaceChildren();
+          inspectNode({run:r,version:data.versions.find(v=>v.agent===r.agent && r.version===v.version)});
+          for(const event of r.path)goalButton(context,event.node??goalLabels[event.action]??event.action,async()=>inspectNode({run:r.id,version:r.version,event}));
+        });
+      }
+      if(!nodes.children.length)nodes.textContent='Подходящих запусков нет';
+    }
+  });
+}
+
 action(async () => {
   await list();
   const profiles = await api<{ default: string; clients: Provider[] }>('/clients');
@@ -619,6 +712,11 @@ action(async () => {
     option.value = profile.client!;
     option.textContent = option.value + ' · ' + profile.model;
     el('client').append(option);
+    const chatOption=document.createElement('option');
+    chatOption.value=option.value;
+    chatOption.textContent=destination(profile);
+    discussProfiles.set(option.value,profile);
+    el('mapClient').append(chatOption);
     const goalProfile = document.createElement('option');
     goalProfile.value = option.value;
     goalProfile.textContent = destination(profile);

@@ -109,6 +109,10 @@ pub fn request_timed(
     );
     let data = parse(&read_limited(response, 384 * 1024)?)
         .map_err(|_| anyhow!("Невалидный ответ модели"))?;
+    overview::reported(
+        data["usage"]["total_tokens"].as_u64(),
+        data["usage"]["cost_micros"].as_u64(),
+    );
     let item = &data["choices"][0];
     let m = &item["message"];
     ensure!(

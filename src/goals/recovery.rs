@@ -21,14 +21,14 @@ pub(super) fn pending_request(db: &Connection, id: &str) -> Result<V> {
     Ok(serde_json::from_slice(&get(db, id, "request")?)?)
 }
 
-fn put(db: &Connection, id: &str, kind: &str, data: &[u8]) -> Result<()> {
+pub(super) fn put(db: &Connection, id: &str, kind: &str, data: &[u8]) -> Result<()> {
     db.execute(
         "INSERT INTO goal_work(run_id,kind,payload) VALUES(?,?,?)",
         params![id, kind, data],
     )?;
     Ok(())
 }
-fn get(db: &Connection, id: &str, kind: &str) -> Result<Vec<u8>> {
+pub(super) fn get(db: &Connection, id: &str, kind: &str) -> Result<Vec<u8>> {
     Ok(db.query_row(
         "SELECT payload FROM goal_work WHERE run_id=? AND kind=?",
         params![id, kind],
@@ -40,7 +40,7 @@ pub(super) fn clear(db: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 impl Run<'_> {
-    fn checkpoint(&mut self, values: &[(&str, &[u8])]) -> Result<()> {
+    pub(super) fn checkpoint(&mut self, values: &[(&str, &[u8])]) -> Result<()> {
         let tx = engine::transaction(self.db)?;
         for &(key, bytes) in values {
             put(&tx, text(&self.d["id"])?, key, bytes)?;
@@ -52,7 +52,7 @@ impl Run<'_> {
         tx.commit()?;
         Ok(())
     }
-    fn bytes(&self, key: &str) -> Result<Vec<u8>> {
+    pub(super) fn bytes(&self, key: &str) -> Result<Vec<u8>> {
         let raw = get(self.db, text(&self.d["id"])?, key)?;
         ensure!(
             self.d["checkpoint"][key] == digest(&raw),
@@ -144,9 +144,15 @@ impl Run<'_> {
     }
     fn deliver(&mut self, artifact: &[u8]) -> Result<()> {
         let targets = &self.g.targets;
+        let only = self.d["retry_only"].as_str().map(str::to_owned);
         let needed = targets
             .iter()
-            .filter(|t| self.d["effects"][*t].is_null())
+            .filter(|t| {
+                only.as_ref().is_none_or(|id| id == *t)
+                    && (self.d["effects"][*t].is_null()
+                        || self.d["deliveries"][*t]["status"] == "unconfirmed"
+                        || self.d["failed_target"] == **t)
+            })
             .count() as u64;
         if spent_count(&self.d, "steps") + needed > self.g.budget.steps {
             return Err(self.fail(
@@ -155,7 +161,8 @@ impl Run<'_> {
             ));
         }
         for target in targets {
-            if !self.d["receipts"][target].is_null() {
+            if only.as_ref().is_some_and(|id| id != target) || !self.d["receipts"][target].is_null()
+            {
                 continue;
             }
             self.remaining()?;
@@ -170,46 +177,85 @@ impl Run<'_> {
                 "result.json"
             };
             let rel = format!("goals/{}/{target}/{file}", text(&self.d["id"])?);
-            let path = self.f.root.join(&rel);
+
             let effect = json!({"path":rel,"hash":self.d["output_hash"]});
             let pending = !self.d["effects"][target].is_null();
+            let retry = self.d["failed_target"] == *target
+                || self.d["deliveries"][target]["status"] == "unconfirmed";
             if pending {
                 ensure!(
                     self.d["effects"][target] == effect,
                     "Изменилось назначение доставки"
                 );
                 self.event(json!({"action":"reconcile","target":target}));
+            }
+            if !pending || retry {
+                let action = if retry { "retry_delivery" } else { "deliver" };
                 if self.d["failed_target"] == *target {
                     self.d["failed_target"] = V::Null;
-                    self.reserve("retry_delivery", &permission, false, false)?;
                 }
-            } else {
                 self.d["effects"][target] = effect.clone();
-                self.reserve("deliver", &permission, false, false)?;
+                let delivery = &mut self.d["deliveries"][target];
+                delivery["status"] = json!("pending");
+                if delivery["attempts"].is_null() {
+                    delivery["attempts"] = json!([]);
+                }
+                delivery["attempts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"action":action,"at":now()}));
+                self.reserve(action, &permission, false, false)?;
                 boundary("intent");
             }
             self.remaining()?;
-            match publish(&self.f.root, &path, artifact, pending) {
+            let result = targets::root(self, target)
+                .and_then(|root| publish(&root, &root.join(&rel), artifact, pending));
+            let outcome = match result {
                 Ok(reconciled) => {
                     boundary("written");
                     self.d["receipts"][target] = effect;
-                    self.event(json!({"action":if reconciled{"confirmed_existing"}else{"confirmed"},"target":target}));
-                    save(self.db, &self.d)?;
-                    boundary("receipt");
+                    if reconciled {
+                        "confirmed_existing"
+                    } else {
+                        "confirmed"
+                    }
                 }
-                Err(_) => {
-                    self.d["failed_target"] = json!(target);
-                    self.event(json!({"action":"unconfirmed","target":target}));
-                    self.d["status"] = json!("partial");
-                    self.d["code"] = json!("delivery_unconfirmed");
-                    self.d["reason"] = json!(format!(
-                        "Не удалось подтвердить доставку в {target}. Проверьте путь и содержимое перед продолжением"
-                    ));
-                    bail!("Доставка не подтверждена")
-                }
+                Err(_) => "unconfirmed",
+            };
+            let delivery = &mut self.d["deliveries"][target];
+            delivery["status"] = json!(if outcome == "unconfirmed" {
+                "unconfirmed"
+            } else {
+                "confirmed"
+            });
+            if let Some(last) = delivery["attempts"]
+                .as_array_mut()
+                .and_then(|a| a.last_mut())
+            {
+                last["outcome"] = json!(outcome);
+                last["finished"] = json!(now());
+            }
+            self.event(json!({"action":outcome,"target":target}));
+            save(self.db, &self.d)?;
+            if outcome != "unconfirmed" {
+                boundary("receipt");
             }
         }
         self.remaining()?;
+        let missing = targets
+            .iter()
+            .filter(|t| self.d["receipts"][*t].is_null())
+            .cloned()
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            self.d["status"] = json!("partial");
+            self.d["code"] = json!("delivery_unconfirmed");
+            self.d["reason"] = json!(format!(
+                "Проверьте неподтверждённые доставки в {}",
+                missing.join(", ")
+            ));
+            bail!("Доставка не подтверждена")
+        }
         finish(
             &mut self.d,
             "verified",
@@ -373,6 +419,12 @@ pub(super) fn admit(
     };
 
     if b["resume"].is_null() {
+        d["target_bindings"] = if let Some(origin) = trigger {
+            origin["target_bindings"].clone()
+        } else {
+            targets::pins(f, g)?
+        };
+        device::pin(f, tx, g, &mut d)?;
         control::pin(tx, g, &mut d)?;
     }
     let id = text(&d["id"])?.to_owned();
@@ -417,7 +469,7 @@ pub fn tick(f: &Factory) -> Result<bool> {
     triggers::poll(f, &db)?;
     let ids = db
         .prepare("SELECT id FROM goal_runs WHERE status IN ('queued','running') OR id IN (SELECT run_id FROM goal_stops)
-          OR (status IN ('waiting','paused','partial') AND json_extract(CAST(doc AS TEXT),'$.deadline') <= ?
+          OR (status IN ('waiting','waiting_device','paused','partial') AND json_extract(CAST(doc AS TEXT),'$.deadline') <= ?
               AND (status <> 'partial' OR json_extract(CAST(doc AS TEXT),'$.code') = 'delivery_unconfirmed'))
           ORDER BY rowid")?
         .query_map([Utc::now().to_rfc3339_opts(SecondsFormat::Millis,true)], |row| row.get::<_, String>(0))?
@@ -442,7 +494,7 @@ pub fn tick(f: &Factory) -> Result<bool> {
     Ok(false)
 }
 
-pub fn recover(f: &Factory, id: &str, send: bool) -> Result<V> {
+pub fn recover(f: &Factory, id: &str, send: bool, target: Option<&str>) -> Result<V> {
     let db = f.db()?;
     let _guard = lock(f, id)?.ok_or_else(|| conflict("Цель уже выполняется"))?;
     let tx = engine::transaction(&db)?;
@@ -453,6 +505,19 @@ pub fn recover(f: &Factory, id: &str, send: bool) -> Result<V> {
         return Ok(d);
     }
     tx.commit()?;
+    if let Some(t) = target {
+        if send
+            || d["code"] != "delivery_unconfirmed"
+            || !d["receipts"][t].is_null()
+            || d["effects"][t].is_null()
+        {
+            return Err(conflict("Нет такой неподтверждённой доставки"));
+        }
+    }
+    if d["code"] == "delivery_unconfirmed" {
+        // Persist the selected scope through a crash while recovering.
+        d["retry_only"] = json!(target);
+    }
     if d["status"] == "succeeded" || (d["status"] == "paused" && !send) {
         return Ok(d);
     }
@@ -519,7 +584,10 @@ fn resume(f: &Factory, db: &Connection, mut d: V, send: bool) -> Result<V> {
 }
 
 fn execute(mut r: Run<'_>) -> Result<V> {
+    let clock = std::time::Instant::now();
+    let before = overview::usage();
     let result = r.drive();
+    overview::measure(&mut r.d, clock, before);
     if result.is_err() && r.d["status"] == "running" && r.remaining().is_ok() {
         let reason = match list(&r.d["trace"])?
             .last()
@@ -553,6 +621,7 @@ fn execute(mut r: Run<'_>) -> Result<V> {
         triggers::published(r.f, &tx, r.g, &r.d, value)?;
     }
     if r.d["status"] != "paused"
+        && r.d["status"] != "waiting_device"
         && r.d["code"] != "delivery_unconfirmed"
         && !(r.d["status"] == "waiting" && r.d["trigger"].is_object())
     {

@@ -56,6 +56,22 @@
     <div class="studio">
       <div class="card" id="goals">
         <details>
+          <summary>Карта фабрики и сравнение версий</summary>
+          <section>
+            <label>Запуск или SHA-256 файла<input id="origin" placeholder="Все последние запуски"></label>
+            <div class="row"><button id="structure">Устройство</button><button id="runningMap">Сейчас</button><button id="pastMap">История</button></div>
+            <div id="mapNodes"></div>
+            <div id="mapContext"></div>
+            <pre id="mapDetails"></pre>
+            <label>Обсудить правку выбранного узла<textarea id="mapQuestion" rows="2"></textarea></label>
+            <button id="mapDiscuss">Подготовить запрос с контекстом</button>
+            <pre id="mapDraft"></pre>
+            <label>Куда отправить запрос<select id="mapClient"></select></label>
+            <button id="mapSend">Отправить показанный запрос</button>
+            <pre id="mapReply"></pre>
+          </section>
+        </details>
+        <details>
           <summary>Автономная цель и журнал решений</summary>
           <section>
             <p>Откройте активного агента для шаблона с его входами. Без выбранного агента доступен пример пустой недели. Сверьте права, эталон, адресатов и бюджет.</p>

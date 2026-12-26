@@ -133,6 +133,15 @@ fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
                 "Клиент не подтвердил выбранную модель. Укажите точное имя из событий CLI"
             );
         }
+        let tokens = result["usage"]["total_tokens"].as_u64().or_else(|| {
+            result["stats"]["models"]
+                .as_object()?
+                .values()
+                .map(|m| m["tokens"]["total"].as_u64())
+                .try_fold(0u64, |sum, n| sum.checked_add(n?))
+                .filter(|n| *n > 0)
+        });
+        overview::reported(tokens, result["usage"]["cost_micros"].as_u64());
         answer = result["result"].as_str().map(str::to_owned);
     } else {
         let mut complete = false;
@@ -284,6 +293,21 @@ pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) 
         &c.kind,
         &read_limited(output, MAX as usize)?,
         c.auth_type.as_ref().map(|_| c.model.as_str()),
+    )
+}
+
+// Pin the actual entry point, including local launchers that have no --version.
+pub fn installation(id: &str) -> Result<V> {
+    use sha2::{Digest, Sha256};
+    let r = registry()?;
+    let c = r.clients.get(id).context("Нужен профиль CLI")?;
+    let mut file = fs::File::open(&c.bin)?;
+    ensure!(file.metadata()?.is_file(), "Нет файла клиента");
+    let mut sha = Sha256::new();
+    std::io::copy(&mut file, &mut sha)?;
+    Ok(
+        json!({"profile":c.describe(id)?,"entry_sha256":format!("{:x}",sha.finalize()),
+        "project_dir":project(id)?.0, "sandbox":c.sandbox}),
     )
 }
 

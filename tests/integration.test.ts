@@ -946,3 +946,24 @@ test('repair budget stops a wrong candidate and blocks an added model step', asy
   assert.equal(calls.length,3);
   assert.equal((await cli('agents')).length,2);
 });
+
+test('node conversation uses the previewed destination and has no execution authority',async t=>{
+  const prompts:string[]=[];
+  const server=createServer(async(req,res)=>{
+    let body='';
+    for await(const part of req)body+=part;
+    prompts.push(JSON.parse(body).messages[1].content);
+    res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'<script>unsafe()</script>'}}]}));
+  }).listen(0,'127.0.0.1');
+  t.after(()=>server.close());
+  await once(server,'listening');
+  const {request}=await start(t,{...env,FABRIC_LLM_MODEL:'demo',FABRIC_LLM_BASE_URL:'http://127.0.0.1:'+server.address().port+'/v1'});
+  const profile=(await request('api/agents/clients')).clients[0];
+  const prompt=JSON.stringify((await request('api/agents/factory-map')).versions[0].steps[0]);
+  const path='api/agents/discuss';
+  await request(path,{profile,prompt,send:false},400);
+  await request(path,{profile:{...profile,model:'foreign'},prompt,send:true},400);
+  assert.equal((await request(path,{profile,prompt,send:true})).reply,'<script>unsafe()</script>');
+  assert.deepEqual(prompts,[prompt]);
+  assert.deepEqual(await request('api/agents/goals'),[]);
+});

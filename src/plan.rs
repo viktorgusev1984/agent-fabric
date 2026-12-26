@@ -249,6 +249,17 @@ fn compare(a: &V, op: &str, b: &V) -> Result<bool> {
         _ => bail!("Неверное сравнение"),
     })
 }
+pub(crate) fn validate_packet(step: &V, args: &V) -> Result<()> {
+    let names = args.as_object().context("Нет входов шага")?;
+    let kinds = names.keys().map(|k| (k.as_str(), "unknown")).collect();
+    let mut used = HashSet::new();
+    validate_step(step, &step["evidence"], &kinds, &mut used)?;
+    ensure!(
+        step["op"] != "llm" && used.len() == names.len(),
+        "Недопустимый шаг"
+    );
+    Ok(())
+}
 pub(crate) fn perform(s: &V, args: V, model: &V, timeout: Duration) -> Result<V> {
     let op = text(&s["op"])?;
     match op {
@@ -337,6 +348,16 @@ pub fn execute(plan: &V, data: &V, model: &V) -> Result<V> {
     })
 }
 pub fn execute_guarded(plan: &V, data: &V, mut run: impl FnMut(&V, V) -> Result<V>) -> Result<V> {
+    execute_ready(plan, data, |s, a| run(s, a).map(Some))?.context("Нет результата")
+}
+
+// A missing dependency suspends just its descendants. Independent steps may
+// still be checkpointed by the caller while a device holds a lease.
+pub fn execute_ready(
+    plan: &V,
+    data: &V,
+    mut run: impl FnMut(&V, V) -> Result<Option<V>>,
+) -> Result<Option<V>> {
     check_inputs(plan, data)?;
     let mut values = data.clone();
     let mut trace = vec![];
@@ -346,12 +367,19 @@ pub fn execute_guarded(plan: &V, data: &V, mut run: impl FnMut(&V, V) -> Result<
             .iter()
             .map(text)
             .collect::<Result<Vec<_>>>()?;
+        if names.iter().any(|name| values.get(*name).is_none()) {
+            continue;
+        }
         let args = fields(&values, &names);
         bounded(&args, MAX)?;
-        let value = run(s, args).map_err(|e| anyhow!("Шаг {id}: {e}"))?;
+        let Some(value) = run(s, args).map_err(|e| anyhow!("Шаг {id}: {e}"))? else {
+            continue;
+        };
         bounded(&value, MAX)?;
         values[id] = value;
         trace.push(fields(s, &["op", "id"]));
     }
-    Ok(json!({"result":values[text(&plan["output"])?],"trace":trace}))
+    Ok(values
+        .get(text(&plan["output"])?)
+        .map(|result| json!({"result":result,"trace":trace})))
 }

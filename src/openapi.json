@@ -818,6 +818,17 @@
         }
       }
     },
+    "/api/agents/discuss": {
+      "post": {"summary":"Discuss a previewed node without executing changes","operationId":"discuss_node",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Discuss"}}}},
+        "responses":{"200":{"description":"Advisory text"}}}
+    },
+    "/api/agents/factory-map": {
+      "get": {"summary":"Versions, shared components and measured runs","operationId":"factory_map","responses":{"200":{"description":"Factory map"}}}
+    },
+    "/api/agents/factory-map/{pid}": {
+      "get": {"summary":"Origin by goal ID or artifact hash","operationId":"factory_origin","parameters":[{"name":"pid","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"Filtered map"}}}
+    },
     "/api/agents/clients": {
       "get": {
         "summary": "Clients",
@@ -1337,6 +1348,11 @@
           "action"
         ],
         "title": "Decision"
+      },
+      "Discuss": {
+        "type":"object","additionalProperties":false,
+        "properties":{"prompt":{"type":"string"},"profile":{"type":"object"},"send":{"type":"boolean"}},
+        "required":["prompt","profile","send"]
       },
       "Draft": {
         "properties": {
@@ -1943,6 +1959,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "target": { "type": "string" },
           "send": { "type": "boolean" }
         }
       },

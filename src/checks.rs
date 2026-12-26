@@ -91,7 +91,7 @@ fn plain(v: &V) -> Option<&str> {
     Some(s)
 }
 
-fn compare(case: &V, actual: &V) -> V {
+pub(crate) fn compare(case: &V, actual: &V) -> V {
     let mut differences = Vec::new();
     let expected = if let Some(expected) = case.get("expected") {
         diff(Some(expected), Some(actual), "", &mut differences);
@@ -139,7 +139,7 @@ pub fn inputs(plan: &V) -> Result<BTreeMap<String, String>> {
 
 // Preserve the exact data preparation and routing up to the last model call.
 // Changing a projection could expose new fields even from the same input.
-fn model_route(plan: &V) -> Result<Vec<V>> {
+pub(crate) fn model_route(plan: &V) -> Result<Vec<V>> {
     let steps = list(&plan["steps"])?;
     let end = steps
         .iter()

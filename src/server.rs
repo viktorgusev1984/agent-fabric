@@ -135,6 +135,8 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
             ));
         }
         ["api", "agents"] => catalog::handle(f, "list", "", &V::Null)?,
+        ["api", "agents", "factory-map"] => overview::map(f, None)?,
+        ["api", "agents", "factory-map", id] => overview::map(f, Some(id))?,
         ["api", "agents", "clients"] => harness::clients()?,
         ["api", "agents", "triggers"] => goals::triggers::show(f, None)?,
         ["api", "agents", "triggers", id] => goals::triggers::show(f, Some(id))?,
@@ -158,6 +160,7 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "learning", "apply"] => "Approval",
         ["api", "releases"] => "Revision",
         ["api", "releases", _, "activate"] => "Base",
+        ["api", "agents", "discuss"] => "Discuss",
         ["api", "agents", "preview"] => "Preview",
         ["api", "agents", "draft"] => "Draft",
         ["api", "agents", "triggers"] => "CreateTrigger",
@@ -216,7 +219,10 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "agents", "goals", id, "stop"] => goals::stop(f, id, "owner"),
         ["api", "agents", "goals", id, "suggest"] => goals::suggest(f, id, b, "owner"),
         ["api", "agents", "goals", id, "review"] => goals::review(f, id, b),
-        ["api", "agents", "goals", id, "recover"] => goals::recover(f, id, b["send"] == true),
+        ["api", "agents", "goals", id, "recover"] => {
+            goals::recover(f, id, b["send"] == true, b["target"].as_str())
+        }
+        ["api", "agents", "discuss"] => overview::discuss(b),
         ["api", "agents", action] => catalog::handle(f, action, "", b),
         ["api", "agents", id, action] => catalog::handle(f, action, id, b),
         _ => Err(absent("Команда не найдена")),

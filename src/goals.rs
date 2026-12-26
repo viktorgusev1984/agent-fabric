@@ -2,9 +2,12 @@
 use super::*;
 use serde::Deserialize;
 mod control;
+pub mod device;
+pub mod experience;
 pub use control::{review, stop, suggest};
 mod recovery;
 mod sources;
+mod targets;
 pub mod triggers;
 pub use recovery::{recover, start, tick};
 
@@ -29,6 +32,7 @@ struct Goal {
     sources: Vec<Source>,
     allowed: Vec<String>,
     client: Option<String>,
+    handoff: Option<device::Handoff>,
     safe_choice: Option<String>,
     #[serde(default)]
     retry_choice: bool,
@@ -118,12 +122,18 @@ impl Goal {
                 && self
                     .targets
                     .iter()
-                    .all(|s| matches!(s.as_str(), "workspace" | "archive"))
+                    .all(|s| re!("^[a-z][a-z0-9-]{0,47}$").is_match(s))
+                && self.targets.len() <= 16
                 && self.targets.iter().collect::<HashSet<_>>().len() == self.targets.len(),
             "Неизвестный источник или адресат"
         );
         ensure!(
             exact(&self.check, &["expected"])
+                || (self.agent == "weekly-report"
+                    && exact(&self.check, &["expected", "rows_hash"])
+                    && self.check["rows_hash"]
+                        .as_str()
+                        .is_some_and(|s| re!("^[a-f0-9]{64}$").is_match(s)))
                 || (exact(&self.check, &["fields"])
                     && self.check["fields"]
                         .as_object()
@@ -179,7 +189,10 @@ fn read(db: &Connection, id: &str) -> Result<V> {
         .optional()?
         .ok_or_else(|| absent("Запуск цели не найден"))?;
     let mut d: V = serde_json::from_slice(&raw)?;
-    if (d["status"] == "waiting" || d["status"] == "paused" || d["code"] == "delivery_unconfirmed")
+    if (d["status"] == "waiting_device"
+        || d["status"] == "waiting"
+        || d["status"] == "paused"
+        || d["code"] == "delivery_unconfirmed")
         && pipeline::instant(&d["deadline"])? <= Utc::now()
     {
         recovery::clear(db, id)?;
@@ -262,6 +275,12 @@ impl Run<'_> {
                     initial.push(key)
                 }
             }
+            if let Some(h) = &self.g.handoff {
+                let key = format!("device:{}", h.device);
+                if current.contains(&key) {
+                    initial.push(key);
+                }
+            }
             if current.contains("model") {
                 initial.push("model".into())
             }
@@ -279,7 +298,14 @@ impl Run<'_> {
         }
         Ok(current)
     }
-    fn event(&mut self, event: V) {
+    fn event(&mut self, mut event: V) {
+        event["at"] = json!(now());
+        if let Some(node) = self.d["reserved"].as_str() {
+            event["node"] = json!(node);
+        }
+        if event["action"] == "reject" {
+            event["reason_code"] = event["reason"].clone();
+        }
         self.d["trace"].as_array_mut().unwrap().push(event);
     }
     // Reserve even failed attempts before dispatch. No implicit retries in providers.
@@ -436,6 +462,9 @@ impl Run<'_> {
         if self.d["output_hash"].is_string() {
             return self.restore_output().map(Some);
         }
+        if !targets::matches(self.f, g, &self.d["target_bindings"]) {
+            return Err(self.fail("no_allowed_action", "Недоступен закреплённый получатель"));
+        }
         let weekly = g.agent == "weekly-report";
         let doc = if weekly {
             let m = engine::release(self.db, g.version.as_i64().context("Нет версии")?)?;
@@ -500,9 +529,15 @@ impl Run<'_> {
                     workbook::make(&rows, &m, &pipeline::summary(&m)?, text(&doc["header"])?)?;
                 (m, bytes)
             } else {
-                let mut out = plan::execute_guarded(&doc["plan"], &data, |s, args| {
-                    self.step(s, args, &doc["runtime"])
-                })?;
+                let Some(mut out) = plan::execute_ready(&doc["plan"], &data, |s, args| {
+                    self.ready_step(s, args, &doc["runtime"])
+                })?
+                else {
+                    self.d["status"] = json!("waiting_device");
+                    self.d["code"] = json!("device_required");
+                    self.d["reason"] = json!("Ожидается результат назначенного устройства");
+                    return Ok(None);
+                };
                 let result = out["result"].take();
                 let bytes = serde_json::to_vec(&result)?;
                 (result, bytes)
@@ -674,9 +709,21 @@ impl Run<'_> {
         }
         if weekly {
             self.computation("evaluate", "evaluate")?;
-            if pipeline::evaluate(&s.data, doc["exclude_bots"] == true).is_err() {
+            let Ok((rows, metrics)) = pipeline::evaluate(&s.data, doc["exclude_bots"] == true)
+            else {
                 return Ok(Some("invalid_snapshot"));
+            };
+            // Compare the ordered, filtered MR rows, independently of pagination,
+            // object order, input encoding or the XLSX archive's timestamps.
+            let rows_hash = digest(serde_json::to_vec(&rows)?);
+            if let Some(expected) = g.check.get("rows_hash")
+                && expected != &rows_hash
+            {
+                return Ok(Some("rows_mismatch"));
             }
+            self.d["report"] = json!({"source":source.id, "format":s.data["source"],
+                "period":s.period, "rows_hash":rows_hash,
+                "metrics":metrics});
         } else if plan::check_inputs(&doc["plan"], &s.data).is_err() {
             return Ok(Some("invalid_inputs"));
         }

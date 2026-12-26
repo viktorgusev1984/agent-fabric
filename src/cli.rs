@@ -20,6 +20,74 @@ struct Options {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Сравнить черновик с активной версией без публикации и доставки
+    Experiment {
+        candidate: String,
+        suite: PathBuf,
+        #[arg(long)]
+        challenge: Option<PathBuf>,
+        #[arg(long)]
+        client: String,
+        #[arg(long, default_value="skill", value_parser=["skill","agent","team"])]
+        mode: String,
+        #[arg(long, default_value_t = 320)]
+        steps: usize,
+        #[arg(long, default_value_t = 0)]
+        model_calls: usize,
+        #[arg(long)]
+        send: bool,
+    },
+    /// Вывести манифест или воспроизвести проект активной версии
+    Extension {
+        id: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Сравнить новое правило с отложенными решениями владельца
+    ShadowRule {
+        id: String,
+        #[arg(long)]
+        propose: bool,
+    },
+    /// Идентификатор этой фабрики и история обмена
+    FactoryId,
+    /// Передать описание активного плана одной фабрике
+    SharePlan {
+        id: String,
+        #[arg(long)]
+        to: String,
+    },
+    /// Создать локальный черновик по разрешённому пакету и своему примеру
+    ReceivePlan {
+        file: PathBuf,
+        example: PathBuf,
+        #[arg(long)]
+        sha256: String,
+        #[arg(long)]
+        client: Option<String>,
+    },
+    /// Выдать закрытый пакет шага на ограниченный срок
+    LeaseStep {
+        id: String,
+        device: String,
+        #[arg(long, default_value_t = 300)]
+        seconds: u32,
+    },
+    /// Вычислить автономный шаг по закрытому пакету
+    WorkStep {
+        file: PathBuf,
+        device: String,
+    },
+    /// Вернуть результат и возобновить цель
+    ReturnStep {
+        file: PathBuf,
+        #[arg(long)]
+        corrected: bool,
+    },
+    /// Версии, преобразования, потребители и происхождение по ID запуска или SHA-256 файла
+    FactoryMap {
+        artifact: Option<String>,
+    },
     /// Локальный HTTP-сервер и исполнитель
     Serve {
         #[arg(long, default_value_t = 8765)]
@@ -171,6 +239,8 @@ enum Command {
     /// Продолжить прерванную цель или сверить неподтверждённую доставку
     RecoverGoal {
         id: String,
+        #[arg(long, conflicts_with = "send")]
+        target: Option<String>,
         #[arg(long)]
         send: bool,
     },
@@ -269,6 +339,61 @@ pub fn run() -> Result<i32> {
         Ok(r)
     };
     let result = match cli.command {
+        Experiment {
+            candidate,
+            suite,
+            challenge,
+            client,
+            mode,
+            steps,
+            model_calls,
+            send,
+        } => {
+            let opts = lab::Options {
+                client,
+                mode,
+                steps,
+                model_calls,
+                send,
+            };
+            let report = lab::experiment(
+                &f,
+                &candidate,
+                input(suite)?,
+                challenge.map(input).transpose()?,
+                opts,
+            )?;
+            if report["eligible"] != true {
+                code = 2
+            }
+            report
+        }
+        Extension { id, out } => lab::extension(&f, &id, out)?,
+        ShadowRule { id, propose } => goals::experience::shadow(&f, &id, propose)?,
+        FactoryId => {
+            json!({"id":exchange::identity(&f.db()?)?,"transfers":exchange::peers(&f.db()?)?})
+        }
+        SharePlan { id, to } => exchange::share(&f, &id, &to)?,
+        ReceivePlan {
+            file,
+            example,
+            sha256,
+            client,
+        } => exchange::receive(
+            &f,
+            input(file)?,
+            &sha256,
+            input(example)?,
+            client.as_deref(),
+        )?,
+        LeaseStep {
+            id,
+            device,
+            seconds,
+        } => goals::device::lease(&f, &id, &device, seconds)?,
+        WorkStep { file, device } => goals::device::work(&input(file)?, &device)?,
+        ReturnStep { file, corrected } => goals::device::submit(&f, &input(file)?, corrected)?,
+        FactoryMap { artifact } => overview::map(&f, artifact.as_deref())?,
         Serve { port, demo } => {
             server::serve(f, port, demo)?;
             return Ok(0);
@@ -446,8 +571,8 @@ pub fn run() -> Result<i32> {
             r
         }
         Goals { id } => goals::history(&f, id.as_deref())?,
-        RecoverGoal { id, send } => {
-            let r = goals::recover(&f, &id, send)?;
+        RecoverGoal { id, send, target } => {
+            let r = goals::recover(&f, &id, send, target.as_deref())?;
             if r["status"] != "succeeded" {
                 code = 2
             }
