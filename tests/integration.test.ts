@@ -1039,3 +1039,31 @@ test('large generation journals preserve owner selection, evidence and opt-in re
   await assert.rejects(preview(), /2 МиБ/);
   assert.equal(calls.length, 0);
 });
+
+test('text steps distinguish JSON inputs from output and refuse wrapped results at verification', async t => {
+  const { cli, answers, calls } = await generationFixture(t);
+  const plan = JSON.parse(read('examples/agents/meeting-plan.json'));
+  plan.steps.pop();
+  plan.inputs.pop();
+  delete plan.example.title;
+  plan.output = 'summary';
+  const dir = home(t);
+  const response = join(dir, 'plan.json');
+  writeFileSync(response, JSON.stringify(plan));
+  const { id } = await cli('generate', 'notes', 'examples/agents/meeting-session.json', '--response', response);
+  const suite = join(dir, 'suite.json');
+  writeFileSync(suite, JSON.stringify({ cases: [{inputs:{notes:'Release approved'},
+    text:{all:['Одобрено'],any:[],review:false}}]}));
+  answers.push('{"notes":"Одобрено"}', 'Одобрено');
+  await assert.rejects(cli('verify', id, suite, '--send'), (e: any) => {
+    const report = JSON.parse(e.stdout);
+    assert.equal(report.cases[0].differences[0].kind, 'plain_text_required');
+    assert.ok(!report.approval);
+    return e.code === 2;
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].response_format, undefined);
+  assert.match(calls[0].messages[0].content, /JSON is the input format only/);
+  assert.deepEqual(JSON.parse(calls[0].messages[1].content), {notes:'Release approved'});
+  assert.ok((await cli('verify', id, suite, '--send')).approval);
+});
