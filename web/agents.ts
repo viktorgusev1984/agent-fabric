@@ -1,4 +1,4 @@
-import type { AgentSummary, Agent, DraftSource, Preview, Provider, Trial, CheckReport } from './types';
+import type { AgentSummary, Agent, DraftSource, Preview, Provider, Trial, CheckReport, Assessment } from './types';
 import {graph, interactions, type TeamEvent} from './graph.js';
 const el = (id: string) => document.getElementById(id) as HTMLInputElement;
 const pretty = (data: unknown) => JSON.stringify(data, null, 2);
@@ -11,6 +11,7 @@ let source: DraftSource | null,
 
 type Progress = {kind:string;detail:string;at:string};
 const eventLabels:Record<string,string> = {
+  semantic:'Смысловая проверка',
   start:'Запуск',generate:'Попытка генерации',invalid:'План отклонён',repair:'Исправление',case:'Проверка',
   step:'Шаг',failed:'Ошибка шага',mismatch:'Расхождение',goal:'Цель',error:'Ошибка',done:'Запрос завершён',model:'Профиль'
 };
@@ -171,6 +172,7 @@ function clearResult() {
   resetVerification();
   el('publish').hidden = el('result').hidden = true;
   el('output').textContent = '';
+  el('assessment').replaceChildren();
   el('allow').checked = false;
 }
 
@@ -281,7 +283,54 @@ el('restart').onclick = resetDialog;
 el('say').onclick = () => action(async()=>addAnswer());
 el('answer').oninput = forgetPreview;
 
-async function openPlan(doc: Agent) {
+function semanticOptions() {
+  return el('semantic').checked ? {semantic: true, requirements: el('requirements').value.trim()} : {};
+}
+
+function updatePermissions() {
+  const runtime = current?.runtime;
+  const enabled = el('semantic').checked;
+  el('semanticContext').hidden = !enabled;
+  el('allow').checked = false;
+  resetVerification();
+  el('assessment').replaceChildren();
+  if (!runtime) return;
+  const extra = enabled ? ', а для смысловой проверки — всех входных полей, требований и результата' : '';
+  el('target').textContent = 'Разрешаю передачу данных шагов llm' + extra + ' в ' + destination(runtime);
+  el('verifyTarget').textContent = 'Разрешаю передачу контрольных входов шагов llm' + extra + ' в ' + destination(runtime);
+}
+el('semantic').onchange = el('requirements').oninput = updatePermissions;
+
+const verdicts = {
+  supported: 'Модель не нашла неподтверждённых утверждений.',
+  unsupported: 'Обнаружены утверждения без основания во входных данных или требованиях.',
+  uncertain: 'Модель не смогла однозначно подтвердить утверждения.',
+  invalid: 'Не удалось подтвердить формат оценки или цитаты. Повторите проверку.',
+  unavailable: 'Нет надёжной оценки. Проверьте подключение и повторите проверку.',
+};
+
+function showAssessment(parent: HTMLElement, review: Assessment) {
+  const block = document.createElement('div');
+  block.className = review.verdict === 'supported' ? 'assessment' : 'assessment danger';
+  const title = document.createElement('strong');
+  title.textContent = 'Смысловая проверка · ' + verdicts[review.verdict];
+  block.append(title);
+  for (const finding of review.findings) {
+    const quote = document.createElement('blockquote');
+    quote.textContent = '«' + finding.quote + '»';
+    const reason = document.createElement('p');
+    reason.textContent = finding.reason;
+    block.append(quote, reason);
+  }
+  if (review.omitted) {
+    const note = document.createElement('p');
+    note.textContent = 'Пропущено замечаний без точной цитаты — ' + review.omitted + '.';
+    block.append(note);
+  }
+  parent.append(block);
+}
+
+async function openPlan(doc: Agent, keepReview = false) {
   resetDialog();
   resetSession();
   el('session').value = '';
@@ -316,9 +365,12 @@ async function openPlan(doc: Agent) {
   }
   el('plan').textContent = pretty({ id: doc.id, generator: doc.generator, source: doc.source, plan });
   el('permission').hidden = !runtime;
-  el('target').textContent = runtime
-    ? 'Разрешаю передачу данных шагов llm в ' + destination(runtime)
-    : '';
+  el('semanticOptions').hidden = !runtime;
+  if (!keepReview || !runtime) {
+    el('semantic').checked = false;
+    el('requirements').value = '';
+  }
+  updatePermissions();
   el('run').textContent = active ? 'Запустить v' + doc.revision : 'Пробный запуск';
   rollback = !active && doc.history.some(row => row.id === doc.id);
   el('verification').hidden = active || (!rollback && doc.revision !== doc.base);
@@ -333,9 +385,6 @@ async function openPlan(doc: Agent) {
   el('publish').textContent = rollback ? 'Подтвердить откат с v' + doc.revision : 'Подтвердить результат и активировать версию';
   el('suiteFile').value = el('suite').value = '';
   el('verifyPermission').hidden = !runtime;
-  el('verifyTarget').textContent = runtime
-    ? 'Разрешаю передачу контрольных входов шагов llm в ' + destination(runtime)
-    : '';
   el('repairs').value = '0';
   el('repairAllow').checked = false;
   el('repairConsent').hidden = true;
@@ -445,7 +494,7 @@ el('run').onclick = () =>
   action(async () => {
     const send = el('allow').checked;
     clearResult();
-    const args = { inputs: JSON.parse(el('inputs').value), send };
+    const args = { inputs: JSON.parse(el('inputs').value), send, ...semanticOptions() };
     if (!args.inputs || Array.isArray(args.inputs) || typeof args.inputs !== 'object') {
       throw new Error('Укажите входные данные в формате объекта JSON');
     }
@@ -458,6 +507,10 @@ el('run').onclick = () =>
     const label = active ? 'Запуск v' + r.revision : 'Пробный запуск';
     el('timing').textContent = label + ' №' + r.run + ' · ' + r.elapsed_ms + ' мс';
     el('output').textContent = pretty(r.result);
+    if (r.semantic) {
+      showAssessment(el('assessment'), r.semantic);
+      if (r.semantic.verdict !== 'supported') return verdicts[r.semantic.verdict];
+    }
     return active ? label + ' №' + r.run + ' завершён.' : 'Пробный запуск завершён. Для выпуска проверьте независимые примеры.';
   });
 
@@ -544,6 +597,7 @@ function comparisons(report: CheckReport) {
       const title = document.createElement('h4');
       title.textContent = 'Пример ' + (n + 1) + (example.passed ? ' · Совпадает' : ' · Есть расхождения');
       row.append(title);
+      if (example.semantic) showAssessment(row, example.semantic);
       for (const [name, value] of [['Ожидалось', example.expected], ['Получено', example.actual],
         ['Расхождения', example.differences]] as const) {
         const heading = document.createElement('strong');
@@ -568,15 +622,20 @@ el('verify').onclick = () => action(async () => {
   if (current.runtime && !el('verifyAllow').checked) throw new Error('Подтвердите передачу контрольных входов модели.');
   const send = !!repairs || !!current.runtime;
   el('verifyAllow').checked = el('repairAllow').checked = false;
+  const options = JSON.stringify({repairs, send, ...semanticOptions()});
   const report = await api<CheckReport>('/' + current.id + '/verify',
-    `{"suite":${suite},"repairs":${repairs},"send":${send}}`);
+    '{"suite":' + suite + ',' + options.slice(1));
   if (report.id !== current.id) {
-    await openPlan(await api('/' + report.id));
+    await openPlan(await api('/' + report.id), true);
     el('suite').value = suite;
   }
   comparisons(report);
   if (!report.current) throw new Error('За время проверки началась другая проба или сменилась версия.');
-  if (!report.passed || !report.approval) throw new Error(report.repair_error || 'Есть расхождения. Выпуск заблокирован.');
+  if (!report.passed || !report.approval) {
+    const problem = report.cases.find(c => c.semantic && c.semantic.verdict !== 'supported')?.semantic;
+    const message = problem ? verdicts[problem.verdict] : 'Есть расхождения.';
+    throw new Error([message, report.repair_error, 'Выпуск заблокирован.'].filter(Boolean).join(' '));
+  }
   if (rollback && report.suite !== current.history[0]?.suite)
     throw new Error('Для отката загрузите набор активной версии.');
   approval = report.approval;
@@ -596,7 +655,7 @@ el('publish').onclick = () =>
       el('publish').hidden = true;
       throw error;
     });
-    await openPlan(await api('/' + id));
+    await openPlan(await api('/' + id), true);
     return 'Агент ' + name + ' активирован · v' + result.revision;
   });
 type GoalOption = { id: string; note: string };

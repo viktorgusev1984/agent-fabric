@@ -18,6 +18,27 @@ struct Options {
     #[arg(long)]
     key: Option<String>,
 }
+#[derive(Args)]
+struct RunOptions {
+    #[arg(long)]
+    send: bool,
+    /// Дополнительно отправить все входы и результат модели для смысловой проверки
+    #[arg(long, requires = "send")]
+    semantic: bool,
+    /// Файл с дополнительными требованиями для проверки
+    #[arg(long, requires = "semantic")]
+    requirements: Option<PathBuf>,
+}
+impl RunOptions {
+    fn body(self, mut data: V) -> Result<V> {
+        data["send"] = self.send.into();
+        data["semantic"] = self.semantic.into();
+        if let Some(path) = self.requirements {
+            data["requirements"] = read_limited(fs::File::open(path)?, 8192)?.into();
+        }
+        Ok(data)
+    }
+}
 #[derive(Subcommand)]
 enum Command {
     /// Сравнить черновик с активной версией без публикации и доставки
@@ -207,15 +228,15 @@ enum Command {
     Trial {
         id: String,
         input: Option<PathBuf>,
-        #[arg(long)]
-        send: bool,
+        #[command(flatten)]
+        options: RunOptions,
     },
     /// Проверить на независимом наборе. При расхождениях код выхода 2
     Verify {
         id: String,
         suite: PathBuf,
-        #[arg(long)]
-        send: bool,
+        #[command(flatten)]
+        options: RunOptions,
         #[arg(long, default_value_t = 0)]
         repairs: u8,
     },
@@ -299,8 +320,8 @@ enum Command {
     Invoke {
         name: String,
         input: PathBuf,
-        #[arg(long)]
-        send: bool,
+        #[command(flatten)]
+        options: RunOptions,
         #[arg(long)]
         expected: Option<String>,
     },
@@ -517,22 +538,23 @@ pub fn run() -> Result<i32> {
         Trial {
             id,
             input: file,
-            send,
+            options,
         } => catalog(
             "trial",
             &id,
-            json!({"inputs":file.map(|p|provider::object(&read(p)?)).transpose()?,"send":send}),
+            options
+                .body(json!({"inputs":file.map(|p|provider::object(&read(p)?)).transpose()?}))?,
         )?,
         Verify {
             id,
             suite,
-            send,
+            options,
             repairs,
         } => {
             let report = catalog(
                 "verify",
                 &id,
-                json!({"suite":input(suite)?,"send":send,"repairs":repairs}),
+                options.body(json!({"suite":input(suite)?,"repairs":repairs}))?,
             )?;
             if report["approval"].is_null() {
                 code = 2;
@@ -600,14 +622,19 @@ pub fn run() -> Result<i32> {
         Invoke {
             name,
             input: file,
-            send,
+            options,
             expected,
         } => catalog(
             "invoke",
             "",
-            json!({"name":name,"inputs":provider::object(&read(file)?)?,"send":send,"expected":expected}),
+            options.body(
+                json!({"name":name,"inputs":provider::object(&read(file)?)?,"expected":expected}),
+            )?,
         )?,
     };
+    if result.get("semantic").is_some() && result["semantic"]["verdict"] != "supported" {
+        code = 2;
+    }
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(code)
 }

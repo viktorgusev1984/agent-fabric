@@ -658,6 +658,72 @@ test('malformed JSON can be regenerated without echoing unparsed content', async
   assert.equal(calls[1].reasoning_effort, undefined);
 });
 
+const supported = JSON.stringify({verdict:'supported', findings:[]});
+const extraDeadline = JSON.stringify({verdict:'unsupported', findings:[{quote:'до пятницы',reason:'Срок не задан'}]});
+
+test('studio shows unsupported deadlines, protects local assertions and invalidates edited evidence', async t => {
+  const { calls, answers, settings } = await generationFixture(t);
+  const { url } = await start(t, settings);
+  const reply = 'Обсудили макет. Сдать до пятницы.';
+  answers.push(read('examples/agents/meeting-plan.json'), reply, extraDeadline, reply, extraDeadline, reply, supported);
+  await exec(process.execPath, ['tests/agents.ts', new URL(url).port, 'semantic'], {timeout: 15000});
+  assert.equal(calls.length, 7);
+  assert.doesNotMatch(JSON.stringify(calls.slice(1)), /локальная проверка/);
+  assert.doesNotMatch(JSON.stringify(calls.slice(0,6)), /согласован/);
+  assert.deepEqual(JSON.parse(calls[6].messages[1].content), {
+    inputs:{title:'Итоги',notes:'Обсудили макет'},result:'Итоги\n'+reply,requirements:'Срок до пятницы согласован'
+  });
+});
+
+test('semantic review fails closed, counts extra calls and never feeds evidence to plan repair', async t => {
+  const {calls,answers,cli} = await generationFixture(t);
+  const plan = JSON.parse(read('examples/agents/meeting-plan.json'));
+  answers.push(JSON.stringify(plan));
+  const {id} = await cli('generate','minutes','examples/agents/meeting-session.json','--send');
+  const suite = join(home(t),'suite.json');
+  const inputs = {title:'Собрание',notes:'Предложили вариант оформления'};
+  writeFileSync(suite,JSON.stringify({cases:[{inputs,text:{all:['Собрание'],any:[],review:false}}]}));
+  const verify = (...args: string[]) => cli('verify',id,suite,'--semantic',...args);
+  await assert.rejects(verify());
+  const evidence = join(home(t),'requirements.txt');
+  writeFileSync(evidence,'password=example');
+  await assert.rejects(verify('--send','--requirements',evidence));
+  assert.equal(calls.length,1);
+  answers.push('Предложили вариант оформления',supported);
+  const ok = await verify('--send');
+  assert.equal(ok.usage.model_calls,2);
+  assert.equal(ok.review,true);
+  assert.ok(ok.approval);
+  await assert.rejects(cli('publish',id,'--approve',ok.approval));
+  const uncertain = JSON.stringify({verdict:'uncertain',findings:[{quote:'макет',reason:'Неясно'}]});
+  for (const response of [extraDeadline, 'garbage', 503, uncertain]) {
+    answers.push('Предложили макет',response);
+    await assert.rejects(verify('--send','--repairs','1'), (e:any) => {
+      const report = JSON.parse(e.stdout);
+      assert.equal(report.approval,undefined);
+      assert.equal(report.failures,1);
+      assert.equal(report.repair_error,undefined);
+      assert.equal(report.cases[0].semantic.verdict,response === uncertain ? 'uncertain' : response === 503 ? 'unavailable' : 'invalid');
+      return e.code === 2;
+    });
+  }
+  await assert.rejects(cli('publish',id,'--approve',ok.approval,'--review'));
+  plan.steps[0].instruction += ' Используй только подтверждённые факты.';
+  answers.push('Сдать до пятницы',extraDeadline,JSON.stringify(plan),'Предложили вариант оформления',supported);
+  const fixed = await verify('--send','--repairs','1');
+  assert.equal(fixed.previous[0].cases[0].semantic.verdict,'unsupported');
+  assert.notEqual(fixed.id,id);
+  const repair = JSON.stringify(calls.at(-3));
+  assert.match(repair,/unsupported_claim/);
+  assert.doesNotMatch(repair,/пятницы|Собрание|вариант оформления|Срок не задан/);
+  await cli('publish',fixed.id,'--approve',fixed.approval,'--review');
+  const file = join(home(t),'input.json');
+  writeFileSync(file, JSON.stringify(inputs));
+  answers.push('Сдать до пятницы',extraDeadline);
+  await assert.rejects(cli('invoke','minutes',file,'--send','--semantic'),(e:any) =>
+    e.code === 2 && JSON.parse(e.stdout).semantic.verdict === 'unsupported');
+});
+
 test('agent studio verifies free text, requires review and reopens the active plan for new inputs', async t => {
   const { calls, answers, settings } = await generationFixture(t);
   const { url } = await start(t, settings);

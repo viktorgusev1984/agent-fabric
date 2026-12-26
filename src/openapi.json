@@ -1719,6 +1719,15 @@
             "type": "object",
             "title": "Inputs"
           },
+          "semantic": {
+            "type": "boolean",
+            "default": false,
+            "description": "Review all inputs and the final result with the pinned runtime. Requires send."
+          },
+          "requirements": {
+            "type": "string",
+            "description": "Additional owner-supplied evidence for semantic review only, up to 8192 UTF-8 bytes."
+          },
           "send": {
             "type": "boolean",
             "title": "Send",
@@ -1938,6 +1947,15 @@
             ],
             "title": "Inputs"
           },
+          "semantic": {
+            "type": "boolean",
+            "default": false,
+            "description": "Review all inputs and the final result with the pinned runtime. Requires send."
+          },
+          "requirements": {
+            "type": "string",
+            "description": "Additional owner-supplied evidence for semantic review only, up to 8192 UTF-8 bytes."
+          },
           "send": {
             "type": "boolean",
             "title": "Send",
@@ -2017,6 +2035,15 @@
           "suite"
         ],
         "properties": {
+          "semantic": {
+            "type": "boolean",
+            "default": false,
+            "description": "Review all inputs and the final result with the pinned runtime. Requires send."
+          },
+          "requirements": {
+            "type": "string",
+            "description": "Additional owner-supplied evidence for semantic review only, up to 8192 UTF-8 bytes."
+          },
           "send": {
             "type": "boolean",
             "default": false

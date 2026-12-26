@@ -26,6 +26,10 @@
     #comparisons section {border-left:3px solid #197443; padding-left:12px; min-width:0}
     #comparisons .failed {border-color:#b33434}
     #comparisons pre {margin:6px 0 12px}
+    .assessment {border-left:3px solid #197443; padding:10px 14px; margin:10px 0; background:#f7f9fc}
+    .assessment.danger {border-color:#b33434}
+    .assessment blockquote {margin:12px 0 4px; white-space:pre-wrap; color:var(--ink)}
+    .assessment p {margin:0}
     #goals {grid-column:1/-1}
     #goals section {display:grid; gap:12px; min-width:0}
     #goalControl, #goalChoices, #recentGoals {display:flex; flex-wrap:wrap; gap:8px}
@@ -211,12 +215,21 @@
         <details><summary>Инструкции, схема входов и полный план</summary><pre id="plan"></pre></details>
         <div id="inputForm" class="stack"></div>
         <details><summary>Входные данные в JSON</summary><textarea aria-label="Входные данные в JSON" id="inputs" rows="8" spellcheck="false"></textarea></details>
+        <div id="semanticOptions" class="stack" hidden>
+          <label class="check"><input type="checkbox" id="semantic">Проверять смысл результата при запуске и проверке примеров</label>
+          <div class="stack" id="semanticContext" hidden>
+            <p>Модель сверит ответ со всеми входными полями и указанными ниже требованиями. Один дополнительный вызов на каждый результат, включая повторы после исправлений. Замечания блокируют активацию. Модель может ошибаться.</p>
+            <label>Дополнительные требования для проверки (необязательно)
+              <textarea rows="3" id="requirements" placeholder="Укажите только согласованные условия. Не добавляйте секреты."></textarea>
+            </label>
+          </div>
+        </div>
         <label id="permission" class="check"><input id="allow" type="checkbox"><span id="target"></span></label>
         <div class="row">
           <button id="run" class="primary"></button>
           <button id="reset">Вернуть пример</button>
         </div>
-        <div id="result" hidden><h3 id="timing"></h3><pre id="output"></pre></div>
+        <div id="result" hidden><h3 id="timing"></h3><div id="assessment"></div><pre id="output"></pre></div>
         <section id="verification">
           <h3 id="verifyTitle">Проверка перед активацией</h3>
           <p id="verifyHelp"></p>
