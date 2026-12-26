@@ -137,6 +137,8 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
         ["api", "agents"] => catalog::handle(f, "list", "", &V::Null)?,
         ["api", "agents", "factory-map"] => overview::map(f, None)?,
         ["api", "agents", "factory-map", id] => overview::map(f, Some(id))?,
+        ["api", "agents", "history"] => history::index()?,
+        ["api", "agents", "history", id] => history::inspect(id)?,
         ["api", "agents", "clients"] => harness::clients()?,
         ["api", "agents", "triggers"] => goals::triggers::show(f, None)?,
         ["api", "agents", "triggers", id] => goals::triggers::show(f, Some(id))?,
@@ -223,6 +225,12 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
             goals::recover(f, id, b["send"] == true, b["target"].as_str())
         }
         ["api", "agents", "discuss"] => overview::discuss(b),
+        ["api", "agents", action @ ("preview" | "draft")] if b["history"].is_string() => {
+            ensure!(b["session"] == "", "Выберите один источник сессии");
+            let mut selected = b.clone();
+            selected["session"] = history::open(text(&b["history"])?, b["replies"] == true)?.into();
+            catalog::handle(f, action, "", &selected)
+        }
         ["api", "agents", action] => catalog::handle(f, action, "", b),
         ["api", "agents", id, action] => catalog::handle(f, action, id, b),
         _ => Err(absent("Команда не найдена")),

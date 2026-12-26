@@ -220,3 +220,7 @@ dialog .actions {justify-content:flex-end;gap:10px;padding:16px 24px;border-top:
 .comparison {padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:#f8f9fb}
 .comparison p {margin:5px 0}
 .comparison.proposed {border-color:#b9dfcf;background:#f1fbf6}
+.stack,.choices {display:grid;gap:12px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.choices {gap:5px;max-height:230px;overflow:auto}
+.choices button {justify-content:start;text-align:left;overflow-wrap:anywhere;white-space:normal}
+#chosen {padding:10px;background:#eef2ff;border-radius:8px}

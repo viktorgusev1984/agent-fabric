@@ -44,6 +44,46 @@ async function action(work: () => Promise<string | void>) {
   }
 }
 
+type SessionRow = {id:string;client:string;project:string;modified:string;bytes:number};
+let sessions: SessionRow[] = [], selectedSession = '';
+function resetSession(){
+  selectedSession = '';
+  el('chosen').hidden = true;
+  el('turnList').replaceChildren();
+  forgetPreview();
+}
+function renderHistory(){
+  const query = el('searchHistory').value.trim().toLowerCase();
+  const matches = sessions.filter(row => [row.client,row.modified,row.project].join(' ').toLowerCase().includes(query));
+  el('historyCount').textContent = sessions.length
+    ? 'Показано ' + Math.min(100,matches.length) + ' из ' + matches.length + '. Для поиска по дате используйте ГГГГ-ММ-ДД (UTC).'
+    : 'История пуста. Укажите профили в FABRIC_HISTORY через запятую перед запуском сервера или выберите файл ниже.';
+  el('sessions').replaceChildren();
+  for(const row of matches.slice(0,100)){
+    const title = [new Date(row.modified).toLocaleString(),row.client,row.project, Math.ceil(row.bytes/1024)+' КиБ'].join(' · ');
+    goalButton(el('sessions'),title,async()=>{
+      resetSession();
+      el('session').value = el('turns').value = '';
+      const info = await api<{count:number;turns:{turn:number;label:string}[]}>('/history/'+row.id);
+      selectedSession = row.id;
+      el('chosen').hidden = false;
+      el('chosenTitle').textContent = title;
+      el('turnList').textContent = 'Реплик — '+info.count+'. Нажмите для выбора одной или задайте диапазон выше. Показаны первые '+info.turns.length+'.';
+      for(const item of info.turns) goalButton(el('turnList'),item.turn+' · '+item.label,async()=>{
+        el('turns').value = item.turn+':'+item.turn;
+        forgetPreview();
+        return 'Выбрана реплика '+item.turn;
+      });
+    });
+  }
+}
+el('removeSession').onclick = () => {resetSession();el('turns').value='';};
+el('searchHistory').oninput = renderHistory;
+el('loadHistory').onclick = () => action(async()=>{
+  sessions = await api<SessionRow[]>('/history');
+  renderHistory();
+});
+
 async function read(id: string) {
   const file = el(id).files?.[0];
   if (!file || file.size > 12 * 1024 * 1024) throw new Error('Выберите файл до 12 МиБ');
@@ -91,7 +131,7 @@ function sample() {
 }
 
 async function openPlan(doc: Agent) {
-  forgetPreview();
+  resetSession();
   el('session').value = '';
   el('create').hidden = true;
   el('editor').hidden = false;
@@ -165,7 +205,7 @@ async function openPlan(doc: Agent) {
 
 el('new').onclick = () =>
   action(async () => {
-    forgetPreview();
+    resetSession();
     clearResult();
     current = null;
     el('inputs').value = el('turns').value = el('name').value = el('session').value = '';
@@ -176,13 +216,14 @@ el('new').onclick = () =>
   });
 for (const id of ['name', 'turns', 'session', 'replies', 'client']) el(id).oninput = forgetPreview;
 
+el('session').oninput = resetSession;
 el('preview').onclick = () =>
   action(async () => {
     forgetPreview();
     const request = {
       ...(el("client").value ? { client: el("client").value } : {}),
       name: el('name').value.trim(),
-      session: await read('session'),
+      ...(selectedSession ? {history:selectedSession,session:''} : {session:await read('session')}),
       turns: el('turns').value.trim() || null,
       replies: el('replies').checked,
     };
@@ -375,7 +416,7 @@ const goalLabels: Record<string, string> = {
   succeeded: 'Готово', partial: 'Доставка не завершена', stopped: 'Остановлен',
 };
 
-function goalButton(parent: HTMLElement, label: string, work: () => Promise<void>) {
+function goalButton(parent: HTMLElement, label: string, work: () => Promise<void|string>) {
   const button = document.createElement('button');
   button.textContent = label;
   button.onclick = () => action(work);

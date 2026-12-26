@@ -819,15 +819,57 @@
       }
     },
     "/api/agents/discuss": {
-      "post": {"summary":"Discuss a previewed node without executing changes","operationId":"discuss_node",
-        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Discuss"}}}},
-        "responses":{"200":{"description":"Advisory text"}}}
+      "post": {
+        "summary": "Discuss a previewed node without executing changes",
+        "operationId": "discuss_node",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Discuss"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Advisory text"
+          }
+        }
+      }
     },
     "/api/agents/factory-map": {
-      "get": {"summary":"Versions, shared components and measured runs","operationId":"factory_map","responses":{"200":{"description":"Factory map"}}}
+      "get": {
+        "summary": "Versions, shared components and measured runs",
+        "operationId": "factory_map",
+        "responses": {
+          "200": {
+            "description": "Factory map"
+          }
+        }
+      }
     },
     "/api/agents/factory-map/{pid}": {
-      "get": {"summary":"Origin by goal ID or artifact hash","operationId":"factory_origin","parameters":[{"name":"pid","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"Filtered map"}}}
+      "get": {
+        "summary": "Origin by goal ID or artifact hash",
+        "operationId": "factory_origin",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Filtered map"
+          }
+        }
+      }
     },
     "/api/agents/clients": {
       "get": {
@@ -1120,7 +1162,12 @@
             "name": "Idempotency-Key",
             "in": "header",
             "description": "Event key scoped to this agent across the CLI and HTTP API. Visible ASCII except commas.",
-            "schema": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-+\\x2d-~]+$" }
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[!-+\\x2d-~]+$"
+            }
           }
         ],
         "requestBody": {
@@ -1134,7 +1181,6 @@
           "required": true
         },
         "responses": {
-          "409": { "description": "Conflicting event or stale decision" },
           "200": {
             "description": "Successful Response",
             "content": {
@@ -1142,6 +1188,9 @@
                 "schema": {}
               }
             }
+          },
+          "409": {
+            "description": "Conflicting event or stale decision"
           },
           "422": {
             "description": "Validation Error",
@@ -1161,18 +1210,35 @@
         "summary": "Stop this goal at an action boundary",
         "operationId": "stop_goal",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
-            "application/json": { "schema": { "$ref": "#/components/schemas/StopGoal" } }
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StopGoal"
+              }
+            }
           }
         },
         "responses": {
-          "200": { "description": "Goal state" },
-          "409": { "description": "Conflicting action or stale decision" },
-          "422": { "description": "Validation error" }
+          "200": {
+            "description": "Goal state"
+          },
+          "409": {
+            "description": "Conflicting action or stale decision"
+          },
+          "422": {
+            "description": "Validation error"
+          }
         }
       }
     },
@@ -1181,18 +1247,35 @@
         "summary": "Suggest a source without granting approval",
         "operationId": "suggest_goal",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
-            "application/json": { "schema": { "$ref": "#/components/schemas/SuggestGoal" } }
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuggestGoal"
+              }
+            }
           }
         },
         "responses": {
-          "200": { "description": "Suggestion" },
-          "409": { "description": "Conflicting action or stale decision" },
-          "422": { "description": "Validation error" }
+          "200": {
+            "description": "Suggestion"
+          },
+          "409": {
+            "description": "Conflicting action or stale decision"
+          },
+          "422": {
+            "description": "Validation error"
+          }
         }
       }
     },
@@ -1201,18 +1284,35 @@
         "summary": "Review a future rule or roll it back",
         "operationId": "review_goal",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
-            "application/json": { "schema": { "$ref": "#/components/schemas/ReviewGoal" } }
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewGoal"
+              }
+            }
           }
         },
         "responses": {
-          "200": { "description": "Goal state" },
-          "409": { "description": "Conflicting action or stale decision" },
-          "422": { "description": "Validation error" }
+          "200": {
+            "description": "Goal state"
+          },
+          "409": {
+            "description": "Conflicting action or stale decision"
+          },
+          "422": {
+            "description": "Validation error"
+          }
         }
       }
     },
@@ -1221,16 +1321,31 @@
         "summary": "Continue an interrupted goal or reconcile a partial delivery",
         "operationId": "recover_goal",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "requestBody": {
           "content": {
-            "application/json": { "schema": { "$ref": "#/components/schemas/RecoverGoal" } }
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoverGoal"
+              }
+            }
           }
         },
         "responses": {
-          "200": { "description": "Current goal state" },
-          "409": { "description": "Run busy or not recoverable" }
+          "200": {
+            "description": "Current goal state"
+          },
+          "409": {
+            "description": "Run busy or not recoverable"
+          }
         }
       }
     },
@@ -1269,6 +1384,48 @@
             }
           }
         }
+      }
+    },
+    "/api/agents/history": {
+      "get": {
+        "summary": "history",
+        "operationId": "history",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/history/{id}": {
+      "get": {
+        "summary": "history_turns",
+        "operationId": "history_turns",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     }
   },
@@ -1350,9 +1507,24 @@
         "title": "Decision"
       },
       "Discuss": {
-        "type":"object","additionalProperties":false,
-        "properties":{"prompt":{"type":"string"},"profile":{"type":"object"},"send":{"type":"boolean"}},
-        "required":["prompt","profile","send"]
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prompt": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "object"
+          },
+          "send": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "prompt",
+          "profile",
+          "send"
+        ]
       },
       "Draft": {
         "properties": {
@@ -1403,6 +1575,9 @@
           "client": {
             "type": "string",
             "title": "Client"
+          },
+          "history": {
+            "type": "string"
           }
         },
         "additionalProperties": false,
@@ -1486,6 +1661,9 @@
           "client": {
             "type": "string",
             "title": "Client"
+          },
+          "history": {
+            "type": "string"
           }
         },
         "additionalProperties": false,
@@ -1959,8 +2137,12 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "target": { "type": "string" },
-          "send": { "type": "boolean" }
+          "target": {
+            "type": "string"
+          },
+          "send": {
+            "type": "boolean"
+          }
         }
       },
       "Goal": {

@@ -9,6 +9,9 @@ fn compact_record(record: &mut V, replies: bool) {
         return;
     };
     match row.get("type").and_then(V::as_str) {
+        Some("response_item" | "turn_context") => {
+            row.remove("payload");
+        }
         Some("system") => {
             row.remove("systemPayload");
         }
@@ -47,7 +50,12 @@ fn compact_record(record: &mut V, replies: bool) {
 pub fn generation_input(path: PathBuf, replies: bool) -> Result<String> {
     const MAX_FILE: u64 = 64 * 1024 * 1024;
     const MAX_LINE: u64 = 2 * 1024 * 1024;
-    let input = fs::File::open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(input.metadata()?.is_file(), "Выберите обычный файл");
     let size = input.metadata()?.len();
     if size <= LIMIT as u64 {
         return read_limited(input, LIMIT);
@@ -335,6 +343,50 @@ pub fn inspect(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Ve
         }
     }
     let head = records.first().context("Нет записей")?;
+    // Native rollouts mirror messages as response items. Use only explicit
+    // user events, never developer instructions, tool output or reasoning.
+    if head["type"] == "session_meta" {
+        let id = identifier(&head["payload"]["id"]).context("Нет идентификатора сессии")?;
+        ensure!(
+            head["payload"]["source"].get("subagent").is_none(),
+            "Нужна сессия владельца"
+        );
+        let mut messages = vec![];
+        for r in &records[1..] {
+            ensure!(r["type"] != "session_meta", "Смешаны сессии");
+            if r["type"] != "event_msg" {
+                continue;
+            }
+            let event = &r["payload"];
+            match event["type"].as_str() {
+                Some("user_message" | "agent_message") => {
+                    let kind = if event["type"] == "user_message" {
+                        "user"
+                    } else {
+                        "assistant"
+                    };
+                    messages
+                        .push(json!({"type":kind,"message":{"content":text(&event["message"])?}}));
+                }
+                Some("thread_rolled_back") => {
+                    let n = event["num_turns"].as_u64().context("Нет длины отката")?;
+                    for _ in 0..n {
+                        let pos = messages
+                            .iter()
+                            .rposition(|m| m["type"] == "user")
+                            .context("Некорректный откат")?;
+                        messages.truncate(pos);
+                    }
+                }
+                _ => (),
+            }
+        }
+        let (_, start, turns, excluded) = inspect(
+            &json!({"sessionId":id,"messages":messages}).to_string(),
+            spec,
+        )?;
+        return Ok(("rollout", start, turns, excluded));
+    }
     let session = identifier(&head["sessionId"]).context("Нужна одна сессия с sessionId")?;
     let (format, data) = if records.len() == 1 && head.get("messages").is_some() {
         ("json", list(&head["messages"])?.as_slice())

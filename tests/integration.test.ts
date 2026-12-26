@@ -1067,3 +1067,42 @@ test('text steps distinguish JSON inputs from output and refuse wrapped results 
   assert.deepEqual(JSON.parse(calls[0].messages[1].content), {notes:'Release approved'});
   assert.ok((await cli('verify', id, suite, '--send')).approval);
 });
+
+test('history is opt-in, excludes links, and rechecks the selected revision', async t => {
+  const { dir, settings } = native(t);
+  const d = join(dir,'.qwen','projects','sample','chats');
+  const fs = await import('node:fs');
+  fs.mkdirSync(d,{recursive:true});
+  const file=join(d,'sample.json');
+  writeFileSync(file,read(sample('session')));
+  fs.symlinkSync(file,join(d,'alias.json'));
+  const config={...settings,HOME:dir,FABRIC_HISTORY:''};
+  assert.deepEqual(await (await start(t,config)).request('api/agents/history'),[]);
+  const {request}=await start(t,{...config,FABRIC_HISTORY:'work'});
+  const items=await request('api/agents/history');
+  assert.equal(items.length,1);
+  assert.ok(!JSON.stringify(items).includes(dir));
+  const history=items[0].id;
+  const detail=await request('api/agents/history/'+history);
+  assert.equal(detail.count,3);
+  assert.doesNotMatch(JSON.stringify(detail),/нашлась/);
+  const body={name:'urgent',session:'',history,turns:'1:2'};
+  const {fingerprint}=await request('api/agents/preview',body);
+  await request('api/agents/preview',{...body,history:file},409);
+  writeFileSync(file,read(sample('session'))+' ');
+  await request('api/agents/draft',{...body,fingerprint,response:read(sample('plan'))},409);
+});
+
+test('native rollouts use owner events after rollback and reject mixed sessions', async t => {
+  const {request}=await start(t);
+  const lines=[{type:'session_meta',payload:{id:'sample'}},
+    {type:'response_item',payload:{type:'message',role:'user',content:'private'}},
+    ...['Count items','private'].map(message=>({type:'event_msg',payload:{type:'user_message',message}})),
+    {type:'event_msg',payload:{type:'thread_rolled_back',num_turns:1}}];
+  const preview=(status=200)=>request('api/agents/preview',{name:'items',session:lines.map(v=>JSON.stringify(v)).join('\n')},status);
+  const result=await preview();
+  assert.equal(result.source.format,'rollout');
+  assert.deepEqual(JSON.parse(result.messages[1].content),[{turn:1,owner:'Count items',tools:[]}]);
+  lines.push(lines[0]);
+  await preview(400);
+});

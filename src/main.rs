@@ -74,6 +74,7 @@ mod generation;
 mod gitlab;
 mod goals;
 mod harness;
+mod history;
 mod lab;
 mod learning;
 mod mcp;

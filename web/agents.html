@@ -133,6 +133,16 @@
           <label class="fill">Идентификатор агента<input id="name" placeholder="urgent" maxlength="48"></label>
           <label>Реплики владельца<input id="turns" placeholder="1:5 или все"></label>
         </div>
+        <details id="localHistory">
+          <summary>Выбрать из локальной истории CLI</summary>
+          <section class="stack">
+            <div class="row"><input class="fill" id="searchHistory" placeholder="Проект, профиль или дата" aria-label="Поиск сессий"><button id="loadHistory">Обновить список</button></div>
+            <small id="historyCount">Загрузите список. Содержимое открывается только при выборе сессии.</small>
+            <div class="choices" id="sessions"></div>
+            <div id="turnList" class="choices"></div>
+          </section>
+        </details>
+        <div id="chosen" hidden><span id="chosenTitle"></span> <button id="removeSession">Убрать сессию</button></div>
         <label>Сессия CLI<input id="session" type="file" accept=".json,.jsonl"></label>
         <label class="check"><input id="replies" type="checkbox">Добавить текст ответов ассистента</label>
         <div><button id="preview" class="primary">Проверить фрагмент</button></div>
