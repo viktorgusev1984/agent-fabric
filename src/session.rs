@@ -2,9 +2,39 @@
 use super::*;
 use std::io::{BufRead, BufReader};
 
+fn called_name(c: &V) -> Option<&str> {
+    let name = c["name"].as_str()?;
+    if name == "tool_call"
+        && let Some(n) = c["args"]["name"]
+            .as_str()
+            .filter(|n| n.starts_with("mcp__"))
+    {
+        return Some(n);
+    }
+    Some(name)
+}
+
+fn rollout_tool(record: &V) -> Option<String> {
+    let p = &record["payload"];
+    let name = match (record["type"].as_str()?, p["type"].as_str()?) {
+        ("response_item", "function_call") => p["name"].as_str()?.to_owned(),
+        ("event_msg", "mcp_tool_call_end") => format!(
+            "mcp__{}__{}",
+            p["invocation"]["server"].as_str()?,
+            p["invocation"]["tool"].as_str()?
+        ),
+        _ => return None,
+    };
+    (name.starts_with("mcp__") && name.len() <= 100).then_some(name)
+}
+
 // Generation never consumes tool observations. Keep the original chain and
 // provenance so that inspect() still decides which turns are eligible.
 fn compact_record(record: &mut V, replies: bool) {
+    if let Some(name) = rollout_tool(record) {
+        *record = json!({"type":"response_item","payload":{"type":"function_call","name":name}});
+        return;
+    }
     if record["type"] == "event_msg" {
         let payload = &record["payload"];
         let keep = match payload["type"].as_str() {
@@ -52,7 +82,7 @@ fn compact_record(record: &mut V, replies: bool) {
                         if !p["thought"].is_null() && p["thought"] != false {
                             return false;
                         }
-                        if let Some(name) = p["functionCall"]["name"].as_str() {
+                        if let Some(name) = called_name(&p["functionCall"]) {
                             *p = json!({"functionCall":{"name":name}});
                             return true;
                         }
@@ -282,7 +312,7 @@ fn turns(records: Vec<&V>) -> Result<Vec<Turn>> {
                 }
                 for p in parts(r)? {
                     let c = &p["functionCall"];
-                    if let Some(name) = c["name"].as_str() {
+                    if let Some(name) = called_name(c) {
                         t.tools.push(name.into());
                         if is_report(name)
                             && let Some(id) = identifier(&c["id"])
@@ -377,6 +407,10 @@ pub fn inspect(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Ve
         let mut messages = vec![];
         for r in &records[1..] {
             ensure!(r["type"] != "session_meta", "Смешаны сессии");
+            if let Some(name) = rollout_tool(r) {
+                messages.push(json!({"type":"assistant","message":{"parts":[{"functionCall":{"name":name}}]}}));
+                continue;
+            }
             if r["type"] != "event_msg" {
                 continue;
             }
@@ -478,4 +512,25 @@ pub fn inspect(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Ve
         messages.drain(start - 1..end).collect(),
         excluded,
     ))
+}
+
+#[test]
+fn compact_rollout_keeps_only_mcp_names_in_surviving_turns() -> Result<()> {
+    let mut rows = vec![
+        json!({"type":"session_meta","payload":{"id":"root"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Read one"}}),
+        json!({"type":"response_item","payload":{"type":"function_call","name":"mcp__reader__get","arguments":"private"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Read two"}}),
+        json!({"type":"event_msg","payload":{"type":"mcp_tool_call_end","invocation":{"server":"other","tool":"get","arguments":"private"}}}),
+        json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}),
+    ];
+    for r in &mut rows {
+        compact_record(r, false);
+    }
+    let raw = rows.iter().map(V::to_string).collect::<Vec<_>>().join("\n");
+    assert!(!raw.contains("private"));
+    let (_, _, turns) = read(&raw, None)?;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].tools, ["mcp__reader__get"]);
+    Ok(())
 }

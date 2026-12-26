@@ -55,6 +55,9 @@ fn label(v: &V, max: usize) -> Result<&str> {
     Ok(s)
 }
 pub fn validate(p: &V, turns: &V) -> Result<bool> {
+    validate_bound(p, turns, &V::Null)
+}
+pub fn validate_bound(p: &V, turns: &V, grants: &V) -> Result<bool> {
     bounded(p, 48 * 1024)?;
     ensure!(
         p.get("unsupported").is_none(),
@@ -108,6 +111,11 @@ pub fn validate(p: &V, turns: &V) -> Result<bool> {
         "Все входы и шаги должны вести к последнему шагу output"
     );
     check_inputs(p, &p["example"])?;
+    tools::validate(p, grants)?;
+    ensure!(
+        !grants.is_object() || calls == 0,
+        "Статический MCP не отправляет результаты в LLM"
+    );
     Ok(calls > 0)
 }
 fn validate_step<'a>(
@@ -129,7 +137,7 @@ fn validate_step<'a>(
         .collect::<Result<HashSet<_>>>()
         .context("sources")?;
     ensure!(
-        (1..=16).contains(&refs.len())
+        ((1..=16).contains(&refs.len()) || (op == "mcp" && refs.is_empty()))
             && refs.len() == sources.len()
             && refs.iter().all(|k| kinds.contains_key(k)),
         "sources должен содержать от 1 до 16 разных имён входов или предыдущих шагов"
@@ -143,7 +151,7 @@ fn validate_step<'a>(
         "Реплика вне выборки"
     );
     used.extend(refs.iter().copied());
-    if !matches!(op, "bundle" | "llm" | "render") {
+    if !matches!(op, "bundle" | "llm" | "render" | "mcp") {
         let expected = if op == "pick" { "object" } else { "array" };
         let kind = kinds[text(&sources[0])?];
         ensure!(refs.len() == 1, "sources должен содержать ровно один вход");
@@ -158,6 +166,11 @@ fn validate_step<'a>(
         label(&step["field"], 240).context("field должен содержать одно имя поля")?;
     }
     let result = match op {
+        "mcp" => {
+            keys.push("tool");
+            label(&step["tool"], 100)?;
+            "unknown"
+        }
         "pick" => "unknown",
         "sum" | "count" => "number",
         "bundle" | "group_count" => "object",
@@ -255,7 +268,7 @@ pub(crate) fn validate_packet(step: &V, args: &V) -> Result<()> {
     let mut used = HashSet::new();
     validate_step(step, &step["evidence"], &kinds, &mut used)?;
     ensure!(
-        step["op"] != "llm" && used.len() == names.len(),
+        step["op"] != "llm" && step["op"] != "mcp" && used.len() == names.len(),
         "Недопустимый шаг"
     );
     Ok(())
@@ -263,6 +276,7 @@ pub(crate) fn validate_packet(step: &V, args: &V) -> Result<()> {
 pub(crate) fn perform(s: &V, args: V, model: &V, timeout: Duration) -> Result<V> {
     let op = text(&s["op"])?;
     match op {
+        "mcp" => bail!("Нужен разрешённый запуск MCP"),
         "bundle" => return Ok(args),
         "llm" => {
             return provider::infer(

@@ -88,6 +88,7 @@ mod provider;
 mod semantic;
 mod server;
 mod session;
+mod tools;
 
 fn main() {
     // Only the owner should see the database, raw inputs and generated reports.

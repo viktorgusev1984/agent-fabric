@@ -79,9 +79,9 @@ pub fn compile(mut proposal: V) -> Result<V> {
     Ok(proposal)
 }
 
-fn validate(plan: &V, turns: &V) -> Result<bool> {
-    let calls = plan::validate(plan, turns)?;
-    if !calls {
+fn validate(plan: &V, preview: &V) -> Result<bool> {
+    let calls = plan::validate_bound(plan, &preview["source"]["turns"], &preview["tools"])?;
+    if !calls && !preview["tools"].is_object() {
         // Check the example without issuing approval or recording a trial.
         plan::execute(plan, &plan["example"], &V::Null)?;
     }
@@ -132,7 +132,6 @@ pub fn generate(preview: &V) -> Result<(V, bool, u64)> {
     let limit = policy["max_attempts"]
         .as_u64()
         .context("Настройте провайдера LLM")?;
-    let turns = &preview["source"]["turns"];
     let mut messages = preview["messages"].clone();
     let selection = parse(text(&messages[1]["content"])?)?;
     let sources: Vec<_> = list(&selection)?
@@ -184,7 +183,7 @@ pub fn generate(preview: &V) -> Result<(V, bool, u64)> {
                 ),
             ),
             Ok(plan) => match compile(plan.clone())
-                .and_then(|fixed| validate(&fixed, turns).map(|calls| (fixed, calls)))
+                .and_then(|fixed| validate(&fixed, preview).map(|calls| (fixed, calls)))
             {
                 Ok((fixed, calls)) => return Ok((fixed, calls, attempt)),
                 Err(error) => (Some(plan), error),

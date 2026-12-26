@@ -121,7 +121,7 @@ pub fn evaluate(doc: &V, suite: &V, semantic: Option<&semantic::Review<'_>>) -> 
     let mut cases = vec![];
     for (i, case) in list(&suite["cases"])?.iter().enumerate() {
         progress::emit("case", &(i + 1).to_string());
-        let output = plan::execute(&doc["plan"], &case["inputs"], &doc["runtime"])
+        let output = tools::run(doc, &case["inputs"])
             .with_context(|| format!("Проверка {} не выполнена", i + 1))?;
         provider::check(&output["result"])?;
         let mut result = compare(case, &output["result"]);

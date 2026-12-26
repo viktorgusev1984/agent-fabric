@@ -4,7 +4,7 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
@@ -520,6 +520,48 @@ test('owner audit rejects unsupported plans before storage and records complete 
   const {id} = await generate();
   const doc = await cli('agents',id);
   assert.deepEqual(doc.grounding.targets,Object.fromEntries(checks.map(c=>[c.target,c.turn])));
+});
+
+test('MCP rebinds an observed tool to new inputs with per-run consent and a pinned stdio server', async t => {
+  const {answers,settings,cli,calls} = await generationFixture(t);
+  const dir = home(t);
+  const file = (name:string, obj:unknown) => {
+    const path = join(dir,name+'.json');
+    writeFileSync(path,JSON.stringify(obj));
+    return path;
+  };
+  const tool = 'mcp__test__report_status';
+  const config = {bin:resolve(bin),args:['--home',dir,'mcp'],description:'Read status',params:{run_id:'string'},read_only:true};
+  settings.FABRIC_MCP_FILE=file('registry',{[tool]:config});
+  const session=file('session',{sessionId:'test',messages:[
+    {type:'user',message:{content:'Read report status by run_id'}},
+    {type:'assistant',message:{parts:[{functionCall:{name:'tool_call',args:{name:tool,arguments:{run_id:'recorded-value'}}}}]}}
+  ]});
+  const plan={name:'Status',purpose:'Read report status',inputs:[{name:'run_id',type:'text',description:'ID'}],
+    steps:[{id:'lookup',op:'mcp',tool,sources:['run_id'],evidence:[1]},
+      {id:'status',op:'pick',field:'status',sources:['lookup'],evidence:[1]}],output:'status',example:{run_id:'fake'}};
+  const generate = ['generate','reader',session,'--response',file('response',plan)];
+  await assert.rejects(cli(...generate));
+  await assert.rejects(cli('generate','reader',sample('session'),'--mcp'));
+  answers.push(JSON.stringify({checks:['purpose','input.run_id','step.lookup','step.status']
+    .map(target=>({target,verdict:'supported',turn:1,reason:''}))}));
+  const draft=await cli(...generate,'--mcp');
+  assert.ok(draft.tools[tool].pin);
+  assert.ok(!JSON.stringify([draft,calls]).includes(dir));
+  assert.doesNotMatch(JSON.stringify([draft,calls]),/recorded-value/);
+  const {id:run_id}=JSON.parse((await exec(bin,['--home',dir,'run','examples/empty.json'],{env:settings})).stdout);
+  const input=file('input',{run_id});
+  await assert.rejects(cli('trial',draft.id,input),/MCP/);
+  assert.equal((await cli('trial',draft.id,input,'--allow-tools')).result,'done');
+  const suite=file('suite',{cases:[{inputs:{run_id},expected:'done'}]});
+  const verified=await cli('verify',draft.id,suite,'--allow-tools');
+  await cli('publish',draft.id,'--approve',verified.approval);
+  const invoke = () => cli('invoke','reader',input,'--allow-tools');
+  assert.equal((await invoke()).result,'done');
+  file('registry',{[tool]:{...config,args:[]}});
+  await assert.rejects(invoke(), /Изменились/);
+  file('registry',{});
+  await assert.rejects(invoke(), /MCP/);
 });
 
 test('a late model response cannot supersede a newer trial', { timeout: 15000 }, async t => {

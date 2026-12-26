@@ -294,6 +294,12 @@ function updatePermissions() {
   el('allow').checked = false;
   resetVerification();
   el('assessment').replaceChildren();
+  const tools = current?.tools;
+  if (tools) {
+    const consent = 'Разрешаю передачу параметров и вызовы MCP для чтения · ' + Object.keys(tools).join(', ');
+    el('target').textContent = consent;
+    el('verifyTarget').textContent = consent + ' для каждого примера';
+  }
   if (!runtime) return;
   const extra = enabled ? ', а для смысловой проверки — всех входных полей, требований и результата' : '';
   el('target').textContent = 'Разрешаю передачу данных шагов llm' + extra + ' в ' + destination(runtime);
@@ -352,7 +358,7 @@ async function openPlan(doc: Agent, keepReview = false) {
   el('steps').replaceChildren();
   for (const s of plan.steps) {
     const item = document.createElement('li');
-    const options = [s.field, s.compare, JSON.stringify(s.value), s.template, s.instruction].filter(
+    const options = [s.tool, s.field, s.compare, JSON.stringify(s.value), s.template, s.instruction].filter(
       Boolean,
     );
     item.textContent =
@@ -366,8 +372,8 @@ async function openPlan(doc: Agent, keepReview = false) {
       (options.length ? ' · ' + options.join(' ') : '');
     el('steps').append(item);
   }
-  el('plan').textContent = pretty({ id: doc.id, generator: doc.generator, source: doc.source, plan });
-  el('permission').hidden = !runtime;
+  el('plan').textContent = pretty({ id: doc.id, generator: doc.generator, source: doc.source, tools: doc.tools, plan });
+  el('permission').hidden = !runtime && !doc.tools;
   el('semanticOptions').hidden = !runtime;
   if (!keepReview || !runtime) {
     el('semantic').checked = false;
@@ -387,7 +393,7 @@ async function openPlan(doc: Agent, keepReview = false) {
     : 'Укажите от 1 до 10 новых примеров. Каждый обязателен. Эталоны проверяются локально.';
   el('publish').textContent = rollback ? 'Подтвердить откат с v' + doc.revision : 'Подтвердить результат и активировать версию';
   el('suiteFile').value = el('suite').value = '';
-  el('verifyPermission').hidden = !runtime;
+  el('verifyPermission').hidden = !runtime && !doc.tools;
   el('repairs').value = '0';
   el('repairAllow').checked = false;
   el('repairConsent').hidden = true;
@@ -432,7 +438,7 @@ el('new').onclick = () =>
     el('create').hidden = false;
     await list();
   });
-for (const id of ['name', 'turns', 'session', 'replies', 'client', 'audit']) el(id).oninput = forgetPreview;
+for (const id of ['name', 'turns', 'session', 'replies', 'client', 'audit', 'mcp']) el(id).oninput = forgetPreview;
 
 el('session').oninput = () => {
   if(selectedSession) el('turns').value = '';
@@ -457,9 +463,10 @@ el('preview').onclick = () =>
       ...input,
       turns: standalone ? null : el('turns').value.trim() || null,
       replies: el('replies').checked,
-      audit: !!el('audit').checked,
+      mcp: el('mcp').checked,
+      audit: el('audit').checked || el('mcp').checked,
     };
-    const { fingerprint, provider, generation, messages, excluded, source: meta } = await api<Preview>('/preview', request);
+    const { fingerprint, provider, generation, messages, tools, excluded, source: meta } = await api<Preview>('/preview', request);
     source = { ...request, fingerprint };
     el('context').textContent =
       'Выбраны реплики ' +
@@ -474,6 +481,7 @@ el('preview').onclick = () =>
         ? `. До ${generation.max_attempts} запросов. При исправлении модель повторно получит фрагмент, ошибку и, если возможно, предыдущий план.`
         : '. Один запрос без автоматических исправлений.')
       : 'Провайдер LLM не настроен.';
+    if (tools) el('provider').textContent += ' Разрешённые MCP · ' + Object.entries(tools).map(([name,spec])=>name+'('+Object.keys(spec.params).join(', ')+')').join(' · ')+'. Вызовов при создании не будет.';
     if (request.audit) el('provider').textContent += ' Ещё один запрос для сверки цели, входов и шагов. Неподтверждённый план не сохранится.';
     el('send').hidden = !provider;
     el('review').hidden = false;
@@ -499,7 +507,7 @@ el('run').onclick = () =>
   action(async () => {
     const send = el('allow').checked;
     clearResult();
-    const args = { inputs: JSON.parse(el('inputs').value), send, ...semanticOptions() };
+    const args = { inputs: JSON.parse(el('inputs').value), send, allow_tools:send && !!current?.tools, ...semanticOptions() };
     if (!args.inputs || Array.isArray(args.inputs) || typeof args.inputs !== 'object') {
       throw new Error('Укажите входные данные в формате объекта JSON');
     }
@@ -625,9 +633,10 @@ el('verify').onclick = () => action(async () => {
   const repairs = Number(el('repairs').value);
   if (repairs && !el('repairAllow').checked) throw new Error('Подтвердите отправку плана для исправления.');
   if (current.runtime && !el('verifyAllow').checked) throw new Error('Подтвердите передачу контрольных входов модели.');
+  if (current.tools && !el('verifyAllow').checked) throw new Error('Подтвердите вызовы MCP для проверок.');
   const send = !!repairs || !!current.runtime;
   el('verifyAllow').checked = el('repairAllow').checked = false;
-  const options = JSON.stringify({repairs, send, ...semanticOptions()});
+  const options = JSON.stringify({repairs, send, allow_tools:!!current.tools, ...semanticOptions()});
   const report = await api<CheckReport>('/' + current.id + '/verify',
     '{"suite":' + suite + ',' + options.slice(1));
   if (report.id !== current.id) {

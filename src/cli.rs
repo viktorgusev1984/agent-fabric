@@ -20,6 +20,9 @@ struct Options {
 }
 #[derive(Args)]
 struct RunOptions {
+    /// Разрешить вызовы закреплённых инструментов MCP на этот запуск
+    #[arg(long)]
+    allow_tools: bool,
     #[arg(long)]
     send: bool,
     /// Дополнительно отправить все входы и результат модели для смысловой проверки
@@ -32,6 +35,7 @@ struct RunOptions {
 impl RunOptions {
     fn body(self, mut data: V) -> Result<V> {
         data["send"] = self.send.into();
+        data["allow_tools"] = self.allow_tools.into();
         data["semantic"] = self.semantic.into();
         if let Some(path) = self.requirements {
             data["requirements"] = read_limited(fs::File::open(path)?, 8192)?.into();
@@ -207,6 +211,9 @@ enum Command {
         /// Отдельно передать модели план и реплики владельца для сверки
         #[arg(long)]
         audit: bool,
+        /// Включить разрешённые MCP из сессии и сверку плана
+        #[arg(long)]
+        mcp: bool,
         /// Отправить запрос с указанным в предпросмотре лимитом попыток
         #[arg(long, conflicts_with = "response")]
         send: bool,
@@ -514,11 +521,12 @@ pub fn run() -> Result<i32> {
             turns,
             include_replies,
             audit,
+            mcp,
             client,
             send,
             response,
         } => {
-            let mut body = json!({"audit":audit,"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
+            let mut body = json!({"mcp":mcp,"audit":audit,"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
             if let Some(id) = client {
                 body["client"] = id.into()
             }
