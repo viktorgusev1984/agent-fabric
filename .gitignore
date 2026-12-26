@@ -20,3 +20,12 @@ agent-data/
 /target/
 /node_modules/
 /dist/
+
+# Local permissions, client profiles and private offline work
+goal-sources.json
+goal-devices.json
+goal-targets.json
+goal-deny.json
+clients.local.json
+ticket.json
+answer.json
