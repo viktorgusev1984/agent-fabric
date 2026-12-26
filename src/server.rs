@@ -135,6 +135,8 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
             ));
         }
         ["api", "agents"] => catalog::handle(f, "list", "", &V::Null)?,
+        ["api", "agents", "factory-map"] => overview::map(f, None)?,
+        ["api", "agents", "factory-map", id] => overview::map(f, Some(id))?,
         ["api", "agents", "clients"] => harness::clients()?,
         ["api", "agents", "triggers"] => goals::triggers::show(f, None)?,
         ["api", "agents", "triggers", id] => goals::triggers::show(f, Some(id))?,

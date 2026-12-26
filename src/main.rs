@@ -75,6 +75,7 @@ mod goals;
 mod harness;
 mod learning;
 mod mcp;
+mod overview;
 mod package;
 mod patterns;
 mod plan;

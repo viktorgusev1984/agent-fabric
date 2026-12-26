@@ -583,7 +583,10 @@ fn resume(f: &Factory, db: &Connection, mut d: V, send: bool) -> Result<V> {
 }
 
 fn execute(mut r: Run<'_>) -> Result<V> {
+    let clock = std::time::Instant::now();
+    let before = overview::usage();
     let result = r.drive();
+    overview::measure(&mut r.d, clock, before);
     if result.is_err() && r.d["status"] == "running" && r.remaining().is_ok() {
         let reason = match list(&r.d["trace"])?
             .last()

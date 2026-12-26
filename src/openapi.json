@@ -818,6 +818,12 @@
         }
       }
     },
+    "/api/agents/factory-map": {
+      "get": {"summary":"Versions, shared components and measured runs","operationId":"factory_map","responses":{"200":{"description":"Factory map"}}}
+    },
+    "/api/agents/factory-map/{pid}": {
+      "get": {"summary":"Origin by goal ID or artifact hash","operationId":"factory_origin","parameters":[{"name":"pid","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"Filtered map"}}}
+    },
     "/api/agents/clients": {
       "get": {
         "summary": "Clients",

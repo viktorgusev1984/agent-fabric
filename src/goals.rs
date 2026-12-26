@@ -286,7 +286,14 @@ impl Run<'_> {
         }
         Ok(current)
     }
-    fn event(&mut self, event: V) {
+    fn event(&mut self, mut event: V) {
+        event["at"] = json!(now());
+        if let Some(node) = self.d["reserved"].as_str() {
+            event["node"] = json!(node);
+        }
+        if event["action"] == "reject" {
+            event["reason_code"] = event["reason"].clone();
+        }
         self.d["trace"].as_array_mut().unwrap().push(event);
     }
     // Reserve even failed attempts before dispatch. No implicit retries in providers.

@@ -20,6 +20,10 @@ struct Options {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Версии, преобразования, потребители и происхождение по ID запуска или SHA-256 файла
+    FactoryMap {
+        artifact: Option<String>,
+    },
     /// Локальный HTTP-сервер и исполнитель
     Serve {
         #[arg(long, default_value_t = 8765)]
@@ -271,6 +275,7 @@ pub fn run() -> Result<i32> {
         Ok(r)
     };
     let result = match cli.command {
+        FactoryMap { artifact } => overview::map(&f, artifact.as_deref())?,
         Serve { port, demo } => {
             server::serve(f, port, demo)?;
             return Ok(0);

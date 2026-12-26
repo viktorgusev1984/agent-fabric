@@ -816,3 +816,17 @@ test('two blocked destinations retry independently and cannot be redirected', t 
   execFileSync(bin,[...args,'drain'],{env});
   assert.equal(cli('goals',next.id).spent.steps,0);
 });
+
+test('factory map links artifact origin to pinned transformations and measured work',t=>{
+  const {run,cli}=fixture(t);
+  const a=run(goal(source()));
+  const m=cli('factory-map',a.output_hash);
+  assert.equal(m.runs.length,1);
+  assert.equal(m.runs[0].input_hash,a.input_hash);
+  assert.ok(m.runs[0].usage.active_us>0);
+  assert.equal(m.runs[0].usage.tokens,null);
+  assert.ok(m.versions[0].steps.some((s:any)=>s.op==='xlsx'));
+  assert.ok(m.runs[0].path.some((e:any)=>e.choice==='first'));
+  assert.equal(cli('factory-map','missing').runs.length,0);
+  assert.doesNotMatch(JSON.stringify(m),/bot_ids|captured_at|copy first/);
+});
