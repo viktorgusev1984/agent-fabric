@@ -30,7 +30,8 @@ pub(crate) fn load(db: &Connection, id: &str) -> Result<V> {
 }
 fn preview(db: &Connection, b: &V) -> Result<V> {
     let name = name(b)?;
-    let (fmt, start, messages) = session::read(text(&b["session"])?, b["turns"].as_str())?;
+    let (fmt, start, messages, excluded) =
+        session::inspect(text(&b["session"])?, b["turns"].as_str())?;
     let replies = b["replies"] == true;
     let (mut selected, mut skipped, mut turns) = (vec![], vec![], vec![]);
     for (i, t) in messages.iter().enumerate() {
@@ -74,6 +75,7 @@ fn preview(db: &Connection, b: &V) -> Result<V> {
         )
     };
     let mut review = json!({"name":name,"base":head(db,name)?.0,"source":source,"messages":[{"role":"system","content":prompt},{"role":"user","content":selected.to_string()}],"provider":provider});
+    review["excluded"] = excluded;
     review["generation"] = generation::settings(&review["provider"])?;
     review["fingerprint"] = hash(&review).into();
     Ok(review)

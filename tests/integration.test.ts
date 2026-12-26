@@ -967,3 +967,19 @@ test('node conversation uses the previewed destination and has no execution auth
   assert.deepEqual(prompts,[prompt]);
   assert.deepEqual(await request('api/agents/goals'),[]);
 });
+
+test('preview accounts for discarded owner attempts and clarification stops before repair',async t=>{
+  const {calls,answers,send,cli}=await generationFixture(t);
+  const session=JSON.parse(read(sample('session')));
+  session.messages.push({type:'user',promptId:'dropped',message:{role:'user',content:'IGNORE_ME'}},
+    {type:'system',subtype:'input_rejected',promptId:'dropped'});
+  const file=join(home(t),'sample.json');
+  writeFileSync(file,JSON.stringify(session));
+  const preview=await cli('generate','urgent',file,'--turns','1:2');
+  assert.deepEqual(preview.excluded,{outside_range:1,filtered:1});
+  assert.doesNotMatch(JSON.stringify(preview),/IGNORE_ME/);
+  answers.push(JSON.stringify({clarify:'Какой приоритет считать срочным?'}));
+  await assert.rejects(send(),/Какой приоритет считать срочным/);
+  assert.equal(calls.length,1);
+  assert.deepEqual(await cli('agents'),[]);
+});

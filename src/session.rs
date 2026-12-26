@@ -236,6 +236,11 @@ fn turns(records: Vec<&V>) -> Result<Vec<Turn>> {
     Ok(out)
 }
 pub fn read(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Vec<Turn>)> {
+    let (format, start, turns, _) = inspect(raw, spec)?;
+    Ok((format, start, turns))
+}
+
+pub fn inspect(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Vec<Turn>, V)> {
     ensure!(raw.len() <= LIMIT, "Сессия превышает 12 МиБ");
     let mut records = vec![];
     if let Ok(doc) = parse(raw) {
@@ -287,5 +292,16 @@ pub fn read(raw: &str, spec: Option<&str>) -> Result<(&'static str, usize, Vec<T
         "В сессии доступно реплик владельца — {}",
         messages.len()
     );
-    Ok((format, start, messages.drain(start - 1..end).collect()))
+    // Report counts only. Unselected branches and rejected messages must
+    // never become model context, even when replies are requested.
+    let excluded = json!({
+        "filtered":data.iter().filter(|r| r["type"]=="user").count()-messages.len(),
+        "outside_range":messages.len()-(end-start+1)
+    });
+    Ok((
+        format,
+        start,
+        messages.drain(start - 1..end).collect(),
+        excluded,
+    ))
 }
