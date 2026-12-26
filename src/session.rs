@@ -1,5 +1,88 @@
 //! Projection of a single owner branch. No recorded action is replayed.
 use super::*;
+use std::io::{BufRead, BufReader};
+
+// Generation never consumes tool observations. Keep the original chain and
+// provenance so that inspect() still decides which turns are eligible.
+fn compact_record(record: &mut V, replies: bool) {
+    let Some(row) = record.as_object_mut() else {
+        return;
+    };
+    match row.get("type").and_then(V::as_str) {
+        Some("system") => {
+            row.remove("systemPayload");
+        }
+        Some("tool_result") => {
+            row.remove("toolCallResult");
+            row.remove("message");
+        }
+        Some("tool_call") => {
+            if let Some(tool) = row.get_mut("toolCall").and_then(V::as_object_mut) {
+                tool.retain(|key, _| key == "kind");
+            }
+        }
+        Some("assistant") => {
+            if let Some(msg) = row.get_mut("message").and_then(V::as_object_mut) {
+                if !replies {
+                    msg.remove("content");
+                }
+                if let Some(parts) = msg.get_mut("parts").and_then(V::as_array_mut) {
+                    parts.retain_mut(|p| {
+                        if !p["thought"].is_null() && p["thought"] != false {
+                            return false;
+                        }
+                        if let Some(name) = p["functionCall"]["name"].as_str() {
+                            *p = json!({"functionCall":{"name":name}});
+                            return true;
+                        }
+                        replies && exact(p, &["text"])
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn generation_input(path: PathBuf, replies: bool) -> Result<String> {
+    const MAX_FILE: u64 = 64 * 1024 * 1024;
+    const MAX_LINE: u64 = 2 * 1024 * 1024;
+    let input = fs::File::open(path)?;
+    let size = input.metadata()?.len();
+    if size <= LIMIT as u64 {
+        return read_limited(input, LIMIT);
+    }
+    ensure!(size <= MAX_FILE, "Журнал превышает 64 МиБ");
+    let mut reader = BufReader::new(input);
+    let mut total = 0;
+    let mut line = String::new();
+    let mut compact = String::new();
+    loop {
+        line.clear();
+        let n = (&mut reader).take(MAX_LINE + 1).read_line(&mut line)? as u64;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        ensure!(total <= MAX_FILE, "Журнал превышает 64 МиБ");
+        ensure!(
+            n <= MAX_LINE,
+            "Строка большого журнала JSONL превышает 2 МиБ"
+        );
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut record = parse(&line)?;
+        compact_record(&mut record, replies);
+        compact.push_str(&record.to_string());
+        compact.push('\n');
+        ensure!(
+            compact.len() <= LIMIT,
+            "После отбора полей журнал превышает 12 МиБ"
+        );
+    }
+    Ok(compact)
+}
 
 #[derive(Default)]
 pub struct Turn {

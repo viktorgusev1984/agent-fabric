@@ -996,3 +996,74 @@ test('preview accounts for discarded owner attempts and clarification stops befo
   assert.equal(calls.length,1);
   assert.deepEqual(await cli('agents'),[]);
 });
+
+test('large generation journals preserve owner selection, evidence and opt-in replies', async t => {
+  const { cli, calls } = await generationFixture(t);
+  const path = join(home(t), 'large.jsonl');
+  const rows: any[] = [];
+  function add(data: object) {
+    rows.push({ sessionId: 'demo', uuid: 'r' + rows.length, parentUuid: rows.at(-1)?.uuid ?? null, ...data });
+  }
+  add({ type: 'user', message: { role: 'user', content: 'Summarize changes' } });
+  add({ type: 'assistant', message: { parts: [
+    { thought: true, text: 'private' }, { functionCall: { name: 'read_file', args: { key: 'secret' } } },
+    { text: 'Summary' },
+  ] } });
+  for (let i = 0; i < 13; i++) add({ type: 'tool_result', message: { parts: [] } });
+  add({ type: 'user', agentId: 'peer', message: { content: 'Excluded' } });
+  add({ type: 'user', promptId: 'blocked', message: { content: 'Rejected' } });
+  add({ type: 'system', subtype: 'input_rejected', promptId: 'blocked' });
+  const save = () => writeFileSync(path, rows.map(r => JSON.stringify(r)).join('\n'));
+  const preview = (...args: string[]) => cli('generate', 'summary', path, ...args);
+  save();
+  const expected = await preview('--include-replies');
+  for (const row of rows.filter(r => r.type === 'tool_result')) {
+    row.toolCallResult = { output: 'x'.repeat(1024 * 1024) };
+  }
+  save();
+  const actual = await preview('--include-replies');
+  assert.deepEqual(actual.messages, expected.messages);
+  assert.deepEqual(actual.source, expected.source);
+  const selected = { owner: 'Summarize changes', tools: ['read_file'], turn: 1 };
+  assert.deepEqual(JSON.parse(actual.messages[1].content), [{ ...selected, assistant: ['Summary'] }]);
+  assert.deepEqual(JSON.parse((await preview()).messages[1].content), [selected]);
+  rows[2].sessionId = 'other';
+  save();
+  await assert.rejects(preview(), /Смешаны сессии/);
+  rows[2].sessionId = 'demo';
+  rows[2].parentUuid = 'missing';
+  save();
+  await assert.rejects(preview(), /цепочка/);
+  rows[2].toolCallResult.output = 'x'.repeat(2 * 1024 * 1024);
+  save();
+  await assert.rejects(preview(), /2 МиБ/);
+  assert.equal(calls.length, 0);
+});
+
+test('text steps distinguish JSON inputs from output and refuse wrapped results at verification', async t => {
+  const { cli, answers, calls } = await generationFixture(t);
+  const plan = JSON.parse(read('examples/agents/meeting-plan.json'));
+  plan.steps.pop();
+  plan.inputs.pop();
+  delete plan.example.title;
+  plan.output = 'summary';
+  const dir = home(t);
+  const response = join(dir, 'plan.json');
+  writeFileSync(response, JSON.stringify(plan));
+  const { id } = await cli('generate', 'notes', 'examples/agents/meeting-session.json', '--response', response);
+  const suite = join(dir, 'suite.json');
+  writeFileSync(suite, JSON.stringify({ cases: [{inputs:{notes:'Release approved'},
+    text:{all:['Одобрено'],any:[],review:false}}]}));
+  answers.push('{"notes":"Одобрено"}', 'Одобрено');
+  await assert.rejects(cli('verify', id, suite, '--send'), (e: any) => {
+    const report = JSON.parse(e.stdout);
+    assert.equal(report.cases[0].differences[0].kind, 'plain_text_required');
+    assert.ok(!report.approval);
+    return e.code === 2;
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].response_format, undefined);
+  assert.match(calls[0].messages[0].content, /JSON is the input format only/);
+  assert.deepEqual(JSON.parse(calls[0].messages[1].content), {notes:'Release approved'});
+  assert.ok((await cli('verify', id, suite, '--send')).approval);
+});
