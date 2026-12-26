@@ -8,14 +8,14 @@ let source: DraftSource | null,
   rollback = false,
   busy = false;
 
-async function api<T>(path = '', data?: unknown): Promise<T> {
+async function api<T>(path = '', data?: unknown, eventKey?: string): Promise<T> {
   const res = await fetch(
     '/api/agents' + path,
     data === undefined
       ? {}
       : {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...(eventKey ? {'Idempotency-Key': eventKey} : {}) },
           body: typeof data === 'string' ? data : JSON.stringify(data),
         },
   );
@@ -311,9 +311,10 @@ el('publish').onclick = () =>
   });
 type GoalOption = { id: string; note: string };
 type GoalRun = {
+  code: string;
   id: string; agent: string; started: string; status: string; reason: string; deadline: string;
   spent: { steps: number; model_calls: number; attempts: number };
-  trace: { action: string; options?: GoalOption[]; choice?: string; reason?: string }[];
+  trace: { action: string; target?: string; options?: GoalOption[]; choice?: string; reason?: string }[];
   pending?: { token: string; options: GoalOption[]; targets: string[] };
   result?: unknown; receipts: object;
 };
@@ -341,6 +342,7 @@ el('goalTemplate').onclick = () => action(async () => {
     targets: ['workspace'],
   });
   el('goalSend').checked = false;
+  el('goalKey').value = '';
 });
 
 const goalLabels: Record<string, string> = {
@@ -352,7 +354,11 @@ const goalLabels: Record<string, string> = {
   retry_choice: 'Запрошен повтор выбора', missing_response: 'нет проверяемого ответа',
   choose: 'Запрос выбора у модели', verify: 'Проверка результата', deliver: 'Локальная доставка',
   gitlab_page: 'Запрос страницы GitLab', waiting: 'Ожидает решения', running: 'Выполняется',
-  succeeded: 'Готово', partial: 'Частичная доставка', stopped: 'Остановлен',
+  queued: 'В очереди', paused: 'Нужно подтверждение', dequeue: 'Получено из очереди',
+  recover: 'Продолжение с контрольной точки', reconcile: 'Сверка доставки',
+  retry_delivery: 'Повтор неподтверждённой доставки', confirmed_existing: 'Найден и проверен ранее записанный файл',
+  confirmed: 'Доставка подтверждена', unconfirmed: 'Доставка не подтверждена',
+  succeeded: 'Готово', partial: 'Доставка не завершена', stopped: 'Остановлен',
 };
 
 function showGoal(run: GoalRun) {
@@ -365,12 +371,26 @@ function showGoal(run: GoalRun) {
     const row = document.createElement('p');
     row.textContent = event.options ? 'Варианты — ' + event.options.map(o => o.id + ' (' + o.note + ')').join(', ')
       : event.choice ? 'Выбор — ' + event.choice + ' · ' + event.reason
-      : [goalLabels[event.action] ?? event.action, event.reason && (goalLabels[event.reason] ?? event.reason)]
+      : [goalLabels[event.action] ?? event.action, event.target, event.reason && (goalLabels[event.reason] ?? event.reason)]
           .filter(Boolean).join(' · ');
     el('goalLog').append(row);
   }
   el('goalResult').hidden = false;
   el('goalResult').textContent = pretty({ id: run.id, result: run.result, receipts: run.receipts });
+  if (['queued', 'running', 'paused'].includes(run.status) || run.code === 'delivery_unconfirmed') {
+    const refresh = document.createElement('button');
+    refresh.textContent = 'Обновить состояние';
+    refresh.onclick = () => action(async () => showGoal(await api<GoalRun>('/goals/' + run.id)));
+    el('goalChoices').append(refresh);
+    if (run.status === 'paused' || run.code === 'delivery_unconfirmed') {
+      const recover = document.createElement('button');
+      recover.textContent = run.status === 'paused' ? 'Подтвердить передачу модели и продолжить' : 'Сверить и завершить доставку';
+      recover.onclick = () => action(async () => {
+        showGoal(await api<GoalRun>('/goals/' + run.id + '/recover', {send: run.status === 'paused'}));
+      });
+      el('goalChoices').append(recover);
+    }
+  }
   const pending = run.pending;
   if (run.status !== 'waiting' || !pending) return;
   el('goalState').textContent += ' · До ' + new Date(run.deadline).toLocaleString()
@@ -384,18 +404,21 @@ function showGoal(run: GoalRun) {
   }
 }
 
-function runGoal(decision = {}) {
+function runGoal(decision = {}, queue = false) {
   return action(async () => {
     const spec = el('goalSpec').value;
     JSON.parse(spec);
     const send = !!el('goalSend').checked;
     el('goalSend').checked = false;
     // Keep number literals and duplicate keys intact for strict parsing on the server.
-    const options = JSON.stringify({ send, ...decision });
-    showGoal(await api<GoalRun>('/goals', '{"goal":' + spec + ',' + options.slice(1)));
+    const options = JSON.stringify({ send, queue, ...decision });
+    const key = 'resume' in decision ? '' : el('goalKey').value;
+    if (key && !/^[!-+\x2d-~]{1,256}$/.test(key)) throw new Error('В ключе используйте латинские буквы, цифры и знаки без пробелов и запятых.');
+    showGoal(await api<GoalRun>('/goals', '{"goal":' + spec + ',' + options.slice(1), key));
   });
 }
 el('goalStart').onclick = () => runGoal();
+el('goalQueue').onclick = () => runGoal({}, true);
 el('goalHistory').onclick = () => action(async () => {
   const recent = await api<GoalRun[]>('/goals');
   el('recentGoals').replaceChildren();

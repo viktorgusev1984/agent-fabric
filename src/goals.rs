@@ -1,7 +1,17 @@
-//! Bounded decisions over approved sources. Never persist payloads or prompts.
+//! Bounded decisions over approved sources. Keep payloads out of public history.
 use super::*;
 use serde::Deserialize;
+mod recovery;
 mod sources;
+pub use recovery::{recover, start, tick};
+
+#[cfg(test)]
+mod tests;
+
+fn boundary(_point: &str) {
+    #[cfg(test)]
+    tests::interrupt(_point);
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,8 +165,15 @@ fn read(db: &Connection, id: &str) -> Result<V> {
         .optional()?
         .ok_or_else(|| absent("Запуск цели не найден"))?;
     let mut d: V = serde_json::from_slice(&raw)?;
-    if d["status"] == "waiting" && pipeline::instant(&d["deadline"])? <= Utc::now() {
-        finish(&mut d, "budget_exhausted", "Срок ответа истёк");
+    if (d["status"] == "waiting" || d["status"] == "paused" || d["code"] == "delivery_unconfirmed")
+        && pipeline::instant(&d["deadline"])? <= Utc::now()
+    {
+        recovery::clear(db, id)?;
+        let partial = d["status"] == "partial";
+        finish(&mut d, "budget_exhausted", "Срок запуска истёк");
+        if partial {
+            d["status"] = json!("partial");
+        }
         save(db, &d)?;
     }
     Ok(d)
@@ -229,6 +246,13 @@ impl Run<'_> {
             if current.contains("model") {
                 initial.push("model".into())
             }
+            for action in std::iter::once("execute".to_owned())
+                .chain(self.g.targets.iter().map(|t| format!("deliver:{t}")))
+            {
+                if current.contains(&action) {
+                    initial.push(action);
+                }
+            }
             self.d["restricted"] = json!(initial);
         }
         for restriction in list(&self.d["restricted"])? {
@@ -275,17 +299,25 @@ impl Run<'_> {
                 self.d["spent"][k] = json!(spent_count(&self.d, k) + 1);
             }
         }
+        if model {
+            self.d["uncertain"] = json!(action);
+        }
+        if action == "gitlab_page" {
+            self.d["live_read"] = json!(true);
+        }
         self.event(json!({"action":action,"step":self.d["spent"]["steps"]}));
         save(self.db, &self.d)?;
+        boundary(action);
         self.remaining()
     }
     fn choose(&mut self, options: &V) -> Result<Option<(String, String)>> {
         let Some(id) = &self.g.client else {
             return Ok(None);
         };
-        if !self.send || self.denied()?.contains("model") {
+        if self.d["send_requested"] != true || self.denied()?.contains("model") {
             return Ok(None);
         }
+        self.consent()?;
         let answers = list(options)?
             .iter()
             .map(|o| {
@@ -324,6 +356,7 @@ impl Run<'_> {
                 {"role":"user","content":json!({"goal":information,"remaining":remaining}).to_string()}]);
             let answer = provider::request_timed(&profile, &messages, true, false, timeout);
             self.remaining()?;
+            self.d["uncertain"] = V::Null;
             // Only retry a missing response or unparseable JSON. A structured decision
             // always goes through policy exactly once, including invalid references.
             match answer.and_then(|raw| provider::object(&raw)) {
@@ -368,47 +401,18 @@ impl Run<'_> {
             format!("Модель выбрала по описанию «{evidence}»"),
         )))
     }
-    fn complete(&mut self, data: &V, result: &V, artifact: &[u8]) -> Result<()> {
-        let g = self.g;
-        let weekly = g.agent == "weekly-report";
-        self.reserve("verify", "execute", false, false)?;
-        if !g.matches(result) {
-            return Err(self.fail(
-                "verification_failed",
-                "Результат не соответствует условию цели",
-            ));
-        }
-        self.d["output_hash"] = json!(digest(artifact));
-        self.d["input_hash"] = json!(hash(data));
-        if spent_count(&self.d, "steps") + g.targets.len() as u64 > g.budget.steps {
-            return Err(self.fail(
-                "budget_exhausted",
-                "Не хватает шагов на все обязательные доставки",
-            ));
-        }
-        for target in &g.targets {
-            self.reserve("deliver", &format!("deliver:{target}"), false, false)?;
-            let file = if weekly { "report.xlsx" } else { "result.json" };
-            let rel = format!("goals/{}/{target}/{file}", text(&self.d["id"])?);
-            let path = self.f.root.join(&rel);
-            fs::create_dir_all(path.parent().unwrap())?;
-            let mut out = fs::File::create_new(&path)?;
-            out.write_all(artifact)?;
-            out.sync_all()?;
-            ensure!(fs::read(&path)? == artifact, "Доставка не подтверждена");
-            self.d["receipts"][target] = json!({"path":rel,"hash":self.d["output_hash"]});
-            save(self.db, &self.d)?;
-        }
+    fn drive(&mut self) -> Result<Option<V>> {
         self.remaining()?;
-        finish(
-            &mut self.d,
-            "verified",
-            "Результат проверен, обязательные действия подтверждены",
-        );
-        Ok(())
-    }
-    fn drive(&mut self, mut owner: Option<&str>) -> Result<Option<V>> {
+        if self.d["uncertain"].is_string() || self.d["live_read"] == true {
+            return Err(self.fail(
+                "outcome_unknown",
+                "Вызов прерван без подтверждённого ответа. Автоматический повтор запрещён",
+            ));
+        }
         let g = self.g;
+        if self.d["output_hash"].is_string() {
+            return self.restore_output().map(Some);
+        }
         let weekly = g.agent == "weekly-report";
         let doc = if weekly {
             let m = engine::release(self.db, g.version.as_i64().context("Нет версии")?)?;
@@ -418,12 +422,7 @@ impl Run<'_> {
             let p = catalog::load(self.db, text(&g.version)?)?;
             ensure!(p["name"] == g.agent, "Другой агент");
             let calls = plan::validate(&p["plan"], &p["source"]["turns"])?;
-            if calls
-                && (!self.send
-                    || p["runtime"].is_null()
-                    || harness::select(Some(p["runtime"]["client"].as_str().unwrap_or("http")))?
-                        != p["runtime"])
-            {
+            if calls && (self.d["send_requested"] != true || p["runtime"].is_null()) {
                 return Err(self.fail(
                     "no_allowed_action",
                     "Модель плана недоступна или отправка запрещена",
@@ -431,7 +430,6 @@ impl Run<'_> {
             }
             p
         };
-        // A transition consumes a previously untried source, or leaves the loop.
         loop {
             self.remaining()?;
             let denied = self.denied()?;
@@ -445,244 +443,191 @@ impl Run<'_> {
                     "Выполнение или обязательная доставка запрещены",
                 ));
             }
-            let tried = list(&self.d["tried"])?;
-            let available = g
-                .sources
-                .iter()
-                .filter(|s| {
-                    g.allowed.contains(&s.id)
-                        && self.authorized(s)
-                        && !denied.contains(&format!("source:{}", s.id))
-                        && !tried.iter().any(|v| v == &s.id)
-                })
-                .collect::<Vec<_>>();
-            let Some(priority) = available.iter().map(|s| s.priority).min() else {
-                if tried.is_empty() {
-                    return Err(self.fail("no_allowed_action", "Нет разрешённого источника"));
-                }
-                return Err(self.fail(
-                    "verification_failed",
-                    "Нет проверенного входа после всех доступных попыток",
-                ));
-            };
-            let options = V::Array(available.iter()
-                .filter(|s| s.priority == priority)
-                .enumerate()
-                .map(|(i,s)| json!({"id":s.id,"note":s.note,"observation":i+1,"priority":priority}))
-                .collect());
-            provider::check(&options)?;
-            self.event(json!({"options":options,"action":"observe"}));
-            if spent_count(&self.d, "steps") >= g.budget.steps
-                || spent_count(&self.d, "attempts") >= g.budget.attempts
-            {
-                return Err(self.fail("budget_exhausted", "Исчерпаны шаги или попытки"));
-            }
-            let candidates = list(&options)?;
-            let (choice, reason, by) = if let Some(id) = owner.take() {
-                if id == "!stop" {
-                    return Err(self.fail("owner_declined", "Владелец отказался"));
-                }
-                (id.to_owned(), "Разовый выбор владельца".to_owned(), "owner")
-            } else if candidates.len() == 1 {
-                (
-                    text(&options[0]["id"])?.to_owned(),
-                    format!("Единственный вариант приоритета {priority}"),
-                    "rule",
-                )
-            } else if let Some((id, why)) = self.choose(&options)? {
-                (id, why, "model")
-            } else if g.mode == "auto" {
-                let Some(id) = &g.safe_choice else {
-                    return Err(self.fail(
-                        "no_allowed_action",
-                        "Не удалось однозначно выбрать безопасное действие",
-                    ));
-                };
-                (
-                    id.clone(),
-                    "Безопасный вариант владельца".to_owned(),
-                    "safe",
-                )
-            } else {
-                self.d["status"] = json!("waiting");
-                self.d["code"] = json!("owner_choice");
-                self.d["reason"] = json!(
-                    "Выберите вход для проверки и выполнения плана до указанного срока или откажитесь"
-                );
-                self.d["pending"] = json!({"options":options,"targets":g.targets,"token":uuid::Uuid::new_v4().to_string()});
+            if self.d["selected"].is_null() && !self.select(&denied)? {
                 return Ok(None);
-            };
-            let Some(option) = candidates.iter().find(|o| o["id"] == choice) else {
-                return Err(self.fail("no_allowed_action", "Выбранный вариант недоступен"));
-            };
-            self.event(json!({"action":"decide","by":by,"choice":choice,"reason":reason,"observation":option["observation"]}));
-            self.reserve("read", &format!("source:{choice}"), false, true)?;
-            self.d["tried"].as_array_mut().unwrap().push(json!(choice));
-            let source = available
+            }
+            let choice = text(&self.d["selected"])?.to_owned();
+            let source = g
+                .sources
                 .iter()
                 .find(|s| s.id == choice)
                 .context("Нет входа")?;
-            let fetched;
-            let s = if source.registered {
-                match self.fetch(source) {
-                    Ok(snapshot) => {
-                        fetched = snapshot;
-                        &fetched
-                    }
-                    Err(e) if self.d["status"] == "stopped" => return Err(e),
-                    Err(_) => {
-                        self.event(json!({"action":"reject","reason":"unavailable_or_invalid"}));
-                        continue;
-                    }
-                }
-            } else if let Some(snapshot) = &source.snapshot {
-                snapshot
-            } else {
-                self.event(json!({"action":"reject","reason":"unavailable"}));
-                continue;
-            };
-            let fresh = pipeline::instant(&s.captured_at).is_ok_and(|at| {
-                let age = Utc::now() - at;
-                age >= chrono::Duration::zero()
-                    && age <= chrono::Duration::seconds(g.max_age_seconds as i64)
-            });
-            let rejected = if s.scope != g.scope {
-                "scope"
-            } else if s.period != g.period || (weekly && s.data["period"] != g.period) {
-                "period"
-            } else if !s.complete {
-                "incomplete"
-            } else if !fresh {
-                "freshness"
-            } else {
-                ""
-            };
-            if !rejected.is_empty() {
-                self.event(json!({"action":"reject","reason":rejected}));
-                continue;
+            if !g.allowed.contains(&choice)
+                || denied.contains(&format!("source:{choice}"))
+                || !self.authorized(source)
+            {
+                return Err(self.fail("no_allowed_action", "Нет разрешения на выбранный источник"));
             }
-            let (result, artifact) = if weekly {
-                self.reserve("evaluate", "execute", false, false)?;
-                let Ok((rows, m)) = pipeline::evaluate(&s.data, doc["exclude_bots"] == true) else {
-                    self.event(json!({"action":"reject","reason":"invalid_snapshot"}));
+            if self.d["input_hash"].is_null() {
+                if let Some(reason) = self.acquire(source, &doc)? {
+                    self.event(json!({"action":"reject","reason":reason}));
+                    self.d["selected"] = V::Null;
+                    self.d["reserved"] = V::Null;
+                    save(self.db, &self.d)?;
                     continue;
-                };
-                self.reserve("workbook", "execute", false, false)?;
+                }
+            }
+            let data = self.input()?;
+            let (result, artifact) = if weekly {
+                let (rows, m) = pipeline::evaluate(&data, doc["exclude_bots"] == true)?;
+                if self.d["reserved"] != "verify" {
+                    self.computation("workbook", "workbook")?;
+                }
                 let bytes =
                     workbook::make(&rows, &m, &pipeline::summary(&m)?, text(&doc["header"])?)?;
                 (m, bytes)
             } else {
-                if plan::check_inputs(&doc["plan"], &s.data).is_err() {
-                    self.event(json!({"action":"reject","reason":"invalid_inputs"}));
-                    continue;
-                }
-                let mut out =
-                    plan::execute_guarded(&doc["plan"], &s.data, &doc["runtime"], |op| {
-                        self.reserve(op, "execute", op == "llm", false)
-                    })?;
+                let mut out = plan::execute_guarded(&doc["plan"], &data, |s, args| {
+                    self.step(s, args, &doc["runtime"])
+                })?;
                 let result = out["result"].take();
                 let bytes = serde_json::to_vec(&result)?;
                 (result, bytes)
             };
-            self.complete(&s.data, &result, &artifact)?;
+            self.complete(&result, &artifact)?;
             return Ok(Some(result));
         }
+    }
+
+    fn select(&mut self, denied: &HashSet<String>) -> Result<bool> {
+        let g = self.g;
+        let decision = self.d["owner_choice"].take();
+
+        let tried = list(&self.d["tried"])?;
+        let available = g
+            .sources
+            .iter()
+            .filter(|s| {
+                g.allowed.contains(&s.id)
+                    && self.authorized(s)
+                    && !denied.contains(&format!("source:{}", s.id))
+                    && !tried.iter().any(|v| v == &s.id)
+            })
+            .collect::<Vec<_>>();
+        let Some(priority) = available.iter().map(|s| s.priority).min() else {
+            if tried.is_empty() {
+                return Err(self.fail("no_allowed_action", "Нет разрешённого источника"));
+            }
+            return Err(self.fail(
+                "verification_failed",
+                "Нет проверенного входа после всех доступных попыток",
+            ));
+        };
+        let options = V::Array(
+            available
+                .iter()
+                .filter(|s| s.priority == priority)
+                .enumerate()
+                .map(
+                    |(i, s)| json!({"id":s.id,"note":s.note,"observation":i+1,"priority":priority}),
+                )
+                .collect(),
+        );
+        provider::check(&options)?;
+        self.event(json!({"options":options,"action":"observe"}));
+        if spent_count(&self.d, "steps") >= g.budget.steps
+            || spent_count(&self.d, "attempts") >= g.budget.attempts
+        {
+            return Err(self.fail("budget_exhausted", "Исчерпаны шаги или попытки"));
+        }
+        let candidates = list(&options)?;
+        let (choice, reason, by) = if let Some(id) = decision.as_str() {
+            if id == "!stop" {
+                return Err(self.fail("owner_declined", "Владелец отказался"));
+            }
+            (id.to_owned(), "Разовый выбор владельца".to_owned(), "owner")
+        } else if candidates.len() == 1 {
+            (
+                text(&options[0]["id"])?.to_owned(),
+                format!("Единственный вариант приоритета {priority}"),
+                "rule",
+            )
+        } else if let Some((id, why)) = self.choose(&options)? {
+            (id, why, "model")
+        } else if g.mode == "auto" {
+            let Some(id) = &g.safe_choice else {
+                return Err(self.fail(
+                    "no_allowed_action",
+                    "Не удалось однозначно выбрать безопасное действие",
+                ));
+            };
+            (
+                id.clone(),
+                "Безопасный вариант владельца".to_owned(),
+                "safe",
+            )
+        } else {
+            self.d["status"] = json!("waiting");
+            self.d["code"] = json!("owner_choice");
+            self.d["reason"] = json!(
+                "Выберите вход для проверки и выполнения плана до указанного срока или откажитесь"
+            );
+            self.d["pending"] = json!({"options":options,"targets":g.targets,"token":uuid::Uuid::new_v4().to_string()});
+            return Ok(false);
+        };
+        let Some(option) = candidates.iter().find(|o| o["id"] == choice) else {
+            return Err(self.fail("no_allowed_action", "Выбранный вариант недоступен"));
+        };
+        self.event(json!({"action":"decide","by":by,"choice":choice,"reason":reason,"observation":option["observation"]}));
+        self.d["tried"].as_array_mut().unwrap().push(json!(choice));
+
+        self.d["selected"] = json!(choice);
+        self.reserve("read", &format!("source:{choice}"), false, true)?;
+        boundary("selected");
+        Ok(true)
+    }
+    fn acquire(&mut self, source: &Source, doc: &V) -> Result<Option<&'static str>> {
+        let g = self.g;
+        let weekly = g.agent == "weekly-report";
+        let fetched;
+        let s = if source.registered {
+            let read = self.fetch(source);
+            self.d["live_read"] = V::Null;
+            match read {
+                Ok(snapshot) => {
+                    fetched = snapshot;
+                    &fetched
+                }
+                Err(e) if self.d["status"] == "stopped" => return Err(e),
+                Err(_) => return Ok(Some("unavailable_or_invalid")),
+            }
+        } else if let Some(snapshot) = &source.snapshot {
+            snapshot
+        } else {
+            return Ok(Some("unavailable"));
+        };
+        let fresh = pipeline::instant(&s.captured_at).is_ok_and(|at| {
+            let age = Utc::now() - at;
+            age >= chrono::Duration::zero()
+                && age <= chrono::Duration::seconds(g.max_age_seconds as i64)
+        });
+        let rejected = if s.scope != g.scope {
+            "scope"
+        } else if s.period != g.period || (weekly && s.data["period"] != g.period) {
+            "period"
+        } else if !s.complete {
+            "incomplete"
+        } else if !fresh {
+            "freshness"
+        } else {
+            ""
+        };
+
+        if !rejected.is_empty() {
+            return Ok(Some(rejected));
+        }
+        if weekly {
+            self.computation("evaluate", "evaluate")?;
+            if pipeline::evaluate(&s.data, doc["exclude_bots"] == true).is_err() {
+                return Ok(Some("invalid_snapshot"));
+            }
+        } else if plan::check_inputs(&doc["plan"], &s.data).is_err() {
+            return Ok(Some("invalid_inputs"));
+        }
+        self.pin_input(&s.data)?;
+        Ok(None)
     }
 }
 fn spent_count(d: &V, key: &str) -> u64 {
     d["spent"][key].as_u64().unwrap()
-}
-
-pub fn start(f: &Factory, b: &V) -> Result<V> {
-    let spec = &b["goal"];
-    let g: Goal =
-        serde_json::from_value(spec.clone()).map_err(|_| anyhow!("Проверьте поля цели"))?;
-    g.validate()?;
-    let send = b["send"] == true;
-    let fingerprint = hash(&json!([spec, send]));
-    let db = f.db()?;
-    let tx = engine::transaction(&db)?;
-    let choice = b["choice"].as_str();
-    let mut d = if let Some(id) = b["resume"].as_str() {
-        let mut d = read(&tx, id)?;
-        if d["code"] == "budget_exhausted"
-            && d["fingerprint"] == fingerprint
-            && d["pending"]["token"].is_string()
-            && d["pending"]["token"] == b["token"]
-        {
-            tx.commit()?;
-            return Ok(d);
-        }
-        if d["status"] != "waiting"
-            || d["fingerprint"] != fingerprint
-            || b["token"] != d["pending"]["token"]
-            || !(choice == Some("!stop")
-                || list(&d["pending"]["options"])?
-                    .iter()
-                    .any(|o| o["id"] == b["choice"]))
-        {
-            return Err(conflict("Запрос изменён, недействителен или уже обработан"));
-        }
-        d.as_object_mut().unwrap().remove("pending");
-        d
-    } else {
-        ensure!(choice.is_none() && b["token"].is_null(), "Не указан запуск");
-        let active = if g.agent == "weekly-report" {
-            json!(engine::active(&tx)?)
-        } else {
-            json!(catalog::head(&tx, &g.agent)?.1)
-        };
-        if active != g.version || active == "" {
-            return Err(conflict("Укажите действующую версию агента"));
-        }
-        let profile = if send && let Some(id) = &g.client {
-            harness::select(Some(id)).unwrap_or_default()
-        } else {
-            V::Null
-        };
-        let deadline = (Utc::now() + chrono::Duration::seconds(g.budget.seconds as i64))
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
-        json!({"id":uuid::Uuid::new_v4().to_string(),"agent":g.agent,"version":g.version,"fingerprint":fingerprint,
-            "started":now(),"deadline":deadline,"bindings":sources::pins(f,&g),"client_hash":hash(&profile),"budget":g.budget,
-            "spent":{"steps":0,"attempts":0,"model_calls":0},"trace":[],"tried":[],"receipts":{}})
-    };
-    d["status"] = json!("running");
-    d["code"] = V::Null;
-    d["reason"] = V::Null;
-    let deadline = pipeline::instant(&d["deadline"])?;
-    save(&tx, &d)?;
-    tx.commit()?;
-    let mut r = Run {
-        f,
-        db: &db,
-        g: &g,
-        d,
-        send,
-        deadline,
-    };
-    let result = r.drive(choice);
-    if result.is_err() && r.d["status"] == "running" && r.remaining().is_ok() {
-        let reason = match list(&r.d["trace"])?
-            .last()
-            .and_then(|e| e["action"].as_str())
-        {
-            Some("choose") => "Ответ модели не подтверждён доступными наблюдениями",
-            Some("deliver") => "Не удалось подтвердить доставку",
-            Some("workbook") => "Не удалось проверить Excel",
-            _ => "Не удалось проверить данные или выполнить план",
-        };
-        finish(&mut r.d, "verification_failed", reason);
-    }
-    if r.d["status"] == "stopped"
-        && r.d["receipts"]
-            .as_object()
-            .is_some_and(|o| !o.is_empty() && o.len() < g.targets.len())
-    {
-        r.d["status"] = json!("partial");
-    }
-    save(&db, &r.d)?;
-    if let Ok(Some(value)) = result {
-        r.d["result"] = value;
-    }
-    Ok(r.d)
 }

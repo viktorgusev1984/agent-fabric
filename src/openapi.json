@@ -946,6 +946,14 @@
       "post": {
         "summary": "Goal",
         "operationId": "run_goal",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Event key scoped to this agent across the CLI and HTTP API. Visible ASCII except commas.",
+            "schema": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-+\\x2d-~]+$" }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -957,6 +965,7 @@
           "required": true
         },
         "responses": {
+          "409": { "description": "Conflicting event or stale decision" },
           "200": {
             "description": "Successful Response",
             "content": {
@@ -975,6 +984,24 @@
               }
             }
           }
+        }
+      }
+    },
+    "/api/agents/goals/{pid}/recover": {
+      "post": {
+        "summary": "Continue an interrupted goal or reconcile a partial delivery",
+        "operationId": "recover_goal",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RecoverGoal" } }
+          }
+        },
+        "responses": {
+          "200": { "description": "Current goal state" },
+          "409": { "description": "Run busy or not recoverable" }
         }
       }
     },
@@ -1550,6 +1577,13 @@
           }
         }
       },
+      "RecoverGoal": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "send": { "type": "boolean" }
+        }
+      },
       "Goal": {
         "type": "object",
         "additionalProperties": false,
@@ -1562,6 +1596,9 @@
             "additionalProperties": true
           },
           "send": {
+            "type": "boolean"
+          },
+          "queue": {
             "type": "boolean"
           },
           "resume": {

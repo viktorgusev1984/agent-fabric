@@ -36,3 +36,13 @@ CREATE INDEX IF NOT EXISTS agent_trial_plan ON agent_trials(plan_id, id);
 CREATE TABLE IF NOT EXISTS goal_runs (
   id TEXT PRIMARY KEY, status TEXT NOT NULL, doc BLOB NOT NULL
 );
+
+-- Event identity outlives the temporary, private data needed by the executor.
+CREATE TABLE IF NOT EXISTS goal_events (
+  event_hash TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS goal_work (
+  run_id TEXT NOT NULL, kind TEXT NOT NULL, payload BLOB NOT NULL,
+  PRIMARY KEY(run_id, kind)
+);
+CREATE INDEX IF NOT EXISTS goal_status ON goal_runs(status);

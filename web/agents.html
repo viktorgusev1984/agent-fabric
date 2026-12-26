@@ -59,7 +59,9 @@
             <div id="recentGoals"></div>
             <label>Цель и снимки данных в JSON<textarea id="goalSpec" rows="12"></textarea></label>
             <label class="check"><input id="goalSend" type="checkbox">Разрешить передачу цели и описаний для выбора, а также данных шагов модели плана</label>
-            <div><button id="goalStart" class="primary">Выполнить цель</button></div>
+            <label>Ключ события для защиты от повторной доставки<input id="goalKey" maxlength="256" placeholder="Например, report-2026-W51" /></label>
+            <small>Повторите запрос с тем же ключом, чтобы найти прежний запуск. Без ключа каждый запуск новый. Данные для продолжения временно сохраняются в локальной базе.</small>
+            <div class="row"><button id="goalStart" class="primary">Выполнить цель</button><button id="goalQueue">В очередь</button></div>
             <strong id="goalState" role="status"></strong>
             <div id="goalLog"></div><div id="goalChoices"></div>
             <pre id="goalResult" hidden></pre>

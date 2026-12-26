@@ -140,8 +140,20 @@ enum Command {
         #[arg(long)]
         approve: String,
     },
+    /// Продолжить прерванную цель или сверить неподтверждённую доставку
+    RecoverGoal {
+        id: String,
+        #[arg(long)]
+        send: bool,
+    },
     Goal {
         file: PathBuf,
+        /// Уникальный ключ события в пределах агента
+        #[arg(long, conflicts_with = "resume")]
+        key: Option<String>,
+        /// Только поставить в очередь для serve или drain
+        #[arg(long)]
+        queue: bool,
         #[arg(long)]
         send: bool,
         #[arg(long, requires_all=["choice","token"])]
@@ -206,7 +218,9 @@ pub fn run() -> Result<i32> {
             return Ok(0);
         }
         Drain => {
-            f.worker()?.drain()?;
+            let worker = f.worker()?;
+            worker.drain()?;
+            while goals::tick(&f)? {}
             return Ok(0);
         }
         State => f.state()?,
@@ -334,18 +348,28 @@ pub fn run() -> Result<i32> {
             review,
         } => catalog("publish", &id, json!({"approval":approve,"review":review}))?,
         Goals { id } => goals::history(&f, id.as_deref())?,
+        RecoverGoal { id, send } => {
+            let r = goals::recover(&f, &id, send)?;
+            if r["status"] != "succeeded" {
+                code = 2
+            }
+            r
+        }
         Goal {
             file,
             send,
+            key,
+            queue,
             resume,
             choice,
             token,
         } => {
             let r = goals::start(
                 &f,
-                &json!({"goal":input(file)?,"send":send,"resume":resume,"choice":choice,"token":token}),
+                &json!({"goal":input(file)?,"send":send,"resume":resume,"choice":choice,"token":token,"queue":queue}),
+                key.as_deref(),
             )?;
-            if r["status"] != "succeeded" {
+            if r["status"] != "succeeded" && !(queue && r["status"] == "queued") {
                 code = 2
             }
             r
