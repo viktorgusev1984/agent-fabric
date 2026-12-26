@@ -30,3 +30,6 @@ clients.local.json
 mcp.local.json
 ticket.json
 answer.json
+
+# Local model request traces
+/logs/

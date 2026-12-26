@@ -16,6 +16,7 @@ const sample = (kind: string) => 'examples/agents/tickets-' + kind + '.json';
 const read = (path: string) => readFileSync(path, 'utf8');
 const checks = () => ({ suite: JSON.parse(read(sample('checks'))) });
 const env: NodeJS.ProcessEnv = { ...process.env, FABRIC_LLM_MODEL: '', FABRIC_LLM_API_KEY: '', FABRIC_LLM_BASE_URL: '' };
+delete env.FABRIC_DEVELOPMENT_FILE;
 delete env.FABRIC_GENERATION_PROFILE;
 delete env.FABRIC_CLIENTS_FILE;
 delete env.FABRIC_GENERATION_REPAIRS;
@@ -506,6 +507,94 @@ async function generationFixture(t: TestContext) {
   const send = () => cli(...args, '--send');
   return { calls, answers, settings, cli, args, send, http };
 }
+
+test('development MCP delegates to the worker, rechecks revisions and merges only the reviewed tree', async t => {
+  const { answers, calls, settings } = await generationFixture(t);
+  const dir = home(t);
+  const origin = join(dir, 'project');
+  mkdirSync(origin);
+  const git = (...args: string[]) => execFileSync('git', args, {cwd:origin,encoding:'utf8',env:settings}).trim();
+  Object.assign(settings, {
+    HOME:dir, PATH:dir+':'+process.env.PATH, GIT_CONFIG_NOSYSTEM:'1',
+    GIT_CONFIG_GLOBAL:join(dir,'gitconfig'), GIT_ALLOW_PROTOCOL:'file',
+    FABRIC_DEVELOPMENT_FILE:join(dir,'policy.json')
+  });
+  writeFileSync(settings.GIT_CONFIG_GLOBAL!, `[user]
+  name = Test
+  email = test@example.invalid
+[url "file://${origin}"]
+  insteadOf = https://github.com/example/project.git
+`);
+  git('init','-q','-b','main');
+  writeFileSync(join(origin,'index.ts'),'initial');
+  git('add','index.ts');
+  git('commit','-qm','Initial');
+  writeFileSync(settings.FABRIC_DEVELOPMENT_FILE!, JSON.stringify({
+    repository:'example/project',base:'main',paths:['index.ts'],check:['/bin/cat','index.ts']
+  }));
+  writeFileSync(join(dir,'gh'), `#!/usr/bin/env node
+const fs=require('node:fs'), {execFileSync}=require('node:child_process');
+const args=process.argv.slice(2), i=args.indexOf('--method');
+const method=args[i+1], path=args[i+2].replace('repos/example/project/','');
+const git=(...args)=>execFileSync('git',args,{cwd:process.env.HOME+'/project',encoding:'utf8'}).trim();
+const emit=data=>console.log(JSON.stringify(data));
+const file=process.env.HOME+'/pr';
+if(path.startsWith('pulls?')) emit([]);
+else if(method==='POST' && path==='pulls'){
+  const body=JSON.parse(fs.readFileSync(0,'utf8'));
+  if(JSON.stringify(body).includes('local-only')) process.exit(1);
+  fs.writeFileSync(file,body.head);emit({number:7});
+} else {
+  const ref=fs.readFileSync(file,'utf8'), sha=git('rev-parse',ref);
+  if(path==='pulls/7') emit({state:'open',head:{ref,sha,repo:{full_name:'example/project'}},
+    base:{ref:'main',sha:git('rev-parse','main')},mergeable:true,mergeable_state:'clean',
+    merged:fs.existsSync(file+'.merged'),merge_commit_sha:sha});
+  else if(path.endsWith('/status')) emit({total_count:0,state:'pending'});
+  else if(path.includes('/check-runs')) emit({total_count:0,check_runs:[]});
+  else if(method==='PUT' && path==='pulls/7/merge' && JSON.parse(fs.readFileSync(0,'utf8')).sha===sha){
+    fs.writeFileSync(file+'.merged',sha);emit({merged:true,sha});
+  } else process.exit(1);
+}`,{mode:0o755});
+  const { request, dir:db }=await start(t,settings);
+  const mcp=(name:string,args:object,development=true)=>JSON.parse(execFileSync(bin,
+    ['--home',db,'mcp',...(development?['--development']:[])],{env:settings,encoding:'utf8',
+      input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})+'\n'})).result;
+  assert.ok(mcp('factory_list',{},false).isError);
+  const patch=(old:string,value:string)=>({summary:'update',edits:[{path:'index.ts',old,new:value}]});
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {question:'Which value?'},
+    {criteria:['new value'],files:['index.ts']},
+    patch('initial','first'),pass,{verdicts:[false],reason:'wrong value'},
+    patch('first','final'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  assert.equal(mcp('factory_list',{}).structuredContent.teams[0].id,team.id);
+  const job=mcp('factory_start',{team:team.id,message:'local-only change'}).structuredContent;
+  await request('api/factories/start',{team:team.id,message:'duplicate'},409);
+  async function until(state:string){
+    for(let i=0;i<600;i++){
+      const data=await request('api/factories/'+job.id);
+      if(data.state===state)return data;
+      if(data.state==='paused')assert.fail(JSON.stringify(data.history.at(-1)));
+      await delay(100);
+    }
+    assert.fail('timeout waiting for '+state);
+  }
+  const paused=await until('paused');
+  await request('api/factories/resume',{job:job.id,rev:job.rev},409);
+  await request('api/factories/message',{job:job.id,rev:paused.rev,message:'final'});
+  const done=await until('merged');
+  assert.equal(done.iteration,2);
+  assert.equal(done.url,'https://github.com/example/project/pull/7');
+  assert.equal(done.merged,git('rev-parse','factory/'+job.id));
+  assert.equal(git('show',done.merged+':index.ts'),'final');
+  assert.equal(git('show','main:index.ts'),'initial');
+  assert.ok(!JSON.stringify(calls[1]).includes('build a software team'));
+  assert.ok(JSON.stringify(calls[6]).includes('wrong value'));
+  assert.equal(answers.length,0);
+});
 
 test('owner audit rejects unsupported plans before storage and records complete evidence', async t => {
   const {answers,cli} = await generationFixture(t);

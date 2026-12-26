@@ -1,0 +1,485 @@
+//! Prompt-built development teams. Only the server worker can publish changes.
+use super::*;
+use serde::{Deserialize, Serialize};
+mod cycle;
+mod delivery;
+mod workspace;
+use workspace::Workspace;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    repository: String,
+    base: String,
+    paths: Vec<String>,
+    check: Vec<String>,
+    #[serde(default)]
+    git_auth: bool,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+fn policy() -> Result<Policy> {
+    let file = std::env::var_os("FABRIC_DEVELOPMENT_FILE")
+        .context("Настройте FABRIC_DEVELOPMENT_FILE для работы с GitHub")?;
+    let p: Policy = serde_json::from_value(parse(&read_limited(fs::File::open(file)?, 65536)?)?)?;
+    ensure!(
+        re!(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]+$").is_match(&p.repository)
+            && re!(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$").is_match(&p.base)
+            && !p.paths.is_empty()
+            && p.paths
+                .iter()
+                .all(|s| workspace::valid(s.trim_end_matches('/')))
+            && p.check.first().is_some_and(|s| Path::new(s).is_absolute()),
+        "Проверьте репозиторий, ветку, пути и проверку"
+    );
+    Ok(p)
+}
+fn binding(p: &Policy) -> Result<String> {
+    Ok(hash(&serde_json::to_value(p)?))
+}
+#[derive(Serialize, Deserialize)]
+struct Team {
+    id: String,
+    repository: String,
+    base: String,
+    model: V,
+    prompt: String,
+    source: V,
+    title: String,
+    roles: BTreeMap<String, String>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Debug)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    Plan,
+    Develop,
+    Check,
+    Test,
+    Critic,
+    Publish,
+    Merge,
+    Done,
+}
+#[derive(Serialize, Deserialize)]
+struct Job {
+    id: String,
+    #[serde(default)]
+    policy: String,
+    #[serde(default)]
+    updated_base: bool,
+    team: String,
+    rev: u64,
+    state: String,
+    stage: Stage,
+    iteration: usize,
+    messages: Vec<String>,
+    requirements: Vec<String>,
+    files: Vec<String>,
+    history: Vec<V>,
+    tree: String,
+    base: String,
+    head: String,
+    pr: Option<u64>,
+    merged: String,
+    feedback: String,
+    tests: String,
+    retries: usize,
+    after: i64,
+}
+impl Job {
+    fn log(&mut self, role: &str, message: &str) {
+        self.history
+            .push(json!({"role":role,"text":message,"time":now(),"iteration":self.iteration}));
+    }
+    fn view(&self, t: &Team) -> V {
+        let mut v = serde_json::to_value(self).unwrap();
+        for k in [
+            "feedback",
+            "tests",
+            "after",
+            "retries",
+            "policy",
+            "updated_base",
+        ] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        v["url"] = self
+            .pr
+            .map(|n| format!("https://github.com/{}/pull/{n}", t.repository))
+            .into();
+        v
+    }
+    fn save(&mut self, db: &Connection) -> Result<()> {
+        self.rev += 1;
+        let doc = serde_json::to_vec(self)?;
+        if self.rev == 1 {
+            db.execute(
+                "INSERT INTO dev_jobs(id,team,rev,state,doc) VALUES(?,?,?,?,?)",
+                params![self.id, self.team, self.rev, self.state, doc],
+            )?;
+        } else if db.execute(
+            "UPDATE dev_jobs SET rev=?,state=?,doc=? WHERE id=? AND rev=?",
+            params![self.rev, self.state, doc, self.id, self.rev - 1],
+        )? != 1
+        {
+            return Err(conflict("Задача уже обновлена"));
+        }
+        Ok(())
+    }
+}
+fn team(db: &Connection, id: &str) -> Result<Team> {
+    let data: Vec<u8> = db
+        .query_row("SELECT doc FROM dev_teams WHERE id=?", [id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| absent("Нет такой фабрики"))?;
+    Ok(serde_json::from_slice(&data)?)
+}
+fn job(db: &Connection, id: &str) -> Result<Job> {
+    let data: Vec<u8> = db
+        .query_row("SELECT doc FROM dev_jobs WHERE id=?", [id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| absent("Нет такой задачи"))?;
+    Ok(serde_json::from_slice(&data)?)
+}
+fn message(b: &V) -> Result<String> {
+    provider::check(b)?;
+    let s = text(&b["message"])?.trim();
+    ensure!(!s.is_empty() && s.len() <= 16384, "Нужен текст до 16 КиБ");
+    Ok(s.into())
+}
+fn create(f: &Factory, b: &V) -> Result<V> {
+    let p = policy()?;
+    let prompt = message(b)?;
+    let model = harness::select(b.get("client").map(text).transpose()?)?;
+    ensure!(!model.is_null(), "Выберите профиль модели");
+    let db = f.db()?;
+    let mut source = V::Null;
+    if let Some(id) = b.get("agent") {
+        let doc = catalog::load(&db, text(id)?)?;
+        let (revision, active) = catalog::head(&db, text(&doc["name"])?)?;
+        ensure!(active == *id, "Выберите активную версию");
+        source = json!({"name":doc["name"],"id":id,"revision":revision,"purpose":doc["plan"]["purpose"]});
+    }
+    let spec = cycle::ask(
+        &model,
+        r#"Design a software factory for this owner. Use the source agent's specialization if supplied, adapting it to the request. Return {"title":"short name","roles":{"lead":"mission","developer":"mission","tester":"mission","critic":"mission"}}. Add extra independent review roles requested by owner using English slug keys. Give each a concrete, distinct brief. Use Russian."#,
+        &json!({"request":prompt,"source":source}),
+    )?;
+    let roles: BTreeMap<String, String> = serde_json::from_value(spec["roles"].clone())?;
+    ensure!(
+        roles.len() <= 10
+            && ["lead", "developer", "tester", "critic"]
+                .iter()
+                .all(|s| roles.contains_key(*s))
+            && roles
+                .iter()
+                .all(|(k, s)| re!("^[a-z][a-z0-9_-]{0,40}$").is_match(k)
+                    && !s.trim().is_empty()
+                    && s.len() <= 4096),
+        "Нужны руководитель, разработчик, тестировщик и критик"
+    );
+    let title = text(&spec["title"])?.trim();
+    ensure!(!title.is_empty() && title.len() < 512, "Проверьте название");
+    let t = Team {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        repository: p.repository,
+        base: p.base,
+        model,
+        prompt,
+        source,
+        title: title.into(),
+        roles,
+    };
+    db.execute(
+        "INSERT INTO dev_teams VALUES(?,?)",
+        params![t.id, serde_json::to_vec(&t)?],
+    )?;
+    let mut result = json!(t);
+    result.as_object_mut().unwrap().remove("prompt");
+    Ok(result)
+}
+pub fn list_all(f: &Factory) -> Result<V> {
+    let db = f.db()?;
+    let mut teams = vec![];
+    for id in db
+        .prepare("SELECT id FROM dev_teams ORDER BY rowid DESC")?
+        .query_map([], |r| r.get::<_, String>(0))?
+    {
+        let t = team(&db, &id?)?;
+        let mut jobs = vec![];
+        for id in db
+            .prepare("SELECT id FROM dev_jobs WHERE team=? ORDER BY rowid DESC")?
+            .query_map([&t.id], |r| r.get::<_, String>(0))?
+        {
+            let j = job(&db, &id?)?;
+            jobs.push(json!({"id":j.id,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
+        }
+        let mut v = json!(t);
+        v.as_object_mut().unwrap().remove("prompt");
+        v["jobs"] = jobs.into();
+        teams.push(v);
+    }
+    let target = policy()
+        .ok()
+        .map(|p| json!({"repository":p.repository,"base":p.base,"paths":p.paths}));
+    Ok(json!({"target":target,"teams":teams}))
+}
+pub fn status(f: &Factory, id: &str) -> Result<V> {
+    let db = f.db()?;
+    let j = job(&db, id)?;
+    Ok(j.view(&team(&db, &j.team)?))
+}
+pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
+    if action == "create" {
+        return create(f, b);
+    }
+    let db = f.db()?;
+    let tx = engine::transaction(&db)?;
+    let mut j = if action == "start" {
+        let t = team(&tx, text(&b["team"])?)?;
+        let p = policy()?;
+        ensure!(
+            t.repository == p.repository && t.base == p.base,
+            "Настройки изменились. Создайте новую фабрику"
+        );
+        if tx
+            .prepare("SELECT 1 FROM dev_jobs WHERE team=? AND state NOT IN ('merged','stopped')")?
+            .exists([&t.id])?
+        {
+            return Err(conflict(
+                "У фабрики есть открытая задача. Дополните её или остановите",
+            ));
+        }
+        Job {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            team: t.id,
+            policy: binding(&p)?,
+            updated_base: false,
+            rev: 0,
+            state: "running".into(),
+            stage: Stage::Plan,
+            iteration: 0,
+            messages: vec![message(b)?],
+            requirements: vec![],
+            files: vec![],
+            history: vec![],
+            tree: String::new(),
+            base: String::new(),
+            head: String::new(),
+            pr: None,
+            merged: String::new(),
+            feedback: String::new(),
+            tests: String::new(),
+            after: 0,
+            retries: 0,
+        }
+    } else {
+        let mut j = job(&tx, text(&b["job"])?)?;
+        if b["rev"] != j.rev || matches!(j.state.as_str(), "merged" | "stopped") {
+            return Err(conflict("Обновите состояние задачи"));
+        }
+        match action {
+            "stop" => {
+                j.state = "stopped".into();
+                j.log(
+                    "lead",
+                    "Остановлено владельцем. Уже опубликованные изменения остаются в GitHub.",
+                )
+            }
+            "resume" if j.state == "paused" => {
+                j.state = "running".into();
+                j.log("lead", "Продолжаю с сохранённого этапа.")
+            }
+            "message" if !matches!(j.stage, Stage::Merge | Stage::Publish) => {
+                j.messages.push(message(b)?);
+                j.feedback.clear();
+                ensure!(
+                    j.messages.iter().map(String::len).sum::<usize>() <= 32768,
+                    "Слишком длинная переписка"
+                );
+                j.state = "running".into();
+                j.stage = Stage::Plan;
+                j.log("lead", "Пересматриваю критерии с учётом уточнения.");
+            }
+            _ => bail!("На этапе публикации уточнения недоступны. Проверьте статус задачи"),
+        }
+        j.after = 0;
+        j.retries = 0;
+        j
+    };
+    if matches!(action, "start" | "message") {
+        j.log("owner", &j.messages.last().unwrap().clone())
+    }
+    j.save(&tx)?;
+    tx.commit()?;
+    status(f, &j.id)
+}
+
+// A single server owns worker.lock. Model calls and tests never hold SQLite locks.
+// Publication is serialized with owner actions using a dedicated short-lived lock.
+fn lock(f: &Factory) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(f.root.join("dev-release.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+pub fn submit(f: &Factory, action: &str, b: &V) -> Result<V> {
+    let _guard = if matches!(action, "stop" | "resume" | "message") {
+        Some(lock(f)?)
+    } else {
+        None
+    };
+    command(f, action, b)
+}
+fn tick(f: &Factory) -> Result<bool> {
+    let db = f.db()?;
+    let mut next = None;
+    for id in db
+        .prepare("SELECT id FROM dev_jobs WHERE state='running' ORDER BY rowid")?
+        .query_map([], |r| r.get::<_, String>(0))?
+    {
+        let j = job(&db, &id?)?;
+        if j.after <= Utc::now().timestamp() {
+            next = Some(j);
+            break;
+        }
+    }
+    let Some(mut j) = next else { return Ok(false) };
+    let _guard = if matches!(j.stage, Stage::Publish | Stage::Merge) {
+        Some(lock(f)?)
+    } else {
+        None
+    };
+    if job(&db, &j.id)?.rev != j.rev {
+        return Ok(true);
+    }
+    let t = team(&db, &j.team)?;
+    let result = (|| -> Result<()> {
+        let p = policy()?;
+        ensure!(
+            binding(&p)? == j.policy
+                && harness::select(t.model["client"].as_str().or(Some("http")))? == t.model,
+            "Изменилась конфигурация фабрики"
+        );
+        let w = Workspace::open(f, &p, &j.id)?;
+        cycle::step(&t, &mut j, &w)
+    })();
+    match result {
+        Ok(()) => {
+            j.retries = 0;
+            // Do not starve other teams while a single job is reworking.
+            if j.state == "running" && j.after <= Utc::now().timestamp() {
+                j.after = Utc::now().timestamp() + 1;
+            }
+        }
+        Err(e) => {
+            j.retries += 1;
+            if j.retries >= 3 {
+                j.state = "paused".into();
+            }
+            j.after = Utc::now().timestamp() + 5 * j.retries as i64;
+            j.log(
+                "system",
+                &format!(
+                    "{} · {}",
+                    if j.state == "paused" {
+                        "Пауза"
+                    } else {
+                        "Повтор этапа"
+                    },
+                    e
+                ),
+            );
+        }
+    }
+    if job(&db, &j.id)?.rev == j.rev {
+        j.save(&db)?
+    }
+    Ok(true)
+}
+pub fn worker(f: Factory) {
+    std::thread::spawn(move || {
+        loop {
+            match tick(&f) {
+                Ok(true) => continue,
+                Ok(false) => (),
+                Err(e) => eprintln!("Фабрика разработки — {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(900));
+        }
+    });
+}
+pub fn tools() -> V {
+    let mut tools = vec![];
+    for (name, description, required, optional) in [
+        (
+            "list",
+            "List development factories, configured repository and recent jobs.",
+            "",
+            "",
+        ),
+        (
+            "create",
+            "Build a team from owner message with a configured client ID and optional active agent ID. Does not publish.",
+            "message",
+            "client agent",
+        ),
+        (
+            "start",
+            "Start autonomous implementation of explicit owner requirements including GitHub PR and merge. Use the existing factory's team ID. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
+            "team message",
+            "",
+        ),
+        (
+            "status",
+            "Read a job, current revision, progress, clarification requests and PR.",
+            "job",
+            "",
+        ),
+        (
+            "message",
+            "Append owner clarification, replan and resume the job using the latest revision.",
+            "job rev message",
+            "",
+        ),
+        (
+            "stop",
+            "Stop this job on owner request. Existing PR remains.",
+            "job rev",
+            "",
+        ),
+        (
+            "resume",
+            "Retry paused stage on owner request.",
+            "job rev",
+            "",
+        ),
+    ] {
+        let keys = required.split_whitespace().collect::<Vec<_>>();
+        let mut props = json!({});
+        for key in required
+            .split_whitespace()
+            .chain(optional.split_whitespace())
+        {
+            props[key] = json!({"type":if key=="rev"{"integer"}else{"string"}});
+        }
+        tools.push(json!({"name":format!("factory_{name}"),"description":description,
+            "inputSchema":{"type":"object","properties":props,"required":keys,"additionalProperties":false}}));
+    }
+    V::Array(tools)
+}
+pub fn dispatch(f: &Factory, action: &str, b: &V) -> Result<V> {
+    let all = tools();
+    let spec = list(&all)?
+        .iter()
+        .find(|t| t["name"] == format!("factory_{action}"))
+        .context("Нет такой команды")?;
+    server::validate(b, &spec["inputSchema"])?;
+    match action {
+        "list" => list_all(f),
+        "status" => status(f, text(&b["job"])?),
+        _ => submit(f, action, b),
+    }
+}

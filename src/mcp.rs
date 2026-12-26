@@ -5,8 +5,12 @@ use std::io::BufRead;
 struct Access<'a> {
     goal: Option<&'a str>,
     allow_stop: bool,
+    development: bool,
 }
 fn tools(access: Access<'_>) -> V {
+    if access.development {
+        return development::tools();
+    }
     if access.goal.is_some() {
         let empty = json!({"type":"object","properties":{},"additionalProperties":false});
         let mut tools = json!([
@@ -49,6 +53,9 @@ fn call(f: &Factory, p: &V, access: Access<'_>) -> Result<V> {
     let empty = json!({});
     let b = p.get("arguments").unwrap_or(&empty);
     server::validate(b, &tool["inputSchema"])?;
+    if access.development {
+        return development::dispatch(f, name.trim_start_matches("factory_"), b);
+    }
     if let Some(id) = access.goal {
         // Do not forward source descriptions, the token or the goal body.
         let d = match name {
@@ -166,8 +173,12 @@ fn reply(f: &Factory, r: &V, access: Access<'_>) -> Option<V> {
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub fn serve(f: &Factory, goal: Option<&str>, allow_stop: bool) -> Result<()> {
-    let access = Access { goal, allow_stop };
+pub fn serve(f: &Factory, goal: Option<&str>, allow_stop: bool, development: bool) -> Result<()> {
+    let access = Access {
+        goal,
+        allow_stop,
+        development,
+    };
     let mut stream = std::io::stdin().lock();
     let mut line = Vec::new();
     loop {

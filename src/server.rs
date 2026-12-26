@@ -83,6 +83,19 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
                 include_str!("../web/index.html"),
             ));
         }
+        ["factories"] => {
+            return Ok(asset(
+                "text/html; charset=utf-8",
+                include_str!("../web/factories.html"),
+            ));
+        }
+        #[cfg(web_assets)]
+        ["factories.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/factories.js"),
+            ));
+        }
         ["agents"] => {
             return Ok(asset(
                 "text/html; charset=utf-8",
@@ -112,6 +125,8 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
             ));
         }
         ["openapi.json"] => return Ok(asset("application/json", include_str!("openapi.json"))),
+        ["api", "factories"] => development::list_all(f)?,
+        ["api", "factories", id] => development::status(f, id)?,
         ["api", "state"] => f.state()?,
         ["api", "examples", n @ ("gitlab" | "s3" | "empty")] => {
             return Ok(attachment(
@@ -158,6 +173,9 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
     Ok(Json(data).into_response())
 }
 fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
+    if let ["api", "factories", action] = path {
+        return development::dispatch(f, action, b);
+    }
     let schema = match path {
         ["api", "runs"] => "Submission",
         ["api", "runs", _, "decision"] => "Decision",
@@ -360,6 +378,9 @@ pub fn serve(f: Factory, port: u16, demo: bool) -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async move {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
         eprintln!("http://{}/", listener.local_addr()?);
+        if std::env::var_os("FABRIC_DEVELOPMENT_FILE").is_some() {
+            development::worker(f.clone());
+        }
         let goals_factory = f.clone();
         std::thread::spawn(move || {
             loop {
