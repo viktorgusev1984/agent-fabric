@@ -13,6 +13,7 @@
     .studio label, #versions {display:grid; gap:6px; min-width:0}
     #versions button {text-align:left; justify-content:start; white-space:pre-line}
     #versions [aria-current=true] {border-color:var(--blue); background:#eef2ff}
+    #versionsCount {color:var(--ink);opacity:.65;font-size:13px;font-weight:500;margin-left:8px;white-space:nowrap}
     .studio .check {display:flex; align-items:center; gap:8px}
     .studio input {min-width:0}
     .studio input[type=checkbox] {flex:none}
@@ -163,7 +164,7 @@
           </section>
         </details>
       </div>
-      <aside class="card"><h2>Версии агентов</h2><div id="versions"></div></aside>
+      <aside class="card"><h2>Версии агентов</h2><span id="versionsCount" aria-live="polite"></span><div id="versions"></div></aside>
       <section id="create" class="card">
         <h2>1. Опишите задачу или выберите сессию</h2>
         <section class="stack">
