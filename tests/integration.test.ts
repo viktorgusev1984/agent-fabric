@@ -1544,12 +1544,14 @@ console.log(JSON.stringify([{type:'system',model:'local'}, {type:'assistant',mes
   assert.deepEqual(autonomous.roles,['answer-reviewer']);
   assert.deepEqual(autonomous.skills,['fabric-answer']);
   assert.deepEqual(autonomous.mcp,['mcp__records__read']);
+  assert.deepEqual(autonomous.mcp_sources,{records:'account'});
   const draft = (status=200) => request('api/agents/draft',{...source,fingerprint,response:JSON.stringify(plan)},status);
   configure({...spec,command:'changed'});
   await draft(409);
   assert.equal(existsSync(projects),false);
   configure(spec);
   const doc = await draft();
+  assert.deepEqual(doc.autonomous.mcp_sources,{records:'account'});
   assert.equal((await draft()).id,doc.id);
   assert.deepEqual(readdirSync(projects),[doc.id]);
   const root = join(projects,doc.id,'.profile');
@@ -1567,6 +1569,39 @@ console.log(JSON.stringify([{type:'system',model:'local'}, {type:'assistant',mes
   assert.match(failure.detail,/Изменён созданный проект/);
   await draft(400);
   assert.equal(read(skill),'tampered');
+});
+
+test('native preview pins each MCP origin even when the effective connection stays the same', async t => {
+  const { dir, profiles, save, settings } = native(t);
+  const project = join(dir, 'template');
+  Object.assign(profiles.clients.work, { project_dir: '.profile', auth_type: 'account', native_project: project });
+  save();
+  const spec = { command: 'internal-command', includeTools: ['read'], env: { KEY: 'internal-secret' } };
+  const write = (base: string, servers: object) => {
+    mkdirSync(join(base, '.profile'), { recursive: true });
+    writeFileSync(join(base, '.profile/settings.json'), JSON.stringify({
+      mcp: { allowed: ['items', 'records'] }, mcpServers: servers
+    }));
+  };
+  write(dir, { items: spec, records: spec });
+  write(project, { items: spec });
+  const { request } = await start(t, { ...settings, HOME: dir });
+  const session = JSON.stringify({ sessionId: 'test', messages: [
+    { type: 'user', message: { content: 'Compare two records' } },
+    { type: 'assistant', message: { parts: ['items','records'].map(name =>
+      ({ functionCall: { name: 'mcp__' + name + '__read', args: {} } })) } }
+  ] });
+  const source = { name:'lookup', session, native:true, prepare:true };
+  const preview = () => request('api/agents/preview', source);
+  const before = await preview();
+  assert.deepEqual(before.autonomous.mcp_sources, { items: 'project', records: 'account' });
+  assert.doesNotMatch(JSON.stringify(before), /internal-secret|internal-command/);
+  write(project, { items: spec, records: spec });
+  const after = await preview();
+  assert.deepEqual(after.autonomous.mcp_sources, { items: 'project', records: 'project' });
+  assert.equal(after.autonomous.project, before.autonomous.project);
+  assert.notEqual(after.fingerprint, before.fingerprint);
+  await request('api/agents/draft', { ...source, fingerprint: before.fingerprint, send: true }, 409);
 });
 
 test('native creation supports an empty project and keeps manual projects opt-in in the studio', t => {

@@ -100,12 +100,15 @@ fn project(
     plan: Option<&V>,
 ) -> Result<Project> {
     let root = harness::native_root(model)?;
-    let mut files = match auto {
+    let (mut files, sources) = match auto {
         Some(name) => prepare::files(model, root.as_deref(), name, wanted, team)?,
-        None => manual(
-            root.as_deref()
-                .context("Укажите native_project или включите подготовку проекта")?,
-        )?,
+        None => (
+            manual(
+                root.as_deref()
+                    .context("Укажите native_project или включите подготовку проекта")?,
+            )?,
+            V::Null,
+        ),
     };
     let mut settings = parse(
         files
@@ -203,6 +206,9 @@ fn project(
     settings["telemetry"] = json!({"enabled":false});
     if let Some(name) = auto {
         binding["prepared"] = json!(true);
+        if !list(wanted)?.is_empty() {
+            binding["mcp_sources"] = sources;
+        }
         if let Some(plan) = plan {
             prepare::contract(&mut files, name, plan)?;
         }
@@ -259,13 +265,17 @@ fn pinned(doc: &V) -> Result<Project> {
     let auto = (cap["prepared"] == true)
         .then(|| text(&doc["name"]))
         .transpose()?;
-    let p = project(
+    let mut p = project(
         &doc["runtime"],
         &cap["mcp"],
         cap["team"] == true,
         auto,
         Some(&doc["plan"]),
     )?;
+    // Older versions pin the effective settings but have no origin metadata.
+    if cap.get("mcp_sources").is_none() {
+        p.binding.as_object_mut().unwrap().remove("mcp_sources");
+    }
     ensure!(
         p.binding == *cap,
         "Изменились проект, клиент или лимиты CLI. Повторите создание и проверку версии"

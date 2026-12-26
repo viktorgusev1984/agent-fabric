@@ -289,9 +289,12 @@ function semanticOptions() {
 
 function projectSummary(cap: NonNullable<Agent['autonomous']>) {
   if (!cap.native) return '';
+  const sources = Object.entries(cap.mcp_sources ?? {}).map(([server, source]) =>
+    server + ' — ' + (source === 'account' ? 'учётная запись CLI' : 'проект профиля'));
   return [
     cap.prepared && 'Автоматическая подготовка проекта версии',
     cap.mcp.length && 'MCP · ' + cap.mcp.join(', '),
+    sources.length && 'Подключения MCP · ' + sources.join(', '),
     cap.skills.length && 'Навыки · ' + cap.skills.join(', '),
     cap.team && 'Проверка Teams с передачей данных · ' + cap.roles.join(', '),
     'До ' + cap.rounds + ' ходов и ' + cap.max_tool_calls + ' вызовов инструментов за ' + cap.seconds + ' с',

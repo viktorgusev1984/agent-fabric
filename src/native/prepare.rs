@@ -38,10 +38,13 @@ fn permits(cfg: &V, server: &str) -> Result<()> {
     Ok(())
 }
 
-fn connections(model: &V, root: Option<&Path>, wanted: &V) -> Result<V> {
+// Only the selected server names and their origin are included in the consent
+// screen. The actual registrations stay in memory until a confirmed run.
+fn connections(model: &V, root: Option<&Path>, wanted: &V) -> Result<(V, V)> {
     let mut servers = json!({});
+    let mut sources = json!({});
     if list(wanted)?.is_empty() {
-        return Ok(servers);
+        return Ok((servers, sources));
     }
     let local = root.map(settings).transpose()?;
     let mut account = None;
@@ -92,6 +95,11 @@ fn connections(model: &V, root: Option<&Path>, wanted: &V) -> Result<V> {
             );
         }
         if servers.get(server).is_none() {
+            sources[server] = if project_spec.is_some() {
+                json!("project")
+            } else {
+                json!("account")
+            };
             servers[server] = spec.clone();
             servers[server]["includeTools"] = json!([]);
         }
@@ -100,7 +108,7 @@ fn connections(model: &V, root: Option<&Path>, wanted: &V) -> Result<V> {
             .unwrap()
             .push(json!(name));
     }
-    Ok(servers)
+    Ok((servers, sources))
 }
 
 pub(super) fn files(
@@ -109,10 +117,11 @@ pub(super) fn files(
     name: &str,
     wanted: &V,
     team: bool,
-) -> Result<Files> {
+) -> Result<(Files, V)> {
     let mut files = Files::new();
+    let (servers, sources) = connections(model, root, wanted)?;
     let cfg = json!({
-        "mcpServers":connections(model,root,wanted)?,
+        "mcpServers":servers,
         "memory":{"enableManagedAutoMemory":false,"enableManagedAutoDream":false},
         "tools":{"toolSearch":{"enabled":false}},
         "agents":{"team":{"maxTeammates":1}}
@@ -138,7 +147,7 @@ Do not invent data, use previous examples, or disclose private observations.
             include_str!("../team-reviewer.md")));
     }
     files.insert(format!("skills/fabric-{name}/SKILL.md"), skill);
-    Ok(files)
+    Ok((files, sources))
 }
 
 pub(super) fn contract(files: &mut Files, name: &str, plan: &V) -> Result<()> {
