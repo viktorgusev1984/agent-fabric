@@ -20,6 +20,23 @@ struct Options {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Идентификатор этой фабрики и история обмена
+    FactoryId,
+    /// Передать описание активного плана одной фабрике
+    SharePlan {
+        id: String,
+        #[arg(long)]
+        to: String,
+    },
+    /// Создать локальный черновик по разрешённому пакету и своему примеру
+    ReceivePlan {
+        file: PathBuf,
+        example: PathBuf,
+        #[arg(long)]
+        sha256: String,
+        #[arg(long)]
+        client: Option<String>,
+    },
     /// Выдать закрытый пакет шага на ограниченный срок
     LeaseStep {
         id: String,
@@ -293,6 +310,22 @@ pub fn run() -> Result<i32> {
         Ok(r)
     };
     let result = match cli.command {
+        FactoryId => {
+            json!({"id":exchange::identity(&f.db()?)?,"transfers":exchange::peers(&f.db()?)?})
+        }
+        SharePlan { id, to } => exchange::share(&f, &id, &to)?,
+        ReceivePlan {
+            file,
+            example,
+            sha256,
+            client,
+        } => exchange::receive(
+            &f,
+            input(file)?,
+            &sha256,
+            input(example)?,
+            client.as_deref(),
+        )?,
         LeaseStep {
             id,
             device,

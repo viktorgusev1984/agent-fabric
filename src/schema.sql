@@ -71,3 +71,13 @@ CREATE TABLE IF NOT EXISTS artifact_versions (
   stream TEXT NOT NULL, version TEXT NOT NULL, fingerprint TEXT NOT NULL, receipt BLOB NOT NULL,
   PRIMARY KEY(stream,version)
 );
+
+-- Local identity and append-only package transfer audit. No cross-home queries.
+CREATE TABLE IF NOT EXISTS factory_identity(
+  slot INTEGER PRIMARY KEY CHECK(slot=1), factory TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS package_transfers(
+  direction TEXT NOT NULL, peer TEXT NOT NULL, plan_id TEXT NOT NULL,
+  package_hash TEXT NOT NULL, created TEXT NOT NULL,
+  PRIMARY KEY(direction,peer,plan_id,package_hash)
+);

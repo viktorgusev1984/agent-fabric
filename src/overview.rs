@@ -156,7 +156,7 @@ pub fn map(f: &Factory, filter: Option<&str>) -> Result<V> {
         runs.push(item);
     }
     Ok(
-        json!({"versions":versions,"consumers":consumers,"runs":runs,
+        json!({"transfers":exchange::peers(&tx)?,"versions":versions,"consumers":consumers,"runs":runs,
         "transitions":[["observe","decide","available"],["observe","waiting","ambiguous"],["waiting","decide","owner"],
         ["decide","read","permitted"],["read","observe","rejected"],["read","compute","valid"],["compute","verify","output"],
         ["verify","deliver","passed"],["deliver","partial","unconfirmed"],["partial","deliver","retry"],

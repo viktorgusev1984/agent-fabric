@@ -869,3 +869,26 @@ test('device can take only one step, unrelated branches finish, stale and revoke
   cli('return-step',store({...correction,result:{A:3}}),'--corrected');
   assert.equal(cli('recover-goal',next.id).result.by_team.A,3);
 });
+
+test('a pinned plan travels to just one other factory without context, examples or approvals',t=>{
+  const a=publishedTickets(t), b=fixture(t), c=fixture(t);
+  const peer=b.cli('factory-id').id;
+  const packet=a.cli('share-plan',a.id,'--to',peer);
+  assert.doesNotMatch(JSON.stringify(packet),/Alpha|Beta|example|generator|runtime|approval|session/);
+  const file=a.store(packet);
+  const sample=join(b.home,'example.json');
+  writeFileSync(sample,JSON.stringify(example('agents/tickets-plan').example));
+  const cmd=['receive-plan',file,sample,'--sha256',packet.sha256];
+  assert.equal(spawnSync(bin,[...c.args,...cmd],{env}).status,1);
+  a.store({...packet,package:{...packet.package,name:'foreign'}});
+  assert.equal(spawnSync(bin,[...b.args,...cmd],{env}).status,1);
+  a.store(packet);
+  const draft=b.cli(...cmd);
+  assert.notEqual(draft.id,a.id);
+  assert.equal(b.cli('agents',draft.id).active,false);
+  b.cli('publish',draft.id,'--approve',b.cli('verify',draft.id,'examples/agents/tickets-checks.json').approval);
+  assert.equal(b.cli('invoke','urgent','examples/agents/tickets-input.json').result.total,3);
+  assert.equal(a.cli('factory-id').transfers[0].factory,peer);
+  assert.deepEqual(c.cli('agents'),[]);
+  assert.deepEqual(b.cli('goals'),[]);
+});
