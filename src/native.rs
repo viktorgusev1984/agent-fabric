@@ -100,12 +100,15 @@ fn project(
     plan: Option<&V>,
 ) -> Result<Project> {
     let root = harness::native_root(model)?;
-    let mut files = match auto {
+    let (mut files, sources) = match auto {
         Some(name) => prepare::files(model, root.as_deref(), name, wanted, team)?,
-        None => manual(
-            root.as_deref()
-                .context("Укажите native_project или включите подготовку проекта")?,
-        )?,
+        None => (
+            manual(
+                root.as_deref()
+                    .context("Укажите native_project или включите подготовку проекта")?,
+            )?,
+            V::Null,
+        ),
     };
     let mut settings = parse(
         files
@@ -203,6 +206,9 @@ fn project(
     settings["telemetry"] = json!({"enabled":false});
     if let Some(name) = auto {
         binding["prepared"] = json!(true);
+        if !list(wanted)?.is_empty() {
+            binding["mcp_sources"] = sources;
+        }
         if let Some(plan) = plan {
             prepare::contract(&mut files, name, plan)?;
         }
@@ -259,13 +265,17 @@ fn pinned(doc: &V) -> Result<Project> {
     let auto = (cap["prepared"] == true)
         .then(|| text(&doc["name"]))
         .transpose()?;
-    let p = project(
+    let mut p = project(
         &doc["runtime"],
         &cap["mcp"],
         cap["team"] == true,
         auto,
         Some(&doc["plan"]),
     )?;
+    // Older versions pin the effective settings but have no origin metadata.
+    if cap.get("mcp_sources").is_none() {
+        p.binding.as_object_mut().unwrap().remove("mcp_sources");
+    }
     ensure!(
         p.binding == *cap,
         "Изменились проект, клиент или лимиты CLI. Повторите создание и проверку версии"
@@ -302,9 +312,9 @@ pub fn run(doc: &V, inputs: &V) -> Result<V> {
     if cap["team"] == true {
         prompt.push_str(&format!(r#"
 I authorize one independent reviewer and sharing minimal evidence. Use your own fresh native team named {team_id}. Never reuse or remove a preexisting team.
-One unassigned task and one named read-only teammate (read_only=true, subagent_type from roles). The reviewer has no data tools. Supply the actual task ID and complete sanitized evidence inline in the delegation. Leave ownership, reporting and completion to the reviewer.
+One unassigned task and one named read-only teammate (read_only=true, subagent_type from roles). The reviewer has no data tools. Supply complete sanitized evidence inline in the delegation. Give the reviewer the actual task ID as taskId="<digits>" and explicitly require that exact string for both task_update calls. Strip the display prefix #. Leave ownership, reporting and completion to the reviewer.
 Wait for a substantive report and a task_list entry completed by that reviewer. No polling loops or reminders. End pending turns with "Waiting." for automatic delivery.
-Request shutdown once. After request_shutdown never send another message to the reviewer, including acknowledgments or thanks. Await approval, then delete your team before final JSON even on failure.
+Request shutdown once. "Shutdown requested" is not approval. While waiting, end your turn with "Waiting." and use no tools. The runtime delivers the reply automatically. Never send another message, even if a late completion notice arrives. Wait for shutdown_approved from the reviewer before calling team_delete in a separate turn. Close your team before final JSON even on failure.
 "#));
     }
     if !list(&cap["skills"])?.is_empty() {
@@ -396,6 +406,19 @@ fn receipt(doc: &V, events: &V, team_id: &str) -> Result<V> {
                         e["type"] == "assistant" && seen.insert(id) && seen.len() <= LIMIT as usize,
                         "Проверьте вызовы и бюджет CLI"
                     );
+                    // Issuing both calls together can produce correctly ordered
+                    // results even though the leader never waited for the board.
+                    match item["name"].as_str() {
+                        Some("request_shutdown") => ensure!(
+                            completed,
+                            "Перед остановкой подтвердите завершение задачи проверяющим"
+                        ),
+                        Some("team_delete") => ensure!(
+                            done.contains("request_shutdown"),
+                            "Сначала дождитесь результата запроса остановки"
+                        ),
+                        _ => {}
+                    }
                     pending.insert(id, item);
                 }
                 Some("tool_result") => {
@@ -443,8 +466,11 @@ fn receipt(doc: &V, events: &V, team_id: &str) -> Result<V> {
                         "task_list" => {
                             if let (Some(id), Some(who)) = (task, reviewer) {
                                 let marker = format!("#{id} [completed] @{who}");
+                                // The CLI can append the reviewer's inbox to the board.
+                                // A quoted task in a message is not a state transition.
                                 completed = text(&item["content"])?
                                     .lines()
+                                    .take_while(|line| line.trim() != "--- Teammate messages ---")
                                     .any(|l| l == marker || l.starts_with(&format!("{marker} ")));
                             }
                         }
@@ -570,10 +596,16 @@ mod tests {
             "#1 [completed] @peer",
             "#2 [completed] @peer2",
             "#2 [in_progress] @peer",
+            "#2 [in_progress] @peer\n--- Teammate messages ---\n#2 [completed] @peer",
         ] {
             let mut bad = events.clone();
             bad[8]["message"]["content"][0]["content"] = json!(content);
             assert!(run(&bad).is_err());
+        }
+        for (result, next_call) in [(8, 9), (10, 11)] {
+            let mut parallel = events.clone();
+            parallel.as_array_mut().unwrap().swap(result, next_call);
+            assert!(run(&parallel).is_err());
         }
         let mut bad = events.clone();
         bad[5]["message"]["content"][0]["input"]["read_only"] = json!(false);

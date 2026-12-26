@@ -79,7 +79,7 @@ export interface Agent extends Omit<AgentSummary, 'title'> {
   history: { revision: number; id: string; created: string | null; rollback: boolean; suite: string | null }[];
   trials: { id: number; status: 'pending' | 'failed' | 'succeeded'; run: number | null; started: string }[];
   autonomous?: {rounds:number;seconds:number} & (
-    {native?:false} | {native:true;prepared?:boolean;skills:string[];roles:string[];team:boolean;mcp:string[];max_tool_calls:number}
+    {native?:false} | {native:true;prepared?:boolean;skills:string[];roles:string[];team:boolean;mcp:string[];mcp_sources?:Record<string,'account'|'project'>;max_tool_calls:number}
   );
   tools?: Record<string,{params:Record<string,string>; description:string}>;
   grounding?: { reviewer: Provider; targets: Record<string,number> };
