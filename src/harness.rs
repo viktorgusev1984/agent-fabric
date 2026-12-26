@@ -133,6 +133,15 @@ fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
                 "Клиент не подтвердил выбранную модель. Укажите точное имя из событий CLI"
             );
         }
+        let tokens = result["usage"]["total_tokens"].as_u64().or_else(|| {
+            result["stats"]["models"]
+                .as_object()?
+                .values()
+                .map(|m| m["tokens"]["total"].as_u64())
+                .try_fold(0u64, |sum, n| sum.checked_add(n?))
+                .filter(|n| *n > 0)
+        });
+        overview::reported(tokens, result["usage"]["cost_micros"].as_u64());
         answer = result["result"].as_str().map(str::to_owned);
     } else {
         let mut complete = false;

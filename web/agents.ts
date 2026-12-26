@@ -631,22 +631,34 @@ type Inspection = {
   tests:{suite:string;cases:number;failures:number;elapsed_ms:number}[];
 };
 type FactoryMap = {
+  transfers:unknown[];experiments:unknown[];
   versions:Inspection[];consumers:Record<string,(string|number)[]>; transitions:string[][];
   runs:(GoalRun & {path:{action:string;node?:string}[];output_hash?:string;usage?:{active_us:number}})[];
 };
+const discussProfiles=new Map<string,Provider>();
 let selection:unknown;
 let baseline:Inspection|undefined;
 function inspectNode(item:unknown) {
   selection=item;
   el('mapDetails').textContent=pretty(item);
   el('mapDraft').textContent='';
+  el('mapReply').textContent='';
 }
 el('mapDiscuss').onclick=()=>action(async()=>{
   const question=el('mapQuestion').value.trim();
   if (!selection || !question) throw Error('Выберите узел и опишите желаемый результат');
-  el('mapDraft').textContent=pretty({node:selection,question,
+  el('mapDraft').textContent=pretty({node:selection,question,previous:el('mapReply').textContent||undefined,
     request:'Предложите изменение и независимую проверку. Укажите затронутых потребителей. Не меняйте права.'});
   return 'Черновик для диалога в вашем клиенте. Проверьте содержимое перед передачей.';
+});
+el('mapSend').onclick=()=>action(async()=>{
+  const prompt=el('mapDraft').textContent;
+  const profile=discussProfiles.get(el('mapClient').value);
+  if (!selection || !prompt || !profile) throw Error('Подготовьте запрос и выберите профиль');
+  const response=await api<{reply:string}>('/discuss',{prompt,profile,send:true});
+  el('mapReply').textContent=response.reply;
+  el('mapDraft').textContent='';
+  return 'Ответ модели. Изменения не применены.';
 });
 for (const mode of ['structure','runningMap','pastMap']) {
   el(mode).onclick=()=>action(async()=>{
@@ -657,7 +669,7 @@ for (const mode of ['structure','runningMap','pastMap']) {
     selection=undefined;
     el('mapDetails').textContent='';el('mapDraft').textContent='';
     if(mode==='structure'){
-      goalButton(nodes,'Переходы и общие операции',async()=>inspectNode({transitions:data.transitions,consumers:data.consumers}));
+      goalButton(nodes,'Переходы и общие операции',async()=>inspectNode({transitions:data.transitions,consumers:data.consumers,transfers:data.transfers,experiments:data.experiments}));
       for(const v of data.versions){
         goalButton(nodes,v.agent+' · '+String(v.version).slice(0,10)+(v.active?' · активна':''),async()=>{
           context.replaceChildren();
@@ -700,6 +712,11 @@ action(async () => {
     option.value = profile.client!;
     option.textContent = option.value + ' · ' + profile.model;
     el('client').append(option);
+    const chatOption=document.createElement('option');
+    chatOption.value=option.value;
+    chatOption.textContent=destination(profile);
+    discussProfiles.set(option.value,profile);
+    el('mapClient').append(chatOption);
     const goalProfile = document.createElement('option');
     goalProfile.value = option.value;
     goalProfile.textContent = destination(profile);

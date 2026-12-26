@@ -176,7 +176,7 @@ test('model sees only the authorized tier and cannot invent observations, tools 
     let raw = '';
     for await (const chunk of req) raw += chunk;
     seen.push(JSON.parse(raw));
-    res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(responses.shift() ?? output) } }] }));
+    res.end(JSON.stringify({ usage:{total_tokens:87,cost_micros:13}, choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(responses.shift() ?? output) } }] }));
   }).listen(0,'127.0.0.1');
   t.after(() => server.close());
   await once(server, 'listening');
@@ -220,6 +220,8 @@ test('model sees only the authorized tier and cannot invent observations, tools 
   responses.push('malformed', valid);
   const recovered = await send(retry, 0);
   assert.equal(recovered.spent.model_calls, 2);
+  assert.equal(recovered.usage.tokens,174);
+  assert.equal(recovered.usage.cost_micros,26);
   assert.deepEqual(recovered.tried, ['second']);
   assert.equal(recovered.trace.filter((e: any) => e.action === 'retry_choice').length, 1);
   responses.push({ ...valid, choice: 'private' });
