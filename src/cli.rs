@@ -20,6 +20,12 @@ struct Options {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Сравнить новое правило с отложенными решениями владельца
+    ShadowRule {
+        id: String,
+        #[arg(long)]
+        propose: bool,
+    },
     /// Идентификатор этой фабрики и история обмена
     FactoryId,
     /// Передать описание активного плана одной фабрике
@@ -310,6 +316,7 @@ pub fn run() -> Result<i32> {
         Ok(r)
     };
     let result = match cli.command {
+        ShadowRule { id, propose } => goals::experience::shadow(&f, &id, propose)?,
         FactoryId => {
             json!({"id":exchange::identity(&f.db()?)?,"transfers":exchange::peers(&f.db()?)?})
         }

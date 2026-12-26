@@ -892,3 +892,24 @@ test('a pinned plan travels to just one other factory without context, examples 
   assert.deepEqual(c.cli('agents'),[]);
   assert.deepEqual(b.cli('goals'),[]);
 });
+
+test('shadow rule holds out later independent examples, reports errors and never activates itself',t=>{
+  const {cli,run,reply,args}=fixture(t);
+  const observe=(n:number,choice:string)=>{
+    const data={...example('empty'),bot_ids:[n]};
+    const g={...goal(source('a',1,data),source('b',1,data)),mode:'ask',targets:[]};
+    const w=run(g,2);
+    return run(g,0,...reply(w,choice)).id;
+  };
+  const ids=[1,2,3,4].map(n=>observe(n,'b'));
+  const r=cli('shadow-rule',ids[3]);
+  assert.equal(r.holdout,2);
+  assert.equal(r.potential_questions_saved,2);
+  assert.deepEqual(r.errors,[]);
+  assert.equal(cli('goals',ids[3]).suggestions,undefined);
+  const p=cli('shadow-rule',ids[3],'--propose').proposal;
+  assert.equal(p.status,'proposed');
+  const bad=observe(5,'a');
+  assert.deepEqual(cli('shadow-rule',bad).errors,[bad]);
+  assert.equal(spawnSync(bin,[...args,'shadow-rule',bad,'--propose'],{env}).status,1);
+});

@@ -3,6 +3,7 @@ use super::*;
 use serde::Deserialize;
 mod control;
 pub mod device;
+pub mod experience;
 pub use control::{review, stop, suggest};
 mod recovery;
 mod sources;
