@@ -302,7 +302,7 @@ pub fn run(doc: &V, inputs: &V) -> Result<V> {
     if cap["team"] == true {
         prompt.push_str(&format!(r#"
 I authorize one independent reviewer and sharing minimal evidence. Use your own fresh native team named {team_id}. Never reuse or remove a preexisting team.
-One unassigned task and one named read-only teammate (read_only=true, subagent_type from roles). The reviewer has no data tools. Supply the actual task ID and complete sanitized evidence inline in the delegation. Leave ownership, reporting and completion to the reviewer.
+One unassigned task and one named read-only teammate (read_only=true, subagent_type from roles). The reviewer has no data tools. Supply complete sanitized evidence inline in the delegation. Give the reviewer the actual task ID as taskId="<digits>" and explicitly require that exact string for both task_update calls. Strip the display prefix #. Leave ownership, reporting and completion to the reviewer.
 Wait for a substantive report and a task_list entry completed by that reviewer. No polling loops or reminders. End pending turns with "Waiting." for automatic delivery.
 Request shutdown once. After request_shutdown never send another message to the reviewer, including acknowledgments or thanks. Await approval, then delete your team before final JSON even on failure.
 "#));
@@ -443,14 +443,17 @@ fn receipt(doc: &V, events: &V, team_id: &str) -> Result<V> {
                         "task_list" => {
                             if let (Some(id), Some(who)) = (task, reviewer) {
                                 let marker = format!("#{id} [completed] @{who}");
+                                // The CLI can append the reviewer's inbox to the board.
+                                // A quoted task in a message is not a state transition.
                                 completed = text(&item["content"])?
                                     .lines()
+                                    .take_while(|line| line.trim() != "--- Teammate messages ---")
                                     .any(|l| l == marker || l.starts_with(&format!("{marker} ")));
                             }
                         }
                         "request_shutdown" => ensure!(
-                            reviewer == Some(text(&input["to"])?),
-                            "Ожидается остановка проверяющего"
+                            completed && reviewer == Some(text(&input["to"])?),
+                            "Перед остановкой подтвердите завершение задачи проверяющим"
                         ),
                         "team_delete" => ensure!(
                             done.contains("request_shutdown")
@@ -570,11 +573,15 @@ mod tests {
             "#1 [completed] @peer",
             "#2 [completed] @peer2",
             "#2 [in_progress] @peer",
+            "#2 [in_progress] @peer\n--- Teammate messages ---\n#2 [completed] @peer",
         ] {
             let mut bad = events.clone();
             bad[8]["message"]["content"][0]["content"] = json!(content);
             assert!(run(&bad).is_err());
         }
+        let mut late = events.clone();
+        late.as_array_mut().unwrap()[7..11].rotate_left(2);
+        assert!(run(&late).is_err());
         let mut bad = events.clone();
         bad[5]["message"]["content"][0]["input"]["read_only"] = json!(false);
         assert!(run(&bad).is_err());
