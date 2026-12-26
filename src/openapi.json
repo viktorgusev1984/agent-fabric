@@ -928,6 +928,164 @@
         }
       }
     },
+    "/api/agents/triggers": {
+      "get": {
+        "operationId": "list_triggers",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          }
+        }
+      },
+      "post": {
+        "operationId": "create_trigger",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTrigger"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          }
+        }
+      }
+    },
+    "/api/agents/triggers/{pid}": {
+      "get": {
+        "operationId": "show_trigger",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          }
+        }
+      }
+    },
+    "/api/agents/triggers/{pid}/pause": {
+      "post": {
+        "operationId": "pause_trigger",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerAction"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          }
+        }
+      }
+    },
+    "/api/agents/triggers/{pid}/resume": {
+      "post": {
+        "operationId": "resume_trigger",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerAction"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          }
+        }
+      }
+    },
+    "/api/agents/artifacts": {
+      "post": {
+        "operationId": "publish_artifact",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublishArtifact"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          }
+        }
+      }
+    },
+    "/api/agents/goals/{pid}/answer": {
+      "post": {
+        "operationId": "answer_trigger",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerAnswer"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          }
+        }
+      }
+    },
     "/api/agents/goals": {
       "get": {
         "summary": "Latest goal runs",
@@ -1636,6 +1794,97 @@
             }
           }
         }
+      },
+      "CreateTrigger": {
+        "type": "object",
+        "properties": {
+          "trigger": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "goal": {
+                "type": "object"
+              },
+              "schedule": {
+                "type": "object"
+              },
+              "artifact": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "id",
+              "goal"
+            ],
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "schedule"
+                ]
+              },
+              {
+                "required": [
+                  "artifact"
+                ]
+              }
+            ]
+          },
+          "allow_choice": {
+            "type": "boolean"
+          },
+          "allow_steps": {
+            "type": "string",
+            "description": "Профиль опубликованного плана для фоновых шагов модели"
+          }
+        },
+        "required": [
+          "trigger"
+        ],
+        "additionalProperties": false
+      },
+      "TriggerAction": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "PublishArtifact": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "snapshot": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "snapshot"
+        ],
+        "additionalProperties": false
+      },
+      "TriggerAnswer": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "choice": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "choice"
+        ],
+        "additionalProperties": false
       },
       "StopGoal": {
         "type": "object",

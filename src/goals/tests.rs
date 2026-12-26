@@ -9,7 +9,7 @@ pub(super) fn interrupt(point: &str) {
     }
 }
 
-fn goal() -> V {
+pub(super) fn goal() -> V {
     json!({"agent":"weekly-report","version":1,"objective":"Report","scope":"group","period":"2026-W51",
         "mode":"auto","max_age_seconds":300,"allowed":["main"],"sources":[
             {"id":"main","priority":0,"note":"snapshot","snapshot":{"scope":"group","period":"2026-W51",

@@ -5,6 +5,7 @@ mod control;
 pub use control::{review, stop, suggest};
 mod recovery;
 mod sources;
+pub mod triggers;
 pub use recovery::{recover, start, tick};
 
 #[cfg(test)]
@@ -332,7 +333,11 @@ impl Run<'_> {
         let Some(id) = &self.g.client else {
             return Ok(None);
         };
-        if self.d["send_requested"] != true || self.denied()?.contains("model") {
+        if self.d["send_requested"] != true
+            || (self.d["trigger"].is_object()
+                && self.d["trigger"]["profile_hash"] != self.d["client_hash"])
+            || self.denied()?.contains("model")
+        {
             return Ok(None);
         }
         self.consent()?;

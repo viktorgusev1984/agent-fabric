@@ -56,3 +56,18 @@ CREATE TABLE IF NOT EXISTS goal_rules (
   context TEXT NOT NULL, revision INTEGER NOT NULL, doc BLOB NOT NULL,
   PRIMARY KEY(context, revision)
 );
+
+-- Trigger templates are private. History only contains references and outcomes.
+CREATE TABLE IF NOT EXISTS goal_triggers (
+  id TEXT PRIMARY KEY, stream TEXT, next_at INTEGER, doc BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS trigger_due ON goal_triggers(next_at);
+CREATE INDEX IF NOT EXISTS trigger_stream ON goal_triggers(stream);
+CREATE TABLE IF NOT EXISTS trigger_events (
+  trigger_id TEXT NOT NULL, event TEXT NOT NULL, doc BLOB NOT NULL,
+  UNIQUE(trigger_id,event)
+);
+CREATE TABLE IF NOT EXISTS artifact_versions (
+  stream TEXT NOT NULL, version TEXT NOT NULL, fingerprint TEXT NOT NULL, receipt BLOB NOT NULL,
+  PRIMARY KEY(stream,version)
+);

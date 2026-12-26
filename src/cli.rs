@@ -191,6 +191,38 @@ enum Command {
         #[arg(long, requires = "resume")]
         token: Option<String>,
     },
+    /// Зарегистрировать расписание или подписку на версию артефакта
+    AddTrigger {
+        file: PathBuf,
+        /// Разрешить фоновый выбор источника через закреплённый профиль CLI
+        #[arg(long)]
+        allow_choice: bool,
+        /// Разрешить передачу данных шагов профилю опубликованного плана
+        #[arg(long, value_name = "CLIENT")]
+        allow_steps: Option<String>,
+    },
+    /// Список триггеров или журнал одного триггера
+    Triggers {
+        id: Option<String>,
+    },
+    PauseTrigger {
+        id: String,
+    },
+    ResumeTrigger {
+        id: String,
+    },
+    /// Опубликовать новую версию локального снимка
+    PublishArtifact {
+        file: PathBuf,
+    },
+    /// Ответить на вопрос сохранённой цели триггера
+    AnswerGoal {
+        id: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        choice: String,
+    },
     Goals {
         id: Option<String>,
     },
@@ -397,6 +429,22 @@ pub fn run() -> Result<i32> {
             approve,
             review,
         } => catalog("publish", &id, json!({"approval":approve,"review":review}))?,
+        AddTrigger {
+            file,
+            allow_choice,
+            allow_steps,
+        } => goals::triggers::create(&f, &input(file)?, allow_choice, allow_steps.as_deref())?,
+        Triggers { id } => goals::triggers::show(&f, id.as_deref())?,
+        PauseTrigger { id } => goals::triggers::pause(&f, &id, true)?,
+        ResumeTrigger { id } => goals::triggers::pause(&f, &id, false)?,
+        PublishArtifact { file } => goals::triggers::publish(&f, &input(file)?)?,
+        AnswerGoal { id, token, choice } => {
+            let r = goals::triggers::answer(&f, &id, &json!({"token":token,"choice":choice}))?;
+            if r["status"] != "succeeded" {
+                code = 2
+            }
+            r
+        }
         Goals { id } => goals::history(&f, id.as_deref())?,
         RecoverGoal { id, send } => {
             let r = goals::recover(&f, &id, send)?;

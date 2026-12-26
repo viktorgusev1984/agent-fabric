@@ -136,6 +136,8 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
         }
         ["api", "agents"] => catalog::handle(f, "list", "", &V::Null)?,
         ["api", "agents", "clients"] => harness::clients()?,
+        ["api", "agents", "triggers"] => goals::triggers::show(f, None)?,
+        ["api", "agents", "triggers", id] => goals::triggers::show(f, Some(id))?,
         ["api", "agents", "goals"] => goals::history(f, None)?,
         ["api", "agents", "goals", id] => goals::history(f, Some(id))?,
         ["api", "agents", id] => catalog::handle(f, "show", id, &V::Null)?,
@@ -158,6 +160,10 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "releases", _, "activate"] => "Base",
         ["api", "agents", "preview"] => "Preview",
         ["api", "agents", "draft"] => "Draft",
+        ["api", "agents", "triggers"] => "CreateTrigger",
+        ["api", "agents", "triggers", _, "pause" | "resume"] => "TriggerAction",
+        ["api", "agents", "artifacts"] => "PublishArtifact",
+        ["api", "agents", "goals", _, "answer"] => "TriggerAnswer",
         ["api", "agents", "goals"] => "Goal",
         ["api", "agents", "goals", _, "recover"] => "RecoverGoal",
         ["api", "agents", "goals", _, "stop"] => "StopGoal",
@@ -191,6 +197,21 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
                 json!({"version":f.revise(b["base"].as_i64().unwrap(),&manifest,"Решение владельца")?}),
             )
         }
+        ["api", "agents", "triggers"] => goals::triggers::create(
+            f,
+            &b["trigger"],
+            b["allow_choice"] == true,
+            b["allow_steps"].as_str(),
+        ),
+        [
+            "api",
+            "agents",
+            "triggers",
+            id,
+            action @ ("pause" | "resume"),
+        ] => goals::triggers::pause(f, id, *action == "pause"),
+        ["api", "agents", "artifacts"] => goals::triggers::publish(f, b),
+        ["api", "agents", "goals", id, "answer"] => goals::triggers::answer(f, id, b),
         ["api", "agents", "goals"] => goals::start(f, b, key.as_deref()),
         ["api", "agents", "goals", id, "stop"] => goals::stop(f, id, "owner"),
         ["api", "agents", "goals", id, "suggest"] => goals::suggest(f, id, b, "owner"),

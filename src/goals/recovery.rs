@@ -17,6 +17,10 @@ pub(super) fn lock(f: &Factory, id: &str) -> Result<Option<fs::File>> {
     }
 }
 
+pub(super) fn pending_request(db: &Connection, id: &str) -> Result<V> {
+    Ok(serde_json::from_slice(&get(db, id, "request")?)?)
+}
+
 fn put(db: &Connection, id: &str, kind: &str, data: &[u8]) -> Result<()> {
     db.execute(
         "INSERT INTO goal_work(run_id,kind,payload) VALUES(?,?,?)",
@@ -83,6 +87,9 @@ impl Run<'_> {
         }
         let op = text(&step["op"])?;
         if op == "llm" {
+            if self.d["trigger"].is_object() && self.d["trigger"]["runtime_hash"] != hash(model) {
+                return Err(self.fail("no_allowed_action", "Нет разрешения на профиль шага модели"));
+            }
             self.consent()?;
             if harness::select(Some(model["client"].as_str().unwrap_or("http")))? != *model {
                 return Err(self.fail("no_allowed_action", "Изменился профиль модели плана"));
@@ -252,7 +259,7 @@ fn publish(root: &Path, path: &Path, bytes: &[u8], pending: bool) -> Result<bool
     Ok(existing)
 }
 
-fn request(spec: &V) -> Result<Goal> {
+pub(super) fn request(spec: &V) -> Result<Goal> {
     let g: Goal =
         serde_json::from_value(spec.clone()).map_err(|_| anyhow!("Проверьте поля цели"))?;
     g.validate()?;
@@ -262,11 +269,37 @@ fn request(spec: &V) -> Result<Goal> {
 pub fn start(f: &Factory, b: &V, key: Option<&str>) -> Result<V> {
     let spec = &b["goal"];
     let g = request(spec)?;
+    let db = f.db()?;
+    let tx = engine::transaction(&db)?;
+    let (d, guard) = admit(f, &tx, &g, b, key, None)?;
+    tx.commit()?;
+    if guard.is_none() || b["queue"] == true || d["status"] == "stopped" {
+        return Ok(d);
+    }
+    boundary("admitted");
+    execute(Run {
+        f,
+        db: &db,
+        g: &g,
+        send: b["send"] == true,
+        deadline: pipeline::instant(&d["deadline"])?,
+        d,
+    })
+}
+
+// The caller commits the admission together with its event or schedule cursor.
+pub(super) fn admit(
+    f: &Factory,
+    tx: &Connection,
+    g: &Goal,
+    b: &V,
+    key: Option<&str>,
+    trigger: Option<&V>,
+) -> Result<(V, Option<fs::File>)> {
+    let spec = &b["goal"];
     let queue = b["queue"] == true;
     let send = b["send"] == true;
     let fingerprint = hash(&json!([spec, send]));
-    let db = f.db()?;
-    let tx = engine::transaction(&db)?;
     let choice = b["choice"].as_str();
     let event = if let Some(key) = key {
         ensure!(
@@ -284,26 +317,24 @@ pub fn start(f: &Factory, b: &V, key: Option<&str>) -> Result<V> {
             )
             .optional()?
         {
-            let d = read(&tx, &id)?;
+            let d = read(tx, &id)?;
             if d["fingerprint"] != fingerprint || !b["choice"].is_null() || !b["token"].is_null() {
                 return Err(conflict("Ключ события уже связан с другим запросом"));
             }
-            tx.commit()?;
-            return Ok(d);
+            return Ok((d, None));
         }
         Some(digest)
     } else {
         None
     };
     let mut d = if let Some(id) = b["resume"].as_str() {
-        let mut d = read(&tx, id)?;
+        let mut d = read(tx, id)?;
         if d["code"] == "budget_exhausted"
             && d["fingerprint"] == fingerprint
             && d["pending"]["token"].is_string()
             && d["pending"]["token"] == b["token"]
         {
-            tx.commit()?;
-            return Ok(d);
+            return Ok((d, None));
         }
         if d["status"] != "waiting"
             || d["fingerprint"] != fingerprint
@@ -315,15 +346,16 @@ pub fn start(f: &Factory, b: &V, key: Option<&str>) -> Result<V> {
         {
             return Err(conflict("Запрос изменён, недействителен или уже обработан"));
         }
+        clear(tx, id)?;
         d.as_object_mut().unwrap().remove("pending");
         d["owner_choice"] = b["choice"].clone();
         d
     } else {
         ensure!(choice.is_none() && b["token"].is_null(), "Не указан запуск");
         let active = if g.agent == "weekly-report" {
-            json!(engine::active(&tx)?)
+            json!(engine::active(tx)?)
         } else {
-            json!(catalog::head(&tx, &g.agent)?.1)
+            json!(catalog::head(tx, &g.agent)?.1)
         };
         if active != g.version || active == "" {
             return Err(conflict("Укажите действующую версию агента"));
@@ -336,21 +368,27 @@ pub fn start(f: &Factory, b: &V, key: Option<&str>) -> Result<V> {
         let deadline = (Utc::now() + chrono::Duration::seconds(g.budget.seconds as i64))
             .to_rfc3339_opts(SecondsFormat::Millis, true);
         json!({"id":uuid::Uuid::new_v4().to_string(),"agent":g.agent,"version":g.version,"fingerprint":fingerprint,
-            "started":now(),"deadline":deadline,"bindings":sources::pins(f,&g),"client_hash":hash(&profile),"budget":g.budget,
+            "started":now(),"deadline":deadline,"bindings":sources::pins(f,g,trigger.unwrap_or(&V::Null)),"client_hash":hash(&profile),"budget":g.budget,
             "spent":{"steps":0,"attempts":0,"model_calls":0},"trace":[],"tried":[],"receipts":{}})
     };
 
     if b["resume"].is_null() {
-        control::pin(&tx, &g, &mut d)?;
+        control::pin(tx, g, &mut d)?;
     }
     let id = text(&d["id"])?.to_owned();
-    let _guard = lock(f, &id)?.ok_or_else(|| conflict("Цель выполняется"))?;
+    let guard = lock(f, &id)?.ok_or_else(|| conflict("Цель выполняется"))?;
     if let Some(key) = event {
         tx.execute(
             "INSERT INTO goal_events(event_hash,run_id) VALUES(?,?)",
             params![key, id],
         )?;
         d["event_hash"] = json!(key);
+    }
+    if let Some(origin) = trigger {
+        d["trigger"] = origin.clone();
+        if origin["profile_hash"].is_string() && d["client_hash"] != origin["profile_hash"] {
+            return Err(conflict("Изменился профиль клиента"));
+        }
     }
     d["status"] = json!(if queue { "queued" } else { "running" });
     d["code"] = V::Null;
@@ -359,28 +397,24 @@ pub fn start(f: &Factory, b: &V, key: Option<&str>) -> Result<V> {
     let deadline = pipeline::instant(&d["deadline"])?;
     let mut r = Run {
         f,
-        db: &db,
-        g: &g,
+        db: tx,
+        g,
         d,
         send,
         deadline,
     };
     // Freeze existing restrictions before the job becomes visible to a worker.
     if r.denied().is_ok() {
-        put(&tx, &id, "request", &serde_json::to_vec(spec)?)?;
+        put(tx, &id, "request", &serde_json::to_vec(spec)?)?;
     }
-    save(&tx, &r.d)?;
-    tx.commit()?;
-    if queue || r.d["status"] == "stopped" {
-        return Ok(r.d);
-    }
-    boundary("admitted");
-    execute(r)
+    save(tx, &r.d)?;
+    Ok((r.d, Some(guard)))
 }
 
-// Workers never reuse the original command's permission to contact a model.
+// Only a trigger with a separately approved, pinned client may choose in the background.
 pub fn tick(f: &Factory) -> Result<bool> {
     let db = f.db()?;
+    triggers::poll(f, &db)?;
     let ids = db
         .prepare("SELECT id FROM goal_runs WHERE status IN ('queued','running') OR id IN (SELECT run_id FROM goal_stops)
           OR (status IN ('waiting','paused','partial') AND json_extract(CAST(doc AS TEXT),'$.deadline') <= ?
@@ -464,6 +498,9 @@ fn resume(f: &Factory, db: &Connection, mut d: V, send: bool) -> Result<V> {
         return Ok(d);
     };
     let deadline = pipeline::instant(&d["deadline"])?;
+    let send = send
+        || d["trigger"]["profile_hash"].is_string()
+        || d["trigger"]["runtime_hash"].is_string();
     let from = d["status"].take();
     d["status"] = json!("running");
     d["code"] = V::Null;
@@ -509,7 +546,16 @@ fn execute(mut r: Run<'_>) -> Result<V> {
         tx.commit()?;
         return Ok(r.d);
     }
-    if r.d["status"] != "paused" && r.d["code"] != "delivery_unconfirmed" {
+    if r.d["status"] == "succeeded"
+        && !r.g.targets.is_empty()
+        && let Ok(Some(value)) = &result
+    {
+        triggers::published(r.f, &tx, r.g, &r.d, value)?;
+    }
+    if r.d["status"] != "paused"
+        && r.d["code"] != "delivery_unconfirmed"
+        && !(r.d["status"] == "waiting" && r.d["trigger"].is_object())
+    {
         clear(&tx, text(&r.d["id"])?)?;
     }
     save(&tx, &r.d)?;

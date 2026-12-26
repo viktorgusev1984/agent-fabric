@@ -25,13 +25,15 @@ function home(t: TestContext) {
   return dir;
 }
 async function start(t: TestContext, serverEnv = env) {
-  const dir = home(t);
+  const dir = mkdtempSync(join(tmpdir(), 'fabric-test-'));
   const proc = spawn(bin, ['--home', dir, 'serve', '--port', '0', '--demo'], { env: serverEnv });
   t.after(async () => {
-    if (proc.exitCode === null) {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const stopped = once(proc, 'exit');
       proc.kill();
-      await once(proc, 'exit');
+      await stopped;
     }
+    rmSync(dir, {recursive: true, force: true});
   });
   // The listening URL can span several stderr chunks, including the final slash.
   let line = '';
@@ -135,6 +137,41 @@ test('CLI and HTTP share event identity and the server drains queued goals with 
   assert.equal((await request(control + '/stop',{})).status,'stopped');
   await request(control + '/recover',{send:true},409);
   await request(url + '/' + done.id + '/stop',{},409);
+
+  const triggers = 'api/agents/triggers';
+  const schedule = {time: '09:00', timezone: 'Europe/Moscow', weekday: 5, catch_up: 'latest', period: 'previous_week'};
+  const weekly = {id: 'friday', goal, schedule};
+  for (const invalid of [{timezone: 'Bad/City'}, {time: '25:30'}, {weekday: 0}, {catch_up: 'all'}, {period: 'latest'}]) {
+    await request(triggers, {trigger: {...weekly, schedule: {...schedule, ...invalid}}}, 400);
+  }
+  await request(triggers, {trigger: weekly, send: true}, 422);
+  const created = await request(triggers, {trigger: weekly});
+  assert.match(created.next_at, /T06:00:00Z$/);
+  await request(triggers, {trigger: weekly}, 409);
+  assert.equal((await request(triggers + '/friday/pause', {})).paused, true);
+  assert.equal((await request(triggers + '/friday/resume', {})).paused, false);
+  assert.deepEqual(await request(triggers), [created]);
+  const artifact = {name: 'batch', source: 'main'};
+  await request(triggers, {trigger: {...weekly, artifact}}, 400);
+  await request(triggers, {trigger: {id: 'feed', goal, artifact}}, 400);
+  const ask = {...goal, mode: 'ask', allowed: ['main','copy'], sources: [
+    {...goal.sources[0], snapshot: undefined}, {...goal.sources[0], id: 'copy'}]};
+  await request(triggers, {trigger: {id: 'feed', goal: ask, artifact}});
+  const publish = (data: unknown, status = 200) =>
+    request('api/agents/artifacts', {name: 'batch', version: 'v1', snapshot: data}, status);
+  const receipt = await publish(snapshot);
+  const id = receipt.events[0].run;
+  const waiting = await check(id, 'waiting');
+  const answer = {choice: 'main', token: waiting.pending.token};
+  const endpoint = url + '/' + id + '/answer';
+  await request(endpoint, {...answer, token: 'wrong'}, 409);
+  assert.equal((await request(endpoint, answer)).status, 'succeeded');
+  await request(endpoint, answer, 409);
+  assert.deepEqual(await publish(snapshot), receipt);
+  await publish({...snapshot, scope: 'different'}, 409);
+  const log = await request(triggers + '/feed');
+  assert.equal(log.events[0].status, 'succeeded');
+  assert.doesNotMatch(JSON.stringify(log), /captured_at|bot_ids|objective/);
 });
 
 test('decision, release, workbook download, rollback and replay', async (t) => {
@@ -353,6 +390,29 @@ test('local LLM generation, redaction, consent, model pin and render without rec
   assert.equal(calls.length, 6);
   assert.doesNotMatch(JSON.stringify(calls[4]), /Нужна дата|Дата открыта/);
   assert.deepEqual(JSON.parse(calls[5].body.messages[1].content), { notes: 'Нужна дата' });
+
+  const triggered = {...JSON.parse(read(goal)), safe_choice: 'first'};
+  delete triggered.sources[0].snapshot;
+  writeFileSync(goal, JSON.stringify({id: 'inbox', goal: triggered, artifact: {name: 'notes', source: 'first'}}));
+  await assert.rejects(cli('add-trigger', goal));
+  await assert.rejects(cli('add-trigger', goal, '--allow-choice'));
+  await assert.rejects(cli('add-trigger', goal, '--allow-steps', 'different'));
+  await cli('add-trigger', goal, '--allow-steps', 'http');
+  const emit = (version: string) => {
+    writeFileSync(input, JSON.stringify({name: 'notes', version, snapshot}));
+    return cli('publish-artifact', input);
+  };
+  settings.FABRIC_LLM_MODEL = 'changed';
+  assert.equal((await emit('one')).events[0].skip, 'client_changed');
+  settings.FABRIC_LLM_MODEL = 'local';
+  const event = (await emit('two')).events[0];
+  answers.push('Дата открыта.');
+  await exec(bin, ['--home', dir, 'drain'], {env: settings});
+  const result = await cli('goals', event.run);
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.spent.model_calls, 1);
+  assert.equal(calls.length, 7);
+  assert.deepEqual(JSON.parse(calls[6].body.messages[1].content), {notes: 'Нужна дата'});
 });
 
 test('refusals, tool calls and truncated model responses never create drafts', async (t) => {

@@ -31,7 +31,10 @@
     #goalControl, #goalChoices, #recentGoals {display:flex; flex-wrap:wrap; gap:8px}
     #goalRules {display:grid; gap:10px; overflow-wrap:anywhere}
     #goalRules p {margin:0}
-    #goalLog {max-height:300px; overflow:auto}
+    #goalLog, #triggerEvents {max-height:300px; overflow:auto}
+    .triggerInputs:not([hidden]) {display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))}
+    #triggers p, #triggerEvents p {display:flex; align-items:center; gap:8px; flex-wrap:wrap}
+    #triggers p {border-top:1px solid var(--line); padding-top:12px}
     #steps {padding-left:22px}
     #steps li {padding:6px}
     @media(max-width:760px){.studio {grid-template-columns: minmax(0,1fr)} .studio aside {max-height:300px; overflow:auto!important}}
@@ -64,6 +67,39 @@
             <label>Ключ события для защиты от повторной доставки<input id="goalKey" maxlength="256" placeholder="Например, report-2026-W51" /></label>
             <small>Повторите запрос с тем же ключом, чтобы найти прежний запуск. Без ключа каждый запуск новый. Данные для продолжения временно сохраняются в локальной базе.</small>
             <div class="row"><button id="goalStart" class="primary">Выполнить цель</button><button id="goalQueue">В очередь</button></div>
+            <details>
+              <summary>Расписания и подписки на артефакты</summary>
+              <section>
+                <div class="row"><button id="triggerList">Обновить список</button></div>
+                <div id="triggers"></div>
+                <div id="triggerEvents" aria-live="polite"></div>
+                <strong>Новый триггер</strong>
+                <span>Фабрика сохранит цель из поля JSON выше, включая снимки. Для обновляемых данных используйте зарегистрированный источник или свободный вход подписки.</span>
+                <div class="triggerInputs">
+                  <label>Имя триггера<input id="triggerId" maxlength="48" placeholder="friday"></label>
+                  <label>Когда запускать<select id="triggerKind"><option value="schedule">По расписанию</option><option value="artifact">При новой версии</option></select></label>
+                </div>
+                <div class="triggerInputs" id="scheduleInputs">
+                  <label>Часовой пояс IANA<input id="triggerZone" value="Europe/Moscow"></label>
+                  <label>Местное время<input type="time" id="triggerTime" value="09:00"></label>
+                  <label>Повторять<select id="triggerDay"><option value="">Ежедневно</option>
+                    <option value="1">Понедельник</option><option value="2">Вторник</option><option value="3">Среда</option>
+                    <option value="4">Четверг</option><option value="5" selected>Пятница</option><option value="6">Суббота</option><option value="7">Воскресенье</option>
+                  </select></label>
+                  <label>Период<select id="triggerPeriod"><option value="fixed">Из цели</option><option value="previous_week">Прошлая неделя UTC</option></select></label>
+                  <label>После простоя<select id="triggerCatch"><option value="latest">Выполнить последний</option><option value="skip">Пропустить</option></select></label>
+                </div>
+                <div class="triggerInputs" id="artifactInputs" hidden>
+                  <label>Имя артефакта<input id="artifactName" placeholder="inbox"></label>
+                  <label>Источник цели без снимка<input id="artifactSource" placeholder="main"></label>
+                </div>
+                <label class="check"><input id="triggerChoice" type="checkbox">Разрешить при каждом запуске передавать цель и описания источников профилю CLI из JSON для выбора источника</label>
+                <label>Для плана с LLM-шагами укажите профиль плана, которому разрешаете передавать данные шагов при каждом запуске<input id="triggerSteps" placeholder="По умолчанию передача запрещена"></label>
+                <div class="row"><button id="triggerAdd">Создать триггер</button></div>
+                <label>Новая версия артефакта в JSON<input type="file" id="artifactFile" accept=".json"></label>
+                <div class="row"><button id="artifactPublish">Опубликовать версию</button></div>
+              </section>
+            </details>
             <strong id="goalState" role="status"></strong>
             <div id="goalControl"></div>
             <div id="goalLog"></div><div id="goalChoices"></div>
