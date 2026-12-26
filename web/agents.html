@@ -180,6 +180,7 @@
             <div class="row"><input class="fill" id="searchHistory" placeholder="Проект, профиль или дата" aria-label="Поиск сессий"><button id="loadHistory">Обновить список</button></div>
             <small id="historyCount">Загрузите список. Содержимое открывается только при выборе сессии.</small>
             <div class="choices" id="sessions"></div>
+            <div class="row"><button id="previousSessions" disabled>Предыдущие</button><button id="nextSessions" disabled>Следующие</button></div>
             <div id="teamGraph" class="stack"></div>
             <div id="turnList" class="choices"></div>
           </section>
@@ -243,7 +244,7 @@
             <label class="check"><input type="checkbox" id="benchConsent"><span id="benchBudget"></span></label>
             <button id="compareModels">Сравнить на контрольных примерах</button>
             <div id="benchReport" style="overflow:auto"></div>
-            <small>Время и расход суммируются по примерам. Эталоны остаются локально. Сравнение не меняет версию и не заменяет проверку перед выпуском.</small>
+            <small>Цена указана в миллионных долях расчётной единицы провайдера. Время и расход суммируются по примерам. Эталоны остаются локально. Сравнение не меняет версию и не заменяет проверку перед выпуском.</small>
           </div>
         </details>
         <div id="history"></div>

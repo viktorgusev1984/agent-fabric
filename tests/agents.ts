@@ -11,8 +11,8 @@ const element = () => ({
   children: [],
   value: '',
   setAttribute() {},
-  append(item) {
-    this.children.push(item);
+  append(...items) {
+    this.children.push(...items);
   },
   replaceChildren() {
     this.children = [];
@@ -86,6 +86,19 @@ async function click(id) {
   assert.equal(dom.messages.textContent, '');
   await click('run');
   assert.equal(dom.publish.hidden, true);
+  await click('makeCase');
+  const useCase=dom.caseEditor.children.at(-1);
+  await useCase.onclick();
+  assert.match(dom.status.textContent,/Проверьте эталон/);
+  const confirmation=dom.caseEditor.children[2].children[0];
+  confirmation.checked=true;
+  const input=dom.caseEditor.children[0].children[0].children[1].children[1].children[0];
+  input.value='changed';
+  input.oninput();
+  assert.equal(confirmation.checked,false);
+  confirmation.checked=true;
+  await useCase.onclick();
+  assert.match(dom.suite.value,/changed/);
   dom.suite.value = file('checks').replace('"total":3', '"total":0,"total":3');
   await dom.verify.onclick();
   assert.equal(dom.status.className, 'danger');

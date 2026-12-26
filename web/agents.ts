@@ -92,14 +92,20 @@ function resetSession(){
   el('teamGraph').replaceChildren();
   forgetPreview();
 }
-function renderHistory(){
+function renderHistory(page=0){
+  const start=page*100;
   const query = el('searchHistory').value.trim().toLowerCase();
   const matches = sessions.filter(row => [row.client,row.modified,row.project].join(' ').toLowerCase().includes(query));
   el('historyCount').textContent = sessions.length
-    ? 'Показано ' + Math.min(100,matches.length) + ' из ' + matches.length + '. Для поиска по дате используйте ГГГГ-ММ-ДД (UTC).'
+    ? 'Показано ' + (matches.length ? (start+1)+'–'+Math.min(start+100,matches.length) : '0') + ' из ' + matches.length + '. Для поиска по дате используйте ГГГГ-ММ-ДД (UTC).'
     : 'История пуста. Укажите профили в FABRIC_HISTORY через запятую перед запуском сервера или выберите файл ниже.';
   el('sessions').replaceChildren();
-  for(const row of matches.slice(0,100)){
+  el('previousSessions').disabled=page===0;
+  el('nextSessions').disabled=start+100>=matches.length;
+  el('previousSessions').onclick=()=>renderHistory(page-1);
+  el('nextSessions').onclick=()=>renderHistory(page+1);
+  el('sessions').scrollTop=0;
+  for(const row of matches.slice(start,start+100)){
     const title = [new Date(row.modified).toLocaleString(),row.client,row.project, Math.ceil(row.bytes/1024)+' КиБ'].join(' · ');
     goalButton(el('sessions'),title,async()=>{
       resetSession();
@@ -119,7 +125,7 @@ function renderHistory(){
   }
 }
 el('removeSession').onclick = () => {resetSession();el('turns').value='';};
-el('searchHistory').oninput = renderHistory;
+el('searchHistory').oninput = ()=>renderHistory();
 el('loadHistory').onclick = () => action(async()=>{
   sessions = await api<SessionRow[]>('/history');
   renderHistory();
@@ -172,9 +178,11 @@ function inputForm(example:object,root:HTMLElement=el('inputForm'),update=(data:
   const data=JSON.parse(JSON.stringify(example));
   const changed=()=>update(data);
   let count=0;
+  let incomplete=false;
   function fields(parent:HTMLElement,value:Record<string,unknown>,depth:number){
     for(const [key,item] of Object.entries(value)){
-      if(++count>100 || depth>5) return;
+      if(++count>100 || depth>5){incomplete=true;return;}
+      if(item===null || (typeof item==='object' && !Array.isArray(item) && !Object.keys(item).length))incomplete=true;
       const title=Array.isArray(value)?'Строка '+(Number(key)+1):key;
       if(item!==null && typeof item==='object'){
         const block=document.createElement('fieldset');
@@ -182,7 +190,14 @@ function inputForm(example:object,root:HTMLElement=el('inputForm'),update=(data:
         legend.textContent=title;
         block.append(legend);
         fields(block,item as Record<string,unknown>,depth+1);
-        if(Array.isArray(item) && item.length){
+        if(Array.isArray(item) && !item.length){
+          for(const [label,initial] of [['текст',''],['число',0]]){
+            const button=document.createElement('button');
+            button.textContent='Добавить '+label;
+            button.onclick=()=>{item.push(initial);changed();inputForm(data,root,update);};
+            block.append(button);
+          }
+        }else if(Array.isArray(item)){
           const button=document.createElement('button');
           button.textContent='Добавить строку';
           button.onclick=()=>{item.push(JSON.parse(JSON.stringify(item[item.length-1])));changed();inputForm(data,root,update);};
@@ -216,7 +231,7 @@ function inputForm(example:object,root:HTMLElement=el('inputForm'),update=(data:
     }
   }
   fields(root,data,0);
-  if(count>100)root.textContent='Большой пример откройте в редакторе JSON.';
+  if(incomplete)root.textContent='Для пустых структур и больших примеров используйте редактор JSON.';
 }
 
 function sample() {
@@ -430,11 +445,17 @@ el('makeCase').onclick = () => action(async()=>{
   let expected:object={результат:JSON.parse(el('output').textContent!)};
   const form=document.createElement('div'), target=document.createElement('div');
   form.className=target.className='stack';
-  const dirty=()=>{clearChecks();el('suite').value='';};
+  const confirm=document.createElement('label');
+  confirm.className='check';
+  const checked=document.createElement('input');
+  checked.type='checkbox';
+  const dirty=()=>{checked.checked=false;clearChecks();el('suite').value='';};
   inputForm(inputs,form,data=>{inputs=data;dirty();});
   inputForm(expected,target,data=>{expected=data;dirty();});
-  editor.append(form,target);
+  confirm.append(checked,'Я проверил эталон для нового входа. Исходное значение взято из пробы.');
+  editor.append(form,target,confirm);
   goalButton(editor,'Использовать контрольный пример',async()=>{
+    if(!checked.checked)throw Error('Проверьте эталон для нового входа');
     clearChecks();
     el('suite').value=pretty({cases:[{inputs,expected:(expected as {результат:unknown}).результат}]});
     editor.replaceChildren();
@@ -993,7 +1014,7 @@ el('compareModels').onclick=()=>action(async()=>{
     }
     table.append(line);
   };
-  row(['Профиль','Пройдено','Время, мс','Вызовы','Токены','Цена, мк. ед.','Замечания'],true);
+  row(['Профиль','Пройдено','Время, мс','Вызовы','Токены','Цена, ×10⁻⁶','Замечания'],true);
   report.results.forEach(({errors,usage,model_calls,review},i)=>{
     const notes=errors.map(e=>'№'+e.case+(e.execution_error?' ошибка запуска':' расхождение'));
     if(review)notes.push('Нужна ручная оценка текста');
