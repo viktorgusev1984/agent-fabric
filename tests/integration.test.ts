@@ -2,7 +2,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, symlinkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -874,6 +874,90 @@ if (args[0]==='exec') {
 `, { mode: 0o700 });
   return { dir, profiles, save, settings, cli };
 }
+
+test('native projects keep generation isolated and require paired CLI evidence for every run', t => {
+  const {dir,profiles,cli,save,settings}=native(t);
+  settings.FABRIC_MCP_FILE=join(dir,'unused');
+  const folder=join(dir,'.profile');
+  const skill=join(folder,'skills','lookup');
+  mkdirSync(skill,{recursive:true});
+  const instructions=join(skill,'SKILL.md');
+  writeFileSync(instructions,'private-skill-content');
+  const tool='mcp__records__read';
+  const session=join(dir,'session.json');
+  writeFileSync(session,JSON.stringify({sessionId:'test',messages:[
+    {type:'user',message:{content:'Answer a question by looking up a record'}},
+    {type:'assistant',message:{parts:[{functionCall:{name:tool,args:{query:'old-argument'}}}]}}
+  ]}));
+  const args=['generate','lookup',session,'--native'];
+  assert.throws(()=>cli(...args),/native_project/);
+  Object.assign(profiles.clients.work,{native_project:dir,project_dir:'.profile'});
+  save();
+  const config=join(folder,'settings.json');
+  const project={mcpServers:{records:{command:'private-command',includeTools:['read','extra']}}};
+  writeFileSync(config,'{}');
+  assert.throws(()=>cli(...args),/mcp.allowed/);
+  writeFileSync(config,JSON.stringify(project));
+  assert.throws(()=>cli(...args,'--team'),/роль/);
+  assert.throws(()=>cli(...args,'--mcp'));
+  const plan={name:'Answer',purpose:'Answer a question',inputs:[{name:'query',type:'text',description:'Question'}],
+    steps:[{id:'answer',op:'agent',sources:['query'],instruction:'Give a short answer',returns:'text',evidence:[1]}],
+    output:'answer',example:{query:'sample'}};
+  const checks=['purpose','input.query','step.answer'].map(target=>({target,verdict:'supported',turn:1,reason:''}));
+  writeFileSync(profiles.clients.work.bin,`#!/usr/bin/env node
+const fs=require('fs'),input=fs.readFileSync(0,'utf8'),args=process.argv.slice(2);
+const finish=result=>({type:'result',subtype:'success',is_error:false,result:JSON.stringify(result),stats:{tools:{totalCalls:0}}});
+if(input.includes('old-argument') || process.env.FABRIC_LLM_API_KEY) process.exit(1);
+if(args.includes('--safe-mode')){
+  if(fs.existsSync('.profile') || args[args.indexOf('--max-tool-calls')+1]!=='0') process.exit(2);
+  console.log(JSON.stringify([finish(input.includes('Independently audit')?{checks:${JSON.stringify(checks)}}:${JSON.stringify(plan)})]));
+} else {
+  const {inputs:{query}}=JSON.parse(input);
+  const conf=JSON.parse(fs.readFileSync('.profile/settings.json'));
+  if(conf.mcpServers.records.includeTools.join()!=='read' || !args.includes('--mcp-config') ||
+     args.includes('fresh') || fs.existsSync('session.json') || !fs.existsSync('.profile/skills/lookup/SKILL.md')) process.exit(3);
+  const events=[{type:'system',model:'local'}];
+  const use=(id,name,input)=>{
+    events.push({type:'assistant',message:{model:'local',content:[{type:'tool_use',id,name,input}]}});
+    if(query!=='partial') events.push({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:query==='failed',content:'private-observation'}]}});
+  };
+  if(query!=='missing') use('1','skill',{skill:'lookup'});
+  if(query!=='absent') use('2',query==='foreign'?'mcp__other__read':'${tool}',{query});
+  const end=finish({value:'answer'});
+  end.stats={models:{local:{api:{totalRequests:4},tokens:{total:42}}},tools:{totalCalls:2}};
+  console.log(JSON.stringify([...events,end]));
+}
+`);
+  const preview=cli(...args);
+  const {id,autonomous}=cli(...args,'--send');
+  assert.deepEqual(autonomous.mcp,[tool]);
+  assert.deepEqual(autonomous.skills,['lookup']);
+  assert.doesNotMatch(JSON.stringify(preview),/private-command|old-argument|private-skill-content/);
+  assert.ok(!JSON.stringify(preview).includes(dir));
+  const input=join(dir,'input.json');
+  const trial=(query:string,...flags:string[])=>{
+    writeFileSync(input,JSON.stringify({query}));
+    return cli('trial',id,input,...flags);
+  };
+  assert.throws(()=>trial('fresh','--send'),/Подтвердите/);
+  assert.throws(()=>trial('fresh','--allow-tools'),/Подтвердите/);
+  const run=(q:string)=>trial(q,'--send','--allow-tools');
+  const result=run('fresh');
+  assert.equal(result.usage.model_calls,4);
+  assert.equal(result.usage.tokens,42);
+  assert.deepEqual(result.actions,[{action:'call',tool:'skill'},{action:'call',tool},{action:'finish'}]);
+  assert.doesNotMatch(JSON.stringify(result),/private-observation|fresh|old-argument/);
+  assert.throws(()=>run('failed'),/навык/);
+  assert.throws(()=>run('missing'),/навык/);
+  assert.throws(()=>run('partial'),/без ответа/);
+  assert.throws(()=>run('absent'),/успешного вызова/);
+  assert.throws(()=>run('foreign'),/пределами проекта/);
+  writeFileSync(instructions,'changed');
+  assert.throws(()=>run('fresh'),/Изменились проект/);
+  assert.notEqual(cli(...args).fingerprint,preview.fingerprint);
+  symlinkSync(session,join(skill,'link'));
+  assert.throws(()=>cli(...args),/ссылка/);
+});
 
 test('autonomous CLI bounds decisions, checks consent and rejects changed executables', t => {
   const {dir,profiles,cli}=native(t);

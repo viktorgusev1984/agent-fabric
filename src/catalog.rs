@@ -89,6 +89,19 @@ fn preview(db: &Connection, b: &V) -> Result<V> {
         )
     };
     let mut review = json!({"name":name,"base":head(db,name)?.0,"source":source,"messages":[{"role":"system","content":prompt},{"role":"user","content":selected.to_string()}],"provider":provider});
+    ensure!(
+        b["team"] != true || b["native"] == true,
+        "Teams требует нативного запуска"
+    );
+    if b["native"] == true {
+        ensure!(
+            b["mcp"] != true && b["autonomous"] != true,
+            "Выберите один режим исполнения"
+        );
+        let cap = native::binding(&provider, &selected, b["team"] == true)?;
+        review["messages"][0]["content"] = format!("{}{}", autonomous::PROMPT, cap["mcp"]).into();
+        review["autonomous"] = cap;
+    }
     if b["mcp"] == true {
         let grants = tools::bindings(&selected)?;
         review["messages"][0]["content"] =
@@ -104,7 +117,7 @@ fn preview(db: &Connection, b: &V) -> Result<V> {
         )
         .into();
     }
-    if b["audit"] == true || b["mcp"] == true || b["autonomous"] == true {
+    if b["native"] == true || b["audit"] == true || b["mcp"] == true || b["autonomous"] == true {
         ensure!(!provider.is_null(), "Для сверки с диалогом выберите модель");
         review["audit"] = json!(true);
     }
@@ -216,7 +229,9 @@ fn listing(db: &Connection) -> Result<V> {
 }
 fn check_model(d: &V) -> Result<()> {
     tools::check(&d["tools"])?;
-    if d["autonomous"].is_object() {
+    if native::enabled(d) {
+        native::check(d)?;
+    } else if d["autonomous"].is_object() {
         ensure!(
             autonomous::binding(&d["runtime"])? == d["autonomous"],
             "Изменились программа или бюджет CLI"
@@ -232,8 +247,8 @@ fn check_model(d: &V) -> Result<()> {
 pub(crate) fn ready(d: &V, b: &V) -> Result<()> {
     let calls = plan::validate_bound(&d["plan"], &d["source"]["turns"], d)?;
     ensure!(
-        !d["tools"].is_object() || b["allow_tools"] == true,
-        "Подтвердите вызовы разрешённых инструментов MCP"
+        (!d["tools"].is_object() && !native::enabled(d)) || b["allow_tools"] == true,
+        "Подтвердите вызовы разрешённых инструментов MCP или проекта CLI"
     );
     ensure!(
         !calls || (b["send"] == true && !d["runtime"].is_null()),
@@ -288,7 +303,12 @@ fn measure_execution(
     let start = std::time::Instant::now();
     let before = overview::usage();
     let out = work()?;
-    let decisions = |v: &V| v["actions"].as_array().map_or(0, Vec::len);
+    let decisions = |v: &V| {
+        v["model_calls"].as_u64().map_or_else(
+            || v["actions"].as_array().map_or(0, Vec::len),
+            |n| n as usize,
+        )
+    };
     let calls = calls
         + decisions(&out)
         + out["cases"]

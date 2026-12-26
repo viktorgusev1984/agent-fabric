@@ -121,10 +121,19 @@ pub fn evaluate(doc: &V, suite: &V, semantic: Option<&semantic::Review<'_>>) -> 
     let mut cases = vec![];
     for (i, case) in list(&suite["cases"])?.iter().enumerate() {
         progress::emit("case", &(i + 1).to_string());
-        let output = tools::run(doc, &case["inputs"], semantic)
-            .with_context(|| format!("Проверка {} не выполнена", i + 1))?;
+        let output = tools::run(doc, &case["inputs"], semantic).map_err(|error| {
+            let reason = if native::enabled(doc) {
+                format!(" · {error}")
+            } else {
+                String::new()
+            };
+            error.context(format!("Проверка {} не выполнена{reason}", i + 1))
+        })?;
         provider::check(&output["result"])?;
         let mut result = compare(case, &output["result"]);
+        if output["model_calls"].is_number() {
+            result["model_calls"] = output["model_calls"].clone();
+        }
         if output["actions"].is_array() {
             result["actions"] = output["actions"].clone();
         }

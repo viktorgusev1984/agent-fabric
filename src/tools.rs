@@ -345,6 +345,10 @@ pub fn run(doc: &V, inputs: &V, review: Option<&semantic::Review<'_>>) -> Result
 }
 
 fn execute(doc: &V, inputs: &V) -> Result<V> {
+    if native::enabled(doc) {
+        plan::check_inputs(&doc["plan"], inputs)?;
+        return native::run(doc, inputs);
+    }
     if doc["autonomous"].is_object() {
         return autonomous::run(doc, inputs);
     }

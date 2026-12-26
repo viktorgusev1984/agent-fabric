@@ -7,11 +7,14 @@ thread_local! {
     static REPORTED:std::cell::Cell<(u64,u64,u64,u64)>=const {std::cell::Cell::new((0,0,0,0))};
 }
 pub fn reported(tokens: Option<u64>, cost: Option<u64>) {
+    reported_batch(1, tokens, cost)
+}
+pub fn reported_batch(calls: u64, tokens: Option<u64>, cost: Option<u64>) {
     let (n, t, m, c) = REPORTED.get();
     REPORTED.set((
-        n + u64::from(tokens.is_some()),
+        n + calls * u64::from(tokens.is_some()),
         t.saturating_add(tokens.unwrap_or_default()),
-        m + u64::from(cost.is_some()),
+        m + calls * u64::from(cost.is_some()),
         c.saturating_add(cost.unwrap_or_default()),
     ));
 }
@@ -106,7 +109,14 @@ fn version(db: &Connection, name: &str, id: V) -> Result<V> {
             json!({"model_required":!p["runtime"].is_null(),"max_steps":16,"max_model_calls":4});
         if p["autonomous"].is_object() {
             v["limitations"]["max_steps"] = json!(1);
-            v["limitations"]["max_model_calls"] = p["autonomous"]["rounds"].clone();
+            if native::enabled(&p) {
+                v["limitations"]["max_model_calls"] = V::Null;
+                v["limitations"]["tool_consent"] = json!(true);
+                v["limitations"]["max_session_turns"] = p["autonomous"]["rounds"].clone();
+                v["limitations"]["max_tool_calls"] = p["autonomous"]["max_tool_calls"].clone();
+            } else {
+                v["limitations"]["max_model_calls"] = p["autonomous"]["rounds"].clone();
+            }
             v["limitations"]["decision_seconds"] = p["autonomous"]["seconds"].clone();
         }
         if p["tools"].is_object() {

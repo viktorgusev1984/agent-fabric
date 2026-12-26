@@ -1627,6 +1627,8 @@
       },
       "Draft": {
         "properties": {
+          "native": { "type": "boolean" },
+          "team": { "type": "boolean" },
           "autonomous": { "type": "boolean" },
           "mcp": { "type": "boolean" },
           "audit": { "type": "boolean" },
@@ -1749,6 +1751,8 @@
       },
       "Preview": {
         "properties": {
+          "native": { "type": "boolean" },
+          "team": { "type": "boolean" },
           "autonomous": { "type": "boolean" },
           "mcp": { "type": "boolean" },
           "audit": { "type": "boolean" },
