@@ -291,6 +291,10 @@ async function openPlan(doc: Agent) {
   el('run').textContent = active ? 'Запустить v' + doc.revision : 'Пробный запуск';
   rollback = !active && doc.history.some(row => row.id === doc.id);
   el('verification').hidden = active || (!rollback && doc.revision !== doc.base);
+  el('benchmark').hidden = !runtime;
+  el('copySuite').hidden = el('verification').hidden;
+  el('benchFile').value = el('benchCases').textContent = '';
+  resetBenchmark();
   el('verifyTitle').textContent = rollback ? 'Проверка перед откатом' : 'Проверка перед активацией';
   el('verifyHelp').textContent = rollback
     ? 'Загрузите контрольный набор текущего выпуска. После проверки можно вернуть этот план для будущих запусков.'
@@ -937,6 +941,71 @@ for (const mode of ['structure','runningMap','pastMap']) {
   });
 }
 
+interface BenchmarkResult {
+  errors: {case:number;execution_error:boolean}[];
+  review:boolean;
+  model_calls:number;
+  usage:{active_us:number;tokens:number|null;cost_micros:number|null};
+}
+function resetBenchmark(){
+  el('benchConsent').checked=false;
+  el('benchReport').replaceChildren();
+  const raw=el('benchCases').textContent;
+  const cases=raw && JSON.parse(raw)?.cases;
+  const calls=2*(current?.plan.steps.filter(s=>s.op==='llm').length??0)*(Array.isArray(cases)?cases.length:0);
+  el('benchBudget').textContent='Разрешаю передачу инструкций и данных шагов llm обоим профилям. До '+calls+' вызовов.';
+  el('compareModels').disabled=!calls || calls>80;
+  if(calls>80)el('benchBudget').textContent+=' Уменьшите набор до 80 вызовов.';
+}
+for(const id of ['benchLeft','benchRight'])el(id).onchange=resetBenchmark;
+function setBenchmarkCases(raw:string){
+  el('benchCases').textContent='';
+  resetBenchmark();
+  if(!Array.isArray(JSON.parse(raw||'null')?.cases))throw Error('Нужен набор контрольных примеров');
+  el('benchCases').textContent=raw;
+  resetBenchmark();
+}
+el('copySuite').onclick=()=>action(async()=>{
+  el('benchFile').value='';
+  setBenchmarkCases(el('suite').value);
+});
+el('benchFile').onchange=()=>action(async()=>{
+  el('benchCases').textContent='';
+  resetBenchmark();
+  setBenchmarkCases(await read('benchFile'));
+});
+el('compareModels').onclick=()=>action(async()=>{
+  const left=discussProfiles.get(el('benchLeft').value);
+  const right=discussProfiles.get(el('benchRight').value);
+  if(!current || !left || !right || left===right)throw Error('Выберите два разных доверенных профиля');
+  if(!el('benchConsent').checked)throw Error('Подтвердите отправку обоим профилям');
+  const suite=el('benchCases').textContent;
+  const body=JSON.stringify({id:current.id,left,right,send:true});
+  resetBenchmark();
+  const report=await api<{cases:number;results:BenchmarkResult[]}>('/benchmark',body.slice(0,-1)+',"suite":'+suite+'}');
+  const table=document.createElement('table');
+  const row=(labels:string[],header=false)=>{
+    const line=document.createElement('tr');
+    for(const label of labels){
+      const cell=document.createElement(header?'th':'td');
+      cell.textContent=label;
+      line.append(cell);
+    }
+    table.append(line);
+  };
+  row(['Профиль','Пройдено','Время, мс','Вызовы','Токены','Цена, мк. ед.','Замечания'],true);
+  report.results.forEach(({errors,usage,model_calls,review},i)=>{
+    const notes=errors.map(e=>'№'+e.case+(e.execution_error?' ошибка запуска':' расхождение'));
+    if(review)notes.push('Нужна ручная оценка текста');
+    const profile=[left,right][i];
+    row([profile.client+' · '+profile.model,(report.cases-errors.length)+'/'+report.cases,
+      String(Math.round(usage.active_us/1000)),String(model_calls),String(usage.tokens??'Нет данных'),
+      String(usage.cost_micros??'Нет данных'),notes.join(', ')||'—']);
+  });
+  el('benchReport').replaceChildren(table);
+  return 'Сравнение завершено';
+});
+
 function profileInfo(){
   const profile=discussProfiles.get(el('preferred').value);
   el('profileInfo').textContent=profile ? destination(profile)+(profile.teams?' · Teams':'') : 'Для подключения создайте файл профилей.';
@@ -1008,6 +1077,12 @@ action(async () => {
     option.value = profile.client!;
     option.textContent = option.value + ' · ' + profile.model;
     el('client').append(option);
+    for(const id of ['benchLeft','benchRight']){
+      const choice=document.createElement('option');
+      choice.value=option.value;
+      choice.textContent=destination(profile);
+      el(id).append(choice);
+    }
     const preference=document.createElement('option');
     preference.value=option.value;
     preference.textContent=[option.value, profile.kind, profile.model,profiles.auth_modes[option.value]??'HTTP'].join(' · ');
@@ -1035,6 +1110,8 @@ action(async () => {
     }catch{ /* Storage is optional. */ }
     if(!discussProfiles.has(chosen))chosen=profiles.clients[0].client!;
     el('preferred').value=el('mapClient').value=el('client').value=chosen;
+    el('benchLeft').value=chosen;
+    el('benchRight').value=profiles.clients.find(p=>p.client!==chosen)?.client??'';
     profileInfo();
   }
 });

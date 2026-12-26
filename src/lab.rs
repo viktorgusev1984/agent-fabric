@@ -33,6 +33,40 @@ fn stage(doc: &V, client: &str, mode: &str, path: &Path) -> Result<V> {
 fn arm(doc: &V, suite: &V, opts: &Options) -> Result<V> {
     let dir = tempfile::tempdir()?;
     let files = stage(doc, &opts.client, &opts.mode, &dir.path().join("project"))?;
+    evaluate(doc, suite, files)
+}
+
+pub fn benchmark(f: &Factory, b: &V) -> Result<V> {
+    ensure!(b["send"] == true, "Подтвердите отправку обоим профилям");
+    let mut doc = catalog::load(&f.db()?, text(&b["id"])?)?;
+    let suite = &b["suite"];
+    ensure!(
+        plan::validate(&doc["plan"], &doc["source"]["turns"])?,
+        "В плане нет шагов llm"
+    );
+    checks::validate(&doc["plan"], suite)?;
+    let cases = list(&suite["cases"])?.len();
+    let calls = 2
+        * cases
+        * list(&doc["plan"]["steps"])?
+            .iter()
+            .filter(|s| s["op"] == "llm")
+            .count();
+    ensure!(calls <= 80, "Уменьшите набор до 80 вызовов модели");
+    let left = overview::reviewed(&b["left"])?;
+    let right = overview::reviewed(&b["right"])?;
+    ensure!(left != right, "Выберите разные профили");
+    doc["id"] = b["id"].clone();
+    let mut results = Vec::new();
+    for (label, runtime) in [("A", left), ("B", right)] {
+        progress::emit("model", label);
+        doc["runtime"] = runtime;
+        results.push(evaluate(&doc, suite, V::Null)?);
+    }
+    Ok(json!({"cases":cases,"results":results}))
+}
+
+fn evaluate(doc: &V, suite: &V, files: V) -> Result<V> {
     let start = std::time::Instant::now();
     let before = overview::usage();
     let mut steps = 0;
@@ -40,6 +74,7 @@ fn arm(doc: &V, suite: &V, opts: &Options) -> Result<V> {
     let mut errors = vec![];
     let mut review = false;
     for (i, case) in list(&suite["cases"])?.iter().enumerate() {
+        progress::emit("case", &(i + 1).to_string());
         let output = plan::execute_guarded(&doc["plan"], &case["inputs"], |step, args| {
             steps += 1;
             if step["op"] == "llm" {
@@ -56,6 +91,7 @@ fn arm(doc: &V, suite: &V, opts: &Options) -> Result<V> {
         };
         review |= result["review"] == true;
         if result["passed"] != true {
+            progress::emit("mismatch", &(i + 1).to_string());
             errors.push(json!({"case":i+1,"execution_error":result["execution_error"]==true}));
         }
     }

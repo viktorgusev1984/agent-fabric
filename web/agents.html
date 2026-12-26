@@ -232,6 +232,20 @@
           <label id="manual" class="check" hidden><input id="reviewed" type="checkbox">Проверил текст и подтверждаю его содержание</label>
           <div><button id="publish" hidden>Подтвердить результат и активировать версию</button></div>
         </section>
+        <details id="benchmark" hidden>
+          <summary>Сравнить две модели на одном плане</summary>
+          <div class="stack">
+            <label>Профиль A<select id="benchLeft"></select></label>
+            <label>Профиль B<select id="benchRight"></select></label>
+            <label>Контрольный набор JSON<input type="file" id="benchFile" accept=".json"></label>
+            <button id="copySuite">Взять примеры из проверки выше</button>
+            <pre id="benchCases"></pre>
+            <label class="check"><input type="checkbox" id="benchConsent"><span id="benchBudget"></span></label>
+            <button id="compareModels">Сравнить на контрольных примерах</button>
+            <div id="benchReport" style="overflow:auto"></div>
+            <small>Время и расход суммируются по примерам. Эталоны остаются локально. Сравнение не меняет версию и не заменяет проверку перед выпуском.</small>
+          </div>
+        </details>
         <div id="history"></div>
       </section>
     </div>

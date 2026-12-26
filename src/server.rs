@@ -170,6 +170,7 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "learning", "apply"] => "Approval",
         ["api", "releases"] => "Revision",
         ["api", "releases", _, "activate"] => "Base",
+        ["api", "agents", "benchmark"] => "Benchmark",
         ["api", "agents", "probe"] => "Probe",
         ["api", "agents", "discuss"] => "Discuss",
         ["api", "agents", "preview"] => "Preview",
@@ -233,6 +234,7 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "agents", "goals", id, "recover"] => {
             goals::recover(f, id, b["send"] == true, b["target"].as_str())
         }
+        ["api", "agents", "benchmark"] => lab::benchmark(f, b),
         ["api", "agents", "probe"] => overview::probe(b),
         ["api", "agents", "discuss"] => overview::discuss(b),
         ["api", "agents", action @ ("preview" | "draft")] if b["history"].is_string() => {

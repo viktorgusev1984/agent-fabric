@@ -1489,6 +1489,42 @@
           }
         }
       }
+    },
+    "/api/agents/benchmark": {
+      "post": {
+        "summary": "Benchmark",
+        "operationId": "benchmark_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Benchmark"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2254,6 +2290,34 @@
         },
         "required": [
           "profile",
+          "send"
+        ]
+      },
+      "Benchmark": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "left": {
+            "type": "object"
+          },
+          "right": {
+            "type": "object"
+          },
+          "suite": {
+            "type": "object"
+          },
+          "send": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "left",
+          "right",
+          "suite",
           "send"
         ]
       }

@@ -1140,3 +1140,42 @@ test('profile probes require consent and an unchanged registered client',async t
   await request('api/agents/probe',{profile:{...profile,model:'foreign'},send:true},400);
   await request('api/agents/probe',{profile,bin:'/bin/sh',send:true},422);
 });
+
+test('model benchmark isolates expectations and cannot publish or change the runtime', async t=>{
+  const {profiles,settings}=native(t);
+  writeFileSync(profiles.clients.work.bin,`#!/usr/bin/env node
+const input=require('fs').readFileSync(0,'utf8');
+if (!input.includes('test data') || input.includes('golden')) process.exit(1);
+if(process.argv[2]==='exec'){
+  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'incorrect'}}));
+  console.log(JSON.stringify({type:'turn.completed'}));
+}else{
+  console.log(JSON.stringify([{type:'result',subtype:'success',is_error:false,result:'golden',usage:{total_tokens:7},stats:{tools:{totalCalls:0}}}]));
+}
+`);
+  const {request}=await start(t,settings);
+  const {clients}=await request('api/agents/clients');
+  const left=clients.find(p=>p.client==='work'),right=clients.find(p=>p.client==='code');
+  const src={name:'notes',session:read(sample('session')),client:'work'};
+  const {fingerprint}=await request('api/agents/preview',src);
+  const response=JSON.stringify({name:'Note',purpose:'Summarize notes',
+    inputs:[{name:'notes',type:'text',description:'Source'}],
+    steps:[{id:'decision',op:'llm',sources:['notes'],returns:'text',evidence:[1],instruction:'Summarize'}],
+    output:'decision',example:{notes:'example'}});
+  const {id}=await request('api/agents/draft',{...src,fingerprint,response});
+  const suite={cases:[{inputs:{notes:'test data'},expected:'golden'}]};
+  const data={id,suite,left,right,send:true};
+  const url='api/agents/benchmark';
+  await request(url,{...data,send:false},400);
+  await request(url,{...data,right:left},400);
+  await request(url,{...data,right:{...right,model:'other'}},400);
+  const before=await request('api/agents/'+id);
+  const report=await request(url,data);
+  assert.equal(report.cases,1);
+  assert.deepEqual(report.results[0].errors,[]);
+  assert.equal(report.results[0].usage.tokens,7);
+  assert.equal(report.results[0].usage.cost_micros,null);
+  assert.deepEqual(report.results[1].errors,[{case:1,execution_error:false}]);
+  assert.doesNotMatch(JSON.stringify(report),/golden|incorrect|test data|approval/);
+  assert.deepEqual(await request('api/agents/'+id),before);
+});
