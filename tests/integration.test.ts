@@ -1106,3 +1106,13 @@ test('native rollouts use owner events after rollback and reject mixed sessions'
   lines.push(lines[0]);
   await preview(400);
 });
+
+test('dialog guidance is previewed, secret checked and bound to the selected turns',async t=>{
+  const {request}=await start(t);
+  const b={name:'urgent',session:read(sample('session')),turns:'2:2',guidance:'Return a total'};
+  const p=await request('api/agents/preview',b);
+  assert.deepEqual(p.source.turns,[2,4]);
+  assert.equal(JSON.parse(p.messages[1].content)[1].owner,b.guidance);
+  await request('api/agents/preview',{...b,guidance:'password=test'},400);
+  await request('api/agents/draft',{...b,guidance:'Different',fingerprint:p.fingerprint,send:true},409);
+});

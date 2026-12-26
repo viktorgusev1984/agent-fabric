@@ -1578,6 +1578,9 @@
           },
           "history": {
             "type": "string"
+          },
+          "guidance": {
+            "type": "string"
           }
         },
         "additionalProperties": false,
@@ -1663,6 +1666,9 @@
             "title": "Client"
           },
           "history": {
+            "type": "string"
+          },
+          "guidance": {
             "type": "string"
           }
         },

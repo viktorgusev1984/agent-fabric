@@ -126,7 +126,15 @@
       </div>
       <aside class="card"><h2>Версии агентов</h2><div id="versions"></div></aside>
       <section id="create" class="card">
-        <h2>1. Выберите фрагмент сессии</h2>
+        <h2>1. Опишите задачу или выберите сессию</h2>
+        <section class="stack">
+          <div id="conversation" class="stack"></div>
+          <label><span id="question">Что должен делать агент при каждом запуске?</span>
+            <textarea id="answer" rows="3" placeholder="Например, переводить отчёт на русский язык"></textarea>
+          </label>
+          <div class="row"><button id="say">Добавить ответ</button><button id="restart">Очистить диалог</button></div>
+          <small>Ответы останутся здесь до отправки. Если выбрать сессию, диалог дополнит её постоянными правилами.</small>
+        </section>
         <p>Файл откроется на локальном сервере. Перед отправкой модели проверьте, что в тексте нет конфиденциальных данных.</p>
         <div class="row">
           <label>Клиент<select id="client"></select></label>
@@ -164,7 +172,8 @@
         <p id="description"></p>
         <div><h3>Последовательность действий</h3><ol id="steps"></ol></div>
         <details><summary>Инструкции, схема входов и полный план</summary><pre id="plan"></pre></details>
-        <label>Входные данные в JSON<textarea id="inputs" rows="8" spellcheck="false"></textarea></label>
+        <div id="inputForm" class="stack"></div>
+        <details><summary>Входные данные в JSON</summary><textarea aria-label="Входные данные в JSON" id="inputs" rows="8" spellcheck="false"></textarea></details>
         <label id="permission" class="check"><input id="allow" type="checkbox"><span id="target"></span></label>
         <div class="row">
           <button id="run" class="primary"></button>
@@ -174,6 +183,8 @@
         <section id="verification">
           <h3 id="verifyTitle">Проверка перед активацией</h3>
           <p id="verifyHelp"></p>
+          <button id="makeCase">Задать контрольный пример по форме</button>
+          <div class="stack" id="caseEditor"></div>
           <label>Контрольный набор JSON<input type="file" id="suiteFile" accept=".json"></label>
           <label>Независимые входы и ожидаемые результаты<textarea id="suite" rows="7" spellcheck="false" placeholder='{"cases":[{"inputs":{"values":[2,3]},"expected":5}]}'></textarea></label>
           <label id="budget">Исправления плана при расхождении<select id="repairs">

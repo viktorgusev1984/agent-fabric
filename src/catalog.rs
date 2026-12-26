@@ -53,6 +53,20 @@ fn preview(db: &Connection, b: &V) -> Result<V> {
         turns.push(n);
         selected.push(row);
     }
+    if let Some(guidance) = b["guidance"].as_str() {
+        ensure!(
+            !guidance.trim().is_empty() && guidance.len() <= 8192,
+            "Уточнение должно занимать до 8 КиБ"
+        );
+        let n =
+            messages.len() + excluded["outside_range"].as_u64().unwrap_or_default() as usize + 1;
+        ensure!(
+            !re!(patterns::ONCE).is_match(guidance),
+            "Добавьте только постоянные указания"
+        );
+        selected.push(json!({"turn":n,"owner":guidance,"tools":[]}));
+        turns.push(n);
+    }
     ensure!(
         (1..=100).contains(&selected.len()),
         "Выберите от 1 до 100 постоянных указаний"

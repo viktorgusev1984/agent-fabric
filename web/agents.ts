@@ -125,12 +125,92 @@ async function list() {
   }
 }
 
+// Bind edits to the exact example structure. Advanced JSON edits switch to raw mode.
+function inputForm(example:object,root:HTMLElement=el('inputForm'),update=(data:object)=>{el('inputs').value=pretty(data);clearResult();}){
+  root.replaceChildren();
+  const data=JSON.parse(JSON.stringify(example));
+  const changed=()=>update(data);
+  let count=0;
+  function fields(parent:HTMLElement,value:Record<string,unknown>,depth:number){
+    for(const [key,item] of Object.entries(value)){
+      if(++count>100 || depth>5) return;
+      const title=Array.isArray(value)?'Строка '+(Number(key)+1):key;
+      if(item!==null && typeof item==='object'){
+        const block=document.createElement('fieldset');
+        const legend=document.createElement('legend');
+        legend.textContent=title;
+        block.append(legend);
+        fields(block,item as Record<string,unknown>,depth+1);
+        if(Array.isArray(item) && item.length){
+          const button=document.createElement('button');
+          button.textContent='Добавить строку';
+          button.onclick=()=>{item.push(JSON.parse(JSON.stringify(item[item.length-1])));changed();inputForm(data,root,update);};
+          block.append(button);
+        }
+        parent.append(block);
+      }else if(item!==null){
+        const label=document.createElement('label');
+        label.textContent=title;
+        const field=typeof item==='string'?document.createElement('textarea'):document.createElement('input');
+        if(field.tagName==='INPUT'){
+          const control=field as HTMLInputElement;
+          control.type=typeof item==='boolean'?'checkbox':'number';
+          control.checked=item===true;
+        }
+        field.value=String(item);
+        field.oninput=()=>{
+          value[key]=typeof item==='number'?(field as HTMLInputElement).valueAsNumber:
+            typeof item==='boolean'?(field as HTMLInputElement).checked:field.value;
+          changed();
+        };
+        label.append(field);
+        parent.append(label);
+      }
+      if(Array.isArray(value)){
+        const remove=document.createElement('button');
+        remove.textContent='Удалить строку '+(Number(key)+1);
+        remove.onclick=()=>{value.splice(Number(key),1);changed();inputForm(data,root,update);};
+        parent.append(remove);
+      }
+    }
+  }
+  fields(root,data,0);
+  if(count>100)root.textContent='Большой пример откройте в редакторе JSON.';
+}
+
 function sample() {
   clearResult();
   el('inputs').value = pretty(current!.plan.example);
+  inputForm(current!.plan.example);
 }
 
+const questions = ['Что должен делать агент при каждом запуске?', 'Какие данные вы передадите на вход?', 'Как должен выглядеть результат?', 'Какие ещё правила нужно учесть?'];
+let answers: string[] = [];
+function resetDialog(){
+  answers = [];
+  el('conversation').replaceChildren();
+  el('question').textContent = questions[0];
+  el('answer').value = '';
+  forgetPreview();
+}
+function addAnswer(){
+  const answer = el('answer').value.trim();
+  if(!answer) throw Error('Введите ответ');
+  const prompt = el('question').textContent || questions[0];
+  const row = document.createElement('p');
+  row.textContent = prompt + ' — ' + answer;
+  el('conversation').append(row);
+  answers.push(questions.includes(prompt) ? prompt + '\n' + answer : answer);
+  el('answer').value = '';
+  el('question').textContent = questions[Math.min(answers.length,questions.length-1)];
+  forgetPreview();
+}
+el('restart').onclick = resetDialog;
+el('say').onclick = () => action(async()=>addAnswer());
+el('answer').oninput = forgetPreview;
+
 async function openPlan(doc: Agent) {
+  resetDialog();
   resetSession();
   el('session').value = '';
   el('create').hidden = true;
@@ -171,6 +251,7 @@ async function openPlan(doc: Agent) {
     : 'Укажите от 1 до 10 новых примеров. Каждый обязателен. Для шагов модели разрешите передачу входов выше. Эталоны проверяются локально.';
   el('publish').textContent = rollback ? 'Подтвердить откат с v' + doc.revision : 'Подтвердить результат и активировать версию';
   el('suiteFile').value = el('suite').value = '';
+  el('caseEditor').replaceChildren();
   el('repairs').value = '0';
   el('repairAllow').checked = false;
   el('repairConsent').hidden = true;
@@ -205,6 +286,7 @@ async function openPlan(doc: Agent) {
 
 el('new').onclick = () =>
   action(async () => {
+    resetDialog();
     resetSession();
     clearResult();
     current = null;
@@ -220,11 +302,20 @@ el('session').oninput = resetSession;
 el('preview').onclick = () =>
   action(async () => {
     forgetPreview();
+    if(el('answer').value.trim()) addAnswer();
+    const standalone = !selectedSession && !el('session').files?.length && answers.length;
+    if(!el('name').value.trim() && answers.length) el('name').value = 'agent-'+Date.now();
+    const input = standalone ? {
+      session:JSON.stringify({sessionId:'dialog',messages:answers.map(content=>({type:'user',message:{content}}))})
+    } : {
+      ...(selectedSession ? {history:selectedSession,session:''} : {session:await read('session')}),
+      ...(answers.length ? {guidance:answers.join('\n')} : {})
+    };
     const request = {
       ...(el("client").value ? { client: el("client").value } : {}),
       name: el('name').value.trim(),
-      ...(selectedSession ? {history:selectedSession,session:''} : {session:await read('session')}),
-      turns: el('turns').value.trim() || null,
+      ...input,
+      turns: standalone ? null : el('turns').value.trim() || null,
       replies: el('replies').checked,
     };
     const { fingerprint, provider, generation, messages, excluded, source: meta } = await api<Preview>('/preview', request);
@@ -246,11 +337,22 @@ el('preview').onclick = () =>
     el('review').hidden = false;
   });
 
-el('send').onclick = () => action(async () => openPlan(await api('/draft', { ...source, send: true })));
+el('send').onclick = () => action(async () => {
+  try {
+    return await openPlan(await api('/draft', { ...source, send: true }));
+  } catch(error) {
+    const prefix = 'Вопрос модели перед созданием плана — ';
+    if(!(error instanceof Error) || !error.message.startsWith(prefix)) throw error;
+    forgetPreview();
+    el('question').textContent = error.message.slice(prefix.length);
+    el('answer').scrollIntoView({block:'center'});
+    return 'Модель попросила уточнение. Дополните диалог и проверьте фрагмент снова.';
+  }
+});
 el('import').onclick = () =>
   action(async () => openPlan(await api('/draft', { ...source, response: await read('response') })));
 el('reset').onclick = sample;
-el('inputs').oninput = clearResult;
+el('inputs').oninput = () => {clearResult();el('inputForm').replaceChildren();};
 el('run').onclick = () =>
   action(async () => {
     const send = el('allow').checked;
@@ -269,12 +371,32 @@ el('run').onclick = () =>
     el('output').textContent = pretty(r.result);
     if (!active) return 'Пробный запуск завершён. Для выпуска проверьте независимые примеры.';
   });
+el('makeCase').onclick = () => action(async()=>{
+  if(!current || el('result').hidden) throw Error('Сначала выполните пробный запуск для определения структуры результата.');
+  const editor=el('caseEditor');
+  editor.replaceChildren();
+  editor.textContent='Измените вход и самостоятельно укажите эталон. Кнопка ниже заменит текущий набор одним примером.';
+  let inputs:object=JSON.parse(el('inputs').value);
+  let expected:object={результат:JSON.parse(el('output').textContent!)};
+  const form=document.createElement('div'), target=document.createElement('div');
+  form.className=target.className='stack';
+  const dirty=()=>{clearChecks();el('suite').value='';};
+  inputForm(inputs,form,data=>{inputs=data;dirty();});
+  inputForm(expected,target,data=>{expected=data;dirty();});
+  editor.append(form,target);
+  goalButton(editor,'Использовать контрольный пример',async()=>{
+    clearChecks();
+    el('suite').value=pretty({cases:[{inputs,expected:(expected as {результат:unknown}).результат}]});
+    editor.replaceChildren();
+  });
+});
 el('suiteFile').onchange = () => action(async () => {
+  el('caseEditor').replaceChildren();
   clearChecks();
   el('suite').value = '';
   el('suite').value = await read('suiteFile');
 });
-el('suite').oninput = clearChecks;
+el('suite').oninput = () => {el('caseEditor').replaceChildren();clearChecks();};
 el('repairs').onchange = () => {
   clearChecks();
   el('repairConsent').hidden = el('repairs').value === '0';

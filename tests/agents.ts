@@ -60,6 +60,13 @@ async function click(id) {
     fs.readFileSync(import.meta.dirname + '/..' + '/dist/agents.js', 'utf8').replace('export {};', ''),
     context,
   );
+  dom.answer.value='Count rows';
+  await click('say');
+  dom.answer.value='Array of items';
+  await click('preview');
+  assert.match(dom.selection.textContent,/Count rows/);
+  assert.match(dom.selection.textContent,/Array of items/);
+  await click('new');
   dom.name.value = 'urgent';
   dom.session.files = [new Blob([file('session')])];
   await click('preview');
