@@ -98,6 +98,7 @@ pub fn create(f: &Factory, spec: &V, allow_choice: bool, allow_steps: Option<&st
         return Err(conflict("Укажите действующую версию агента"));
     }
     let mut doc = spec.clone();
+    doc["target_bindings"] = targets::pins(f, &g)?;
     let runtime = if g.agent != "weekly-report" {
         let p = catalog::load(&tx, text(&g.version)?)?;
         plan::validate(&p["plan"], &p["source"]["turns"])?.then(|| p["runtime"].clone())
@@ -226,6 +227,8 @@ fn dispatch(
         if let Ok(g) = g {
             if !active(db, &g)? {
                 skip = Some("version_changed");
+            } else if !targets::matches(f, &g, &doc["target_bindings"]) {
+                skip = Some("target_changed");
             } else if (doc["allow_choice"] == true
                 && !harness::select(g.client.as_deref())
                     .is_ok_and(|p| doc["profile_hash"] == hash(&p)))
@@ -236,6 +239,7 @@ fn dispatch(
                 skip = Some("client_changed");
             } else {
                 let mut origin = event.clone();
+                origin["target_bindings"] = doc["target_bindings"].clone();
                 origin["profile_hash"] = doc["profile_hash"].clone();
                 origin["runtime_hash"] = doc["runtime_hash"].clone();
                 let send = doc["allow_choice"] == true || doc["allow_steps"].is_string();

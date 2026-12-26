@@ -144,9 +144,15 @@ impl Run<'_> {
     }
     fn deliver(&mut self, artifact: &[u8]) -> Result<()> {
         let targets = &self.g.targets;
+        let only = self.d["retry_only"].as_str().map(str::to_owned);
         let needed = targets
             .iter()
-            .filter(|t| self.d["effects"][*t].is_null())
+            .filter(|t| {
+                only.as_ref().is_none_or(|id| id == *t)
+                    && (self.d["effects"][*t].is_null()
+                        || self.d["deliveries"][*t]["status"] == "unconfirmed"
+                        || self.d["failed_target"] == **t)
+            })
             .count() as u64;
         if spent_count(&self.d, "steps") + needed > self.g.budget.steps {
             return Err(self.fail(
@@ -155,7 +161,8 @@ impl Run<'_> {
             ));
         }
         for target in targets {
-            if !self.d["receipts"][target].is_null() {
+            if only.as_ref().is_some_and(|id| id != target) || !self.d["receipts"][target].is_null()
+            {
                 continue;
             }
             self.remaining()?;
@@ -170,46 +177,85 @@ impl Run<'_> {
                 "result.json"
             };
             let rel = format!("goals/{}/{target}/{file}", text(&self.d["id"])?);
-            let path = self.f.root.join(&rel);
+
             let effect = json!({"path":rel,"hash":self.d["output_hash"]});
             let pending = !self.d["effects"][target].is_null();
+            let retry = self.d["failed_target"] == *target
+                || self.d["deliveries"][target]["status"] == "unconfirmed";
             if pending {
                 ensure!(
                     self.d["effects"][target] == effect,
                     "Изменилось назначение доставки"
                 );
                 self.event(json!({"action":"reconcile","target":target}));
+            }
+            if !pending || retry {
+                let action = if retry { "retry_delivery" } else { "deliver" };
                 if self.d["failed_target"] == *target {
                     self.d["failed_target"] = V::Null;
-                    self.reserve("retry_delivery", &permission, false, false)?;
                 }
-            } else {
                 self.d["effects"][target] = effect.clone();
-                self.reserve("deliver", &permission, false, false)?;
+                let delivery = &mut self.d["deliveries"][target];
+                delivery["status"] = json!("pending");
+                if delivery["attempts"].is_null() {
+                    delivery["attempts"] = json!([]);
+                }
+                delivery["attempts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"action":action,"at":now()}));
+                self.reserve(action, &permission, false, false)?;
                 boundary("intent");
             }
             self.remaining()?;
-            match publish(&self.f.root, &path, artifact, pending) {
+            let result = targets::root(self, target)
+                .and_then(|root| publish(&root, &root.join(&rel), artifact, pending));
+            let outcome = match result {
                 Ok(reconciled) => {
                     boundary("written");
                     self.d["receipts"][target] = effect;
-                    self.event(json!({"action":if reconciled{"confirmed_existing"}else{"confirmed"},"target":target}));
-                    save(self.db, &self.d)?;
-                    boundary("receipt");
+                    if reconciled {
+                        "confirmed_existing"
+                    } else {
+                        "confirmed"
+                    }
                 }
-                Err(_) => {
-                    self.d["failed_target"] = json!(target);
-                    self.event(json!({"action":"unconfirmed","target":target}));
-                    self.d["status"] = json!("partial");
-                    self.d["code"] = json!("delivery_unconfirmed");
-                    self.d["reason"] = json!(format!(
-                        "Не удалось подтвердить доставку в {target}. Проверьте путь и содержимое перед продолжением"
-                    ));
-                    bail!("Доставка не подтверждена")
-                }
+                Err(_) => "unconfirmed",
+            };
+            let delivery = &mut self.d["deliveries"][target];
+            delivery["status"] = json!(if outcome == "unconfirmed" {
+                "unconfirmed"
+            } else {
+                "confirmed"
+            });
+            if let Some(last) = delivery["attempts"]
+                .as_array_mut()
+                .and_then(|a| a.last_mut())
+            {
+                last["outcome"] = json!(outcome);
+                last["finished"] = json!(now());
+            }
+            self.event(json!({"action":outcome,"target":target}));
+            save(self.db, &self.d)?;
+            if outcome != "unconfirmed" {
+                boundary("receipt");
             }
         }
         self.remaining()?;
+        let missing = targets
+            .iter()
+            .filter(|t| self.d["receipts"][*t].is_null())
+            .cloned()
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            self.d["status"] = json!("partial");
+            self.d["code"] = json!("delivery_unconfirmed");
+            self.d["reason"] = json!(format!(
+                "Проверьте неподтверждённые доставки в {}",
+                missing.join(", ")
+            ));
+            bail!("Доставка не подтверждена")
+        }
         finish(
             &mut self.d,
             "verified",
@@ -373,6 +419,11 @@ pub(super) fn admit(
     };
 
     if b["resume"].is_null() {
+        d["target_bindings"] = if let Some(origin) = trigger {
+            origin["target_bindings"].clone()
+        } else {
+            targets::pins(f, g)?
+        };
         control::pin(tx, g, &mut d)?;
     }
     let id = text(&d["id"])?.to_owned();
@@ -442,7 +493,7 @@ pub fn tick(f: &Factory) -> Result<bool> {
     Ok(false)
 }
 
-pub fn recover(f: &Factory, id: &str, send: bool) -> Result<V> {
+pub fn recover(f: &Factory, id: &str, send: bool, target: Option<&str>) -> Result<V> {
     let db = f.db()?;
     let _guard = lock(f, id)?.ok_or_else(|| conflict("Цель уже выполняется"))?;
     let tx = engine::transaction(&db)?;
@@ -453,6 +504,19 @@ pub fn recover(f: &Factory, id: &str, send: bool) -> Result<V> {
         return Ok(d);
     }
     tx.commit()?;
+    if let Some(t) = target {
+        if send
+            || d["code"] != "delivery_unconfirmed"
+            || !d["receipts"][t].is_null()
+            || d["effects"][t].is_null()
+        {
+            return Err(conflict("Нет такой неподтверждённой доставки"));
+        }
+    }
+    if d["code"] == "delivery_unconfirmed" {
+        // Persist the selected scope through a crash while recovering.
+        d["retry_only"] = json!(target);
+    }
     if d["status"] == "succeeded" || (d["status"] == "paused" && !send) {
         return Ok(d);
     }

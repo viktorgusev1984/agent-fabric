@@ -99,6 +99,14 @@ pub(super) fn pin(db: &Connection, g: &Goal, d: &mut V) -> Result<()> {
         g.check["fields"],
         g.max_age_seconds
     ]));
+    let key = if d["target_bindings"]
+        .as_object()
+        .is_some_and(|o| !o.is_empty())
+    {
+        hash(&json!([key, d["target_bindings"]]))
+    } else {
+        key
+    };
     d["policy"] = current(db, &key)?;
     d["policy_key"] = json!(key);
     d["scope"] = json!(g.scope);

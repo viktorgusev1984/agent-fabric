@@ -171,6 +171,8 @@ enum Command {
     /// Продолжить прерванную цель или сверить неподтверждённую доставку
     RecoverGoal {
         id: String,
+        #[arg(long, conflicts_with = "send")]
+        target: Option<String>,
         #[arg(long)]
         send: bool,
     },
@@ -446,8 +448,8 @@ pub fn run() -> Result<i32> {
             r
         }
         Goals { id } => goals::history(&f, id.as_deref())?,
-        RecoverGoal { id, send } => {
-            let r = goals::recover(&f, &id, send)?;
+        RecoverGoal { id, send, target } => {
+            let r = goals::recover(&f, &id, send, target.as_deref())?;
             if r["status"] != "succeeded" {
                 code = 2
             }

@@ -4,7 +4,7 @@ import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -770,4 +770,49 @@ test('equivalent GitLab and manifest rows produce the same worksheet and formats
   }
   assert.deepEqual(run({...g,allowed:['group'],check},2).receipts,{});
   run({...g, check:{...check,rows_hash:'oops'}},1);
+});
+
+test('two blocked destinations retry independently and cannot be redirected', t => {
+  const {home,cli,args,run} = fixture(t);
+  const g = {...goal(source()),targets:['team','archive','workspace']};
+  const path = realpathSync(mkdtempSync(join(home,'team-')));
+  const config = join(home,'goal-targets.json');
+  const bind = (root:string) => writeFileSync(config,JSON.stringify({team:{path:root,scope,agent:g.agent,version:1}}));
+  run(g,1);
+  bind(path);
+  const q = run(g,0,'--queue');
+  const block = (base:string,id:string) => {
+    const dir=join(base,'goals',q.id);
+    mkdirSync(dir,{recursive:true});
+    const p=join(dir,id);
+    writeFileSync(p,'occupied');
+    return p;
+  };
+  const team=block(path,'team'),archive=block(home,'archive');
+  execFileSync(bin,[...args,'drain'],{env});
+  const get=()=>cli('goals',q.id);
+  const before=get();
+  assert.ok(before.receipts.workspace);
+  assert.equal(before.deliveries.team.status,'unconfirmed');
+  assert.equal(JSON.stringify(before).includes(path),false);
+  rmSync(team); rmSync(archive);
+  const retry=(id:string)=>spawnSync(bin,[...args,'recover-goal',q.id,'--target',id],{env}).status;
+  assert.equal(retry('workspace'),1);
+  bind(realpathSync(home));
+  assert.equal(retry('team'),2);
+  assert.ok(!existsSync(join(home,'goals',q.id,'team')));
+  bind(path);
+  assert.equal(retry('team'),2);
+  assert.ok(!existsSync(archive));
+  assert.equal(get().deliveries.archive.attempts.length,1);
+  assert.equal(retry('archive'),0);
+  const after=get();
+  assert.equal(after.status,'succeeded');
+  assert.deepEqual(after.deliveries.team.attempts.map((a:any)=>a.outcome),['unconfirmed','unconfirmed','confirmed']);
+  assert.deepEqual(after.deliveries.workspace,before.deliveries.workspace);
+  assert.equal(sha(readFileSync(join(path,after.receipts.team.path))),before.output_hash);
+  const next=run(g,0,'--queue');
+  rmSync(config);
+  execFileSync(bin,[...args,'drain'],{env});
+  assert.equal(cli('goals',next.id).spent.steps,0);
 });

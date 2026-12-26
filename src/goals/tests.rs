@@ -223,7 +223,7 @@ fn pending_stop_survives_worker_exit_and_preserves_partial_delivery() {
         drop(guard);
         assert!(tick(&f).unwrap());
         assert!(!tick(&f).unwrap());
-        assert!(recover(&f, id, false).is_err());
+        assert!(recover(&f, id, false, None).is_err());
         let after = history(&f, Some(id)).unwrap();
         assert_eq!(after["code"], "cancelled");
         assert_eq!(after["status"], "partial");

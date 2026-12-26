@@ -325,7 +325,8 @@ type GoalRun = {
   spent: { steps: number; model_calls: number; attempts: number };
   trace: { action: string; target?: string; options?: GoalOption[]; choice?: string; reason?: string }[];
   pending?: { token: string; options: GoalOption[]; targets: string[] };
-  result?: unknown; receipts: object;
+  result?: unknown; receipts: object; report?: {rows_hash:string; metrics:unknown;format:string};
+  deliveries?: Record<string,{status:string;attempts?:{at:string;action:string;outcome?:string}[]}>;
 };
 
 el('goalTemplate').onclick = () => action(async () => {
@@ -355,6 +356,7 @@ el('goalTemplate').onclick = () => action(async () => {
 });
 
 const goalLabels: Record<string, string> = {
+  rows_mismatch: 'строки расходятся с эталоном', target_changed: 'изменился получатель',
   read: 'Чтение входа', reject: 'Вход отклонён', unavailable: 'нет снимка',
   incomplete: 'неполные данные', freshness: 'неподходящая дата снимка',
   scope: 'другая область', period: 'другой период', invalid_snapshot: 'ошибка проверки выгрузки',
@@ -475,7 +477,17 @@ function showGoal(run: GoalRun) {
     el('goalLog').append(row);
   }
   el('goalResult').hidden = false;
-  el('goalResult').textContent = pretty({ id: run.id, result: run.result, receipts: run.receipts });
+  el('goalResult').textContent = pretty({ id: run.id, report:run.report, result: run.result, receipts: run.receipts });
+  for (const [id,delivery] of Object.entries(run.deliveries ?? {})) {
+    const row = document.createElement('p');
+    row.textContent = [id, ...(delivery.attempts ?? []).map(a => new Date(a.at).toLocaleString()
+      + ' · ' + (goalLabels[a.outcome ?? ''] ?? 'Ожидает подтверждения'))].join(' · ');
+    el('goalLog').append(row);
+    if (!run.stop_requested && run.code === 'delivery_unconfirmed' && delivery.status === 'unconfirmed') {
+      goalButton(el('goalChoices'), 'Сверить и повторить для ' + id, async () =>
+        showGoal(await api<GoalRun>('/goals/' + run.id + '/recover', {target:id})));
+    }
+  }
   if (['queued', 'running', 'paused'].includes(run.status) || run.code === 'delivery_unconfirmed') {
     if (run.stop_requested) return;
     if (run.status === 'paused' || run.code === 'delivery_unconfirmed') {

@@ -216,7 +216,9 @@ fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
         ["api", "agents", "goals", id, "stop"] => goals::stop(f, id, "owner"),
         ["api", "agents", "goals", id, "suggest"] => goals::suggest(f, id, b, "owner"),
         ["api", "agents", "goals", id, "review"] => goals::review(f, id, b),
-        ["api", "agents", "goals", id, "recover"] => goals::recover(f, id, b["send"] == true),
+        ["api", "agents", "goals", id, "recover"] => {
+            goals::recover(f, id, b["send"] == true, b["target"].as_str())
+        }
         ["api", "agents", action] => catalog::handle(f, action, "", b),
         ["api", "agents", id, action] => catalog::handle(f, action, id, b),
         _ => Err(absent("Команда не найдена")),

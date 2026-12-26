@@ -1943,6 +1943,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "target": { "type": "string" },
           "send": { "type": "boolean" }
         }
       },

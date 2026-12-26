@@ -5,6 +5,7 @@ mod control;
 pub use control::{review, stop, suggest};
 mod recovery;
 mod sources;
+mod targets;
 pub mod triggers;
 pub use recovery::{recover, start, tick};
 
@@ -118,7 +119,8 @@ impl Goal {
                 && self
                     .targets
                     .iter()
-                    .all(|s| matches!(s.as_str(), "workspace" | "archive"))
+                    .all(|s| re!("^[a-z][a-z0-9-]{0,47}$").is_match(s))
+                && self.targets.len() <= 16
                 && self.targets.iter().collect::<HashSet<_>>().len() == self.targets.len(),
             "Неизвестный источник или адресат"
         );
@@ -440,6 +442,9 @@ impl Run<'_> {
         let g = self.g;
         if self.d["output_hash"].is_string() {
             return self.restore_output().map(Some);
+        }
+        if !targets::matches(self.f, g, &self.d["target_bindings"]) {
+            return Err(self.fail("no_allowed_action", "Недоступен закреплённый получатель"));
         }
         let weekly = g.agent == "weekly-report";
         let doc = if weekly {
