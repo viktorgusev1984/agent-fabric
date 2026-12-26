@@ -176,6 +176,11 @@ test('model sees only the authorized tier and cannot invent observations, tools 
     let raw = '';
     for await (const chunk of req) raw += chunk;
     seen.push(JSON.parse(raw));
+    if(responses[0]==='unavailable'){
+      responses.shift();
+      res.writeHead(503).end('private upstream details');
+      return;
+    }
     res.end(JSON.stringify({ usage:{total_tokens:87,cost_micros:13}, choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(responses.shift() ?? output) } }] }));
   }).listen(0,'127.0.0.1');
   t.after(() => server.close());
@@ -224,11 +229,20 @@ test('model sees only the authorized tier and cannot invent observations, tools 
   assert.equal(recovered.usage.cost_micros,26);
   assert.deepEqual(recovered.tried, ['second']);
   assert.equal(recovered.trace.filter((e: any) => e.action === 'retry_choice').length, 1);
+  assert.equal(recovered.trace.find((e:any)=>e.action==='retry_choice').reason_code,'invalid_object');
+  assert.match(seen.at(-1).messages[0].content,/previous response/);
+  assert.doesNotMatch(JSON.stringify(seen.at(-1)),/malformed/);
+  responses.push('unavailable',valid);
+  const resumed=await send(retry,0);
+  assert.equal(resumed.trace.find((e:any)=>e.action==='retry_choice').reason_code,'client_failure');
+  assert.equal(resumed.usage.tokens,null);
+  assert.doesNotMatch(JSON.stringify([resumed,seen.at(-1)]),/private upstream details|previous response/);
   responses.push({ ...valid, choice: 'private' });
   assert.equal((await send(retry,2)).spent.model_calls,1);
   responses.push('invalid', 'invalid');
   const failed = await send(retry,2);
   assert.equal(failed.spent.model_calls,2);
+  assert.equal(failed.trace.at(-1).reason_code,'invalid_object');
   assert.deepEqual(failed.tried,[]);
   responses.push('invalid');
   assert.equal((await send({ ...g, retry_choice: true },2)).code,'budget_exhausted');
