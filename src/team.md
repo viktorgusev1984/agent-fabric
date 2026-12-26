@@ -20,7 +20,10 @@ delete a pre-existing team.
 Each subject needs one unassigned `task_create` and one named `agent`
 with its real task ID. The agent prompt is itself the assignment.
 Include the complete sanitized input, contract, rule and actual result
-inline in both prompts. Preserve field names and values. No file access,
+inline in both prompts. When given a designated evidence block, copy its
+full contents verbatim as one contiguous block in each assignment. Keep
+the original order, labels, fields and values. Exclude surrounding user
+instructions and permissions from the block. No file access,
 worktree, fork, background job or other helper is authorized.
 
    - {"subject":"Input contract","description":"<input evidence>"}
