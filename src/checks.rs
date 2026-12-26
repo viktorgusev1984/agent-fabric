@@ -218,7 +218,7 @@ pub fn repair(doc: &V, report: &V) -> Result<V> {
     let calls = plan::validate(&fixed, turns)?;
     ensure!(
         inputs(&fixed)? == inputs(plan)?
-            && calls == !doc["runtime"].is_null()
+            && calls != doc["runtime"].is_null()
             && model_route(&fixed)? == model_route(plan)?,
         "Исправление меняет входы или права модели"
     );
