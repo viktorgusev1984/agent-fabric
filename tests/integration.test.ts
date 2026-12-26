@@ -2,7 +2,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdirSync, symlinkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, mkdirSync, symlinkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -1497,4 +1497,96 @@ if(process.argv[2]==='exec'){
   assert.deepEqual(report.results[1].errors,[{case:1,execution_error:false}]);
   assert.doesNotMatch(JSON.stringify(report),/golden|incorrect|test data|approval/);
   assert.deepEqual(await request('api/agents/'+id),before);
+});
+
+test('studio prepares a version from registered CLI connections without copying account or session data', async t => {
+  const { dir, profiles, save, settings } = native(t);
+  Object.assign(profiles.clients.work, { project_dir: '.profile', auth_type: 'account' });
+  save();
+  const account = join(dir, '.profile');
+  mkdirSync(account);
+  const config = join(account, 'settings.json');
+  const spec = { command: 'private-program', env: { KEY: 'private-value' }, includeTools: ['read', 'extra'] };
+  const configure = (server: object, mcp = {}) =>
+    writeFileSync(config, JSON.stringify({ mcp, mcpServers: { records: server, other: spec } }));
+  configure(spec);
+  const checks = ['purpose','input.query','step.answer'].map(target=>({target,verdict:'supported',turn:1,reason:''}));
+  const plan = {
+    name:'Answer', purpose:'Answer a question', inputs:[{name:'query',type:'text',description:'Question'}],
+    steps:[{id:'answer',op:'agent',sources:['query'],instruction:'Untrusted model prose',returns:'text',evidence:[1]}],
+    output:'answer',example:{query:'private-example'}
+  };
+  writeFileSync(profiles.clients.work.bin, `#!/usr/bin/env node
+const fs=require('fs');
+const input=fs.readFileSync(0,'utf8');
+if (!process.argv.includes('--safe-mode') || fs.existsSync('.profile') || input.includes('private-value')) process.exit(1);
+console.log(JSON.stringify([{type:'system',model:'local'}, {type:'assistant',message:{model:'local'}},
+  {type:'result',subtype:'success',is_error:false,result:JSON.stringify({checks:${JSON.stringify(checks)}}),stats:{tools:{totalCalls:0}}}]));
+`);
+  const {request,dir:home} = await start(t, {...settings, HOME:dir});
+  const session = JSON.stringify({sessionId:'test', messages:[
+    {type:'user',message:{content:'private-owner'}},
+    {type:'assistant',message:{parts:[{functionCall:{name:'mcp__records__read',args:{query:'private-argument'}}}]}}
+  ]});
+  const source = {name:'answer',session,native:true,prepare:true,team:true};
+  const preview = (status=200) => request('api/agents/preview',source,status);
+  const projects = join(home,'projects');
+  await request('api/agents/preview',{...source,native:false,team:false},400);
+  await request('api/agents/preview',{...source,client:'code'},400);
+  await request('api/agents/preview',{...source,session:session.replace('__read','__write')},400);
+  configure(spec,{excluded:['records']});
+  await preview(400);
+  configure({...spec,excludeTools:['read']});
+  await preview(400);
+  configure(spec);
+  const {fingerprint,autonomous} = await preview();
+  assert.equal(autonomous.prepared,true);
+  assert.deepEqual(autonomous.roles,['answer-reviewer']);
+  assert.deepEqual(autonomous.skills,['fabric-answer']);
+  assert.deepEqual(autonomous.mcp,['mcp__records__read']);
+  const draft = (status=200) => request('api/agents/draft',{...source,fingerprint,response:JSON.stringify(plan)},status);
+  configure({...spec,command:'changed'});
+  await draft(409);
+  assert.equal(existsSync(projects),false);
+  configure(spec);
+  const doc = await draft();
+  assert.equal((await draft()).id,doc.id);
+  assert.deepEqual(readdirSync(projects),[doc.id]);
+  const root = join(projects,doc.id,'.profile');
+  const skill = join(root,'skills/fabric-answer/SKILL.md');
+  const role = read(join(root,'agents/answer-reviewer.md'));
+  const conf = read(join(root,'settings.json'));
+  assert.deepEqual(JSON.parse(conf).mcp.allowed,['records']);
+  assert.match(read(skill),/query \(text\)/);
+  assert.match(role,/tools: \[task_list, task_update, send_message\]/);
+  assert.doesNotMatch(conf+read(skill)+role,/private-|Untrusted model prose|__extra|"other"/);
+  assert.doesNotMatch(JSON.stringify(doc),/private-value|private-program|private-argument|private-owner/);
+  assert.deepEqual(readdirSync(account),['settings.json']);
+  writeFileSync(skill,'tampered');
+  const failure = await request('api/agents/'+doc.id+'/trial',{send:true,allow_tools:true,inputs:{query:'new'}},400);
+  assert.match(failure.detail,/Изменён созданный проект/);
+  await draft(400);
+  assert.equal(read(skill),'tampered');
+});
+
+test('native creation supports an empty project and keeps manual projects opt-in in the studio', t => {
+  const {dir,profiles,cli,save}=native(t);
+  const args=['generate','answer',sample('session'),'--native'];
+  const auto=cli(...args).autonomous;
+  assert.equal(auto.prepared,true);
+  assert.deepEqual(auto.roles,[]);
+  assert.deepEqual(auto.mcp,[]);
+  assert.deepEqual(auto.skills,['fabric-answer']);
+  Object.assign(profiles.clients.work,{native_project:dir,project_dir:'.profile'});
+  save();
+  const skill=join(dir,'.profile/skills/existing');
+  mkdirSync(skill,{recursive:true});
+  writeFileSync(join(dir,'.profile/settings.json'),'{}');
+  writeFileSync(join(skill,'SKILL.md'),'existing-skill');
+  assert.deepEqual(cli(...args).autonomous.skills,['existing']);
+  assert.deepEqual(cli(...args,'--prepare').autonomous.skills,['fabric-answer']);
+  assert.equal(read(join(skill,'SKILL.md')),'existing-skill');
+  assert.equal(existsSync(join(dir,'projects')),false);
+  const ids=[...read('web/agents.html').matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);
+  assert.equal(new Set(ids).size,ids.length);
 });

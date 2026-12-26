@@ -126,19 +126,33 @@ pub fn select(id: Option<&str>) -> Result<V> {
         .describe(id)
 }
 
-pub fn native_root(model: &V) -> Result<PathBuf> {
+pub fn uses_account(model: &V) -> Result<bool> {
+    let id = text(&model["client"])?;
+    let r = registry()?;
+    let c = r.clients.get(id).context("Неизвестный клиент")?;
+    ensure!(c.describe(id)? == *model, "Профиль клиента изменился");
+    Ok(c.auth_type.is_some())
+}
+
+pub fn native_root(model: &V) -> Result<Option<PathBuf>> {
     let id = text(&model["client"]).context("Выберите профиль CLI")?;
     let mut r = registry()?;
     let c = r.clients.remove(id).context("Неизвестный клиент")?;
     ensure!(c.describe(id)? == *model, "Профиль клиента изменился");
-    let root = c
-        .native_project
-        .context("Настройте native_project у профиля с поддержкой проектных инструментов")?;
+    ensure!(
+        c.kind == "qwen-code",
+        "Нужен профиль с поддержкой проектов CLI"
+    );
+    let Some(root) = c.native_project else {
+        return Ok(None);
+    };
     ensure!(
         !root.is_symlink() && root.is_dir(),
         "Проверьте каталог native_project"
     );
-    Ok(root.join(c.project_dir.unwrap_or_else(|| ".qwen".into())))
+    Ok(Some(
+        root.join(c.project_dir.unwrap_or_else(|| ".qwen".into())),
+    ))
 }
 
 fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
@@ -320,10 +334,7 @@ pub fn project_run(
 ) -> Result<String> {
     let start = std::time::Instant::now();
     let (mut cmd, c) = command(config, dir)?;
-    ensure!(
-        c.kind == "qwen-code" && c.native_project.is_some(),
-        "Нужен профиль проекта"
-    );
+    ensure!(c.kind == "qwen-code", "Нужен профиль проекта");
     if let Some(s) = c.sandbox {
         cmd.args(["--sandbox", &s]);
     }

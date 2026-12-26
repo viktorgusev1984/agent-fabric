@@ -143,7 +143,7 @@ pub fn experiment(
     let n = list(&joined["cases"])?.len();
     let (mut steps, mut calls) = (0, 0);
     for doc in [&control, &candidate] {
-        catalog::ready(doc, &json!({"send":opts.send}))?;
+        catalog::ready(&db, doc, &json!({"send":opts.send}))?;
         checks::validate(&doc["plan"], &joined)?;
         for step in list(&doc["plan"]["steps"])? {
             steps += n;

@@ -1,7 +1,10 @@
-//! The operator supplies a trusted CLI project. Neither sessions nor plans can
+//! The operator supplies a trusted CLI profile. Neither sessions nor plans can
 //! supply files, paths, command lines or server definitions.
 use super::*;
 use std::collections::BTreeSet;
+mod prepare;
+
+type Files = BTreeMap<String, String>;
 
 const LIMIT: u64 = 24;
 const SECONDS: u64 = 180;
@@ -22,7 +25,9 @@ pub fn enabled(doc: &V) -> bool {
 
 struct Project {
     binding: V,
-    dir: tempfile::TempDir,
+    folder: String,
+    files: Files,
+    settings: V,
     args: Vec<String>,
 }
 
@@ -57,8 +62,7 @@ fn collect(
     Ok(())
 }
 
-fn project(model: &V, wanted: &V, team: bool) -> Result<Project> {
-    let root = harness::native_root(model)?;
+fn manual(root: &Path) -> Result<Files> {
     ensure!(
         root.is_dir() && !root.is_symlink(),
         "Проверьте папку настроек CLI в native_project"
@@ -68,9 +72,41 @@ fn project(model: &V, wanted: &V, team: bool) -> Result<Project> {
     for name in ["settings.json", "skills", "agents"] {
         let path = root.join(name);
         if path.try_exists()? || path.is_symlink() {
-            collect(&root, Path::new(name), &mut files, &mut left)?;
+            collect(root, Path::new(name), &mut files, &mut left)?;
         }
     }
+    Ok(files)
+}
+
+fn split_tool(tool: &V) -> Result<(&str, &str)> {
+    let (server, name) = text(tool)?
+        .strip_prefix("mcp__")
+        .and_then(|s| s.split_once("__"))
+        .context("Проверьте имя MCP")?;
+    ensure!(
+        [server, name]
+            .iter()
+            .all(|s| re!("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$").is_match(s)),
+        "Некорректное имя MCP"
+    );
+    Ok((server, name))
+}
+
+fn project(
+    model: &V,
+    wanted: &V,
+    team: bool,
+    auto: Option<&str>,
+    plan: Option<&V>,
+) -> Result<Project> {
+    let root = harness::native_root(model)?;
+    let mut files = match auto {
+        Some(name) => prepare::files(model, root.as_deref(), name, wanted, team)?,
+        None => manual(
+            root.as_deref()
+                .context("Укажите native_project или включите подготовку проекта")?,
+        )?,
+    };
     let mut settings = parse(
         files
             .get("settings.json")
@@ -110,16 +146,7 @@ fn project(model: &V, wanted: &V, team: bool) -> Result<Project> {
     let mut servers = BTreeSet::new();
     let mut config = json!({});
     for tool in list(wanted)? {
-        let (server, name) = text(tool)?
-            .strip_prefix("mcp__")
-            .and_then(|s| s.split_once("__"))
-            .context("Проверьте имя MCP")?;
-        ensure!(
-            [server, name]
-                .iter()
-                .all(|s| re!("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$").is_match(s)),
-            "Некорректное имя MCP"
-        );
+        let (server, name) = split_tool(tool)?;
         let spec = &settings["mcpServers"][server];
         let permitted = settings["mcp"]["allowed"]
             .as_array()
@@ -153,7 +180,11 @@ fn project(model: &V, wanted: &V, team: bool) -> Result<Project> {
         "Добавьте навык проекта, роль Teams или выберите реплику с MCP"
     );
     let installation = harness::installation(text(&model["client"])?)?;
-    let binding = json!({"native":true,"entry":installation["entry_sha256"],"project":hash(&json!([root,files])),"mcp":wanted,"skills":skills,"roles":roles,"team":team,"rounds":LIMIT,"max_tool_calls":LIMIT,"seconds":SECONDS});
+    let mut binding = json!({"native":true,"entry":installation["entry_sha256"],"project":hash(&json!([root,files])),"mcp":wanted,"skills":skills,"roles":roles,"team":team,"rounds":LIMIT,"max_tool_calls":LIMIT,"seconds":SECONDS});
+    ensure!(
+        installation["profile"] == *model,
+        "Профиль клиента изменился"
+    );
     let mut core = vec!["skill"];
     if team {
         core.extend_from_slice(TEAM);
@@ -165,22 +196,23 @@ fn project(model: &V, wanted: &V, team: bool) -> Result<Project> {
     if servers.is_empty() {
         servers.insert("fabric-disabled");
     }
-    settings["mcpServers"] = config;
+    settings.as_object_mut().unwrap().remove("mcpServers");
     settings["mcp"]["allowed"] = json!(servers);
     settings["experimental"]["agentTeam"] = json!(team);
     settings["tools"]["eager"] = json!(allowed);
     settings["telemetry"] = json!({"enabled":false});
-    files.insert("settings.json".into(), settings.to_string());
-    let dir = tempfile::tempdir()?;
-    let folder = text(&installation["project_dir"])?;
-    for (name, body) in files {
-        if !team && name.starts_with("agents/") {
-            continue;
+    if let Some(name) = auto {
+        binding["prepared"] = json!(true);
+        if let Some(plan) = plan {
+            prepare::contract(&mut files, name, plan)?;
         }
-        let dest = dir.path().join(folder).join(name);
-        fs::create_dir_all(dest.parent().unwrap())?;
-        fs::write(dest, body)?;
+        files.insert(
+            "settings.json".into(),
+            serde_json::to_string_pretty(&settings)?,
+        );
     }
+    settings["mcpServers"] = config;
+    let folder = text(&installation["project_dir"])?;
     let mut args = vec![
         "--max-tool-calls".into(),
         LIMIT.to_string(),
@@ -201,10 +233,16 @@ fn project(model: &V, wanted: &V, team: bool) -> Result<Project> {
     {
         args.extend(["--mcp-config".into(), format!("{folder}/settings.json")]);
     }
-    Ok(Project { binding, dir, args })
+    Ok(Project {
+        binding,
+        folder: folder.to_owned(),
+        files,
+        settings,
+        args,
+    })
 }
 
-pub fn binding(model: &V, selected: &V, team: bool) -> Result<V> {
+pub fn binding(model: &V, selected: &V, team: bool, name: &str, prepare: bool) -> Result<V> {
     let wanted = list(selected)?
         .iter()
         .flat_map(|t| t["tools"].as_array().into_iter().flatten())
@@ -212,12 +250,22 @@ pub fn binding(model: &V, selected: &V, team: bool) -> Result<V> {
         .filter(|s| s.starts_with("mcp__"))
         .collect::<BTreeSet<_>>();
     ensure!(wanted.len() <= 16, "Выберите до 16 инструментов MCP");
-    Ok(project(model, &json!(wanted), team)?.binding)
+    let auto = prepare || harness::native_root(model)?.is_none();
+    Ok(project(model, &json!(wanted), team, auto.then_some(name), None)?.binding)
 }
 
 fn pinned(doc: &V) -> Result<Project> {
     let cap = &doc["autonomous"];
-    let p = project(&doc["runtime"], &cap["mcp"], cap["team"] == true)?;
+    let auto = (cap["prepared"] == true)
+        .then(|| text(&doc["name"]))
+        .transpose()?;
+    let p = project(
+        &doc["runtime"],
+        &cap["mcp"],
+        cap["team"] == true,
+        auto,
+        Some(&doc["plan"]),
+    )?;
     ensure!(
         p.binding == *cap,
         "Изменились проект, клиент или лимиты CLI. Повторите создание и проверку версии"
@@ -225,8 +273,19 @@ fn pinned(doc: &V) -> Result<Project> {
     Ok(p)
 }
 
-pub fn check(doc: &V) -> Result<()> {
-    pinned(doc).map(drop)
+pub fn install(db: &Connection, id: &str, doc: &V) -> Result<()> {
+    if doc["autonomous"]["prepared"] == true {
+        prepare::persist(db, id, pinned(doc)?, true)?;
+    }
+    Ok(())
+}
+
+pub fn check(db: &Connection, doc: &V) -> Result<()> {
+    let project = pinned(doc)?;
+    if doc["autonomous"]["prepared"] == true {
+        prepare::persist(db, &hash(doc), project, false)?;
+    }
+    Ok(())
 }
 
 pub fn run(doc: &V, inputs: &V) -> Result<V> {
@@ -245,7 +304,7 @@ pub fn run(doc: &V, inputs: &V) -> Result<V> {
 I authorize one independent reviewer and sharing minimal evidence. Use your own fresh native team named {team_id}. Never reuse or remove a preexisting team.
 One unassigned task and one named read-only teammate (read_only=true, subagent_type from roles). The reviewer has no data tools. Supply the actual task ID and complete sanitized evidence inline in the delegation. Leave ownership, reporting and completion to the reviewer.
 Wait for a substantive report and a task_list entry completed by that reviewer. No polling loops or reminders. End pending turns with "Waiting." for automatic delivery.
-Request shutdown once, await approval, then delete your team before final JSON even on failure.
+Request shutdown once. After request_shutdown never send another message to the reviewer, including acknowledgments or thanks. Await approval, then delete your team before final JSON even on failure.
 "#));
     }
     if !list(&cap["skills"])?.is_empty() {
@@ -258,10 +317,22 @@ Request shutdown once, await approval, then delete your team before final JSON e
         r#"Final answer only {"value":...} with value of the requested JSON type. /no_think"#,
     );
     p.args.extend(["-p".into(), prompt]);
+    // Keep connection details in memory until a consented launch.
+    let dir = tempfile::tempdir()?;
+    p.files
+        .insert("settings.json".into(), p.settings.to_string());
+    for (name, body) in p.files {
+        if cap["team"] != true && name.starts_with("agents/") {
+            continue;
+        }
+        let dest = dir.path().join(&p.folder).join(name);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(dest, body)?;
+    }
     progress::emit("decision", "CLI");
     let raw = harness::project_run(
         &doc["runtime"],
-        p.dir.path(),
+        dir.path(),
         &p.args,
         &payload,
         Duration::from_secs(SECONDS),
