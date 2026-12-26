@@ -67,12 +67,14 @@ mod pipeline;
 mod releases;
 mod workbook;
 use engine::Factory;
+mod autonomous;
 mod catalog;
 mod checks;
 mod cli;
 mod generation;
 mod gitlab;
 mod goals;
+mod grounding;
 mod harness;
 mod history;
 mod lab;
@@ -87,6 +89,7 @@ mod provider;
 mod semantic;
 mod server;
 mod session;
+mod tools;
 
 fn main() {
     // Only the owner should see the database, raw inputs and generated reports.

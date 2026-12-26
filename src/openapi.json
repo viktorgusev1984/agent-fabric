@@ -1627,6 +1627,9 @@
       },
       "Draft": {
         "properties": {
+          "autonomous": { "type": "boolean" },
+          "mcp": { "type": "boolean" },
+          "audit": { "type": "boolean" },
           "name": {
             "type": "string",
             "title": "Name"
@@ -1719,6 +1722,7 @@
             "type": "object",
             "title": "Inputs"
           },
+          "allow_tools": { "type": "boolean" },
           "semantic": {
             "type": "boolean",
             "default": false,
@@ -1745,6 +1749,9 @@
       },
       "Preview": {
         "properties": {
+          "autonomous": { "type": "boolean" },
+          "mcp": { "type": "boolean" },
+          "audit": { "type": "boolean" },
           "name": {
             "type": "string",
             "title": "Name"
@@ -1947,6 +1954,7 @@
             ],
             "title": "Inputs"
           },
+          "allow_tools": { "type": "boolean" },
           "semantic": {
             "type": "boolean",
             "default": false,
@@ -2035,6 +2043,7 @@
           "suite"
         ],
         "properties": {
+          "allow_tools": { "type": "boolean" },
           "semantic": {
             "type": "boolean",
             "default": false,

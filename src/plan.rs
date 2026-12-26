@@ -55,6 +55,9 @@ fn label(v: &V, max: usize) -> Result<&str> {
     Ok(s)
 }
 pub fn validate(p: &V, turns: &V) -> Result<bool> {
+    validate_bound(p, turns, &V::Null)
+}
+pub fn validate_bound(p: &V, turns: &V, context: &V) -> Result<bool> {
     bounded(p, 48 * 1024)?;
     ensure!(
         p.get("unsupported").is_none(),
@@ -93,6 +96,7 @@ pub fn validate(p: &V, turns: &V) -> Result<bool> {
         );
     }
     let mut used = HashSet::new();
+    let grants = &context["tools"];
     let mut calls = 0;
     for (index, step) in steps.iter().enumerate() {
         let (id, result) = validate_step(step, turns, &kinds, &mut used)
@@ -108,6 +112,23 @@ pub fn validate(p: &V, turns: &V) -> Result<bool> {
         "Все входы и шаги должны вести к последнему шагу output"
     );
     check_inputs(p, &p["example"])?;
+    let autonomous = context["autonomous"].is_object();
+    ensure!(
+        autonomous == steps.iter().any(|s| s["op"] == "agent"),
+        "Проверьте режим автономного агента"
+    );
+    if autonomous {
+        ensure!(
+            steps.len() == 1,
+            "Автономному агенту требуется ровно одна цель"
+        );
+        return Ok(true);
+    }
+    tools::validate(p, grants)?;
+    ensure!(
+        !grants.is_object() || calls == 0,
+        "Статический MCP не отправляет результаты в LLM"
+    );
     Ok(calls > 0)
 }
 fn validate_step<'a>(
@@ -129,7 +150,7 @@ fn validate_step<'a>(
         .collect::<Result<HashSet<_>>>()
         .context("sources")?;
     ensure!(
-        (1..=16).contains(&refs.len())
+        ((1..=16).contains(&refs.len()) || (op == "mcp" && refs.is_empty()))
             && refs.len() == sources.len()
             && refs.iter().all(|k| kinds.contains_key(k)),
         "sources должен содержать от 1 до 16 разных имён входов или предыдущих шагов"
@@ -143,7 +164,7 @@ fn validate_step<'a>(
         "Реплика вне выборки"
     );
     used.extend(refs.iter().copied());
-    if !matches!(op, "bundle" | "llm" | "render") {
+    if !matches!(op, "bundle" | "llm" | "render" | "mcp" | "agent") {
         let expected = if op == "pick" { "object" } else { "array" };
         let kind = kinds[text(&sources[0])?];
         ensure!(refs.len() == 1, "sources должен содержать ровно один вход");
@@ -158,6 +179,11 @@ fn validate_step<'a>(
         label(&step["field"], 240).context("field должен содержать одно имя поля")?;
     }
     let result = match op {
+        "mcp" => {
+            keys.push("tool");
+            label(&step["tool"], 100)?;
+            "unknown"
+        }
         "pick" => "unknown",
         "sum" | "count" => "number",
         "bundle" | "group_count" => "object",
@@ -175,11 +201,15 @@ fn validate_step<'a>(
             );
             "array"
         }
-        "llm" => {
+        "llm" | "agent" => {
             keys.extend(["instruction", "returns"]);
             label(&step["instruction"], 4000).context("instruction")?;
             let k = text(&step["returns"]).context("returns")?;
-            ensure!(matches!(k, "text" | "object"), "Неверный тип ответа");
+            ensure!(
+                matches!(k, "text" | "object")
+                    || (op == "agent" && matches!(k, "number" | "array" | "boolean")),
+                "Неверный тип ответа"
+            );
             k
         }
         "render" => {
@@ -255,7 +285,10 @@ pub(crate) fn validate_packet(step: &V, args: &V) -> Result<()> {
     let mut used = HashSet::new();
     validate_step(step, &step["evidence"], &kinds, &mut used)?;
     ensure!(
-        step["op"] != "llm" && used.len() == names.len(),
+        step["op"] != "llm"
+            && step["op"] != "mcp"
+            && step["op"] != "agent"
+            && used.len() == names.len(),
         "Недопустимый шаг"
     );
     Ok(())
@@ -263,6 +296,7 @@ pub(crate) fn validate_packet(step: &V, args: &V) -> Result<()> {
 pub(crate) fn perform(s: &V, args: V, model: &V, timeout: Duration) -> Result<V> {
     let op = text(&s["op"])?;
     match op {
+        "mcp" | "agent" => bail!("Нужен запуск через каталог"),
         "bundle" => return Ok(args),
         "llm" => {
             return provider::infer(

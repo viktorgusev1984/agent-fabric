@@ -4,7 +4,7 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
@@ -507,6 +507,63 @@ async function generationFixture(t: TestContext) {
   return { calls, answers, settings, cli, args, send, http };
 }
 
+test('owner audit rejects unsupported plans before storage and records complete evidence', async t => {
+  const {answers,cli} = await generationFixture(t);
+  const checks = [['purpose',1],['input.notes',1],['input.title',2],['step.summary',1],['step.report',2]]
+    .map(([target,turn])=>({target,turn,verdict:'supported',reason:''}));
+  const generate = () => cli('generate','minutes','examples/agents/meeting-session.json',
+    '--response','examples/agents/meeting-plan.json','--audit');
+  answers.push(JSON.stringify({checks:[{...checks[0],verdict:'unsupported',reason:'No evidence'}, ...checks.slice(1)]}));
+  await assert.rejects(generate(), /No evidence/);
+  assert.deepEqual(await cli('agents'),[]);
+  answers.push(JSON.stringify({checks}));
+  const {id} = await generate();
+  const doc = await cli('agents',id);
+  assert.deepEqual(doc.grounding.targets,Object.fromEntries(checks.map(c=>[c.target,c.turn])));
+});
+
+test('MCP rebinds an observed tool to new inputs with per-run consent and a pinned stdio server', async t => {
+  const {answers,settings,cli,calls} = await generationFixture(t);
+  const dir = home(t);
+  const file = (name:string, obj:unknown) => {
+    const path = join(dir,name+'.json');
+    writeFileSync(path,JSON.stringify(obj));
+    return path;
+  };
+  const tool = 'mcp__test__report_status';
+  const config = {bin:resolve(bin),args:['--home',dir,'mcp'],description:'Read status',params:{run_id:'string'},read_only:true};
+  settings.FABRIC_MCP_FILE=file('registry',{[tool]:config});
+  const session=file('session',{sessionId:'test',messages:[
+    {type:'user',message:{content:'Read report status by run_id'}},
+    {type:'assistant',message:{parts:[{functionCall:{name:'tool_call',args:{name:tool,arguments:{run_id:'recorded-value'}}}}]}}
+  ]});
+  const plan={name:'Status',purpose:'Read report status',inputs:[{name:'run_id',type:'text',description:'ID'}],
+    steps:[{id:'lookup',op:'mcp',tool,sources:['run_id'],evidence:[1]},
+      {id:'status',op:'pick',field:'status',sources:['lookup'],evidence:[1]}],output:'status',example:{run_id:'fake'}};
+  const generate = ['generate','reader',session,'--response',file('response',plan)];
+  await assert.rejects(cli(...generate));
+  await assert.rejects(cli('generate','reader',sample('session'),'--mcp'));
+  answers.push(JSON.stringify({checks:['purpose','input.run_id','step.lookup','step.status']
+    .map(target=>({target,verdict:'supported',turn:1,reason:''}))}));
+  const draft=await cli(...generate,'--mcp');
+  assert.ok(draft.tools[tool].pin);
+  assert.ok(!JSON.stringify([draft,calls]).includes(dir));
+  assert.doesNotMatch(JSON.stringify([draft,calls]),/recorded-value/);
+  const {id:run_id}=JSON.parse((await exec(bin,['--home',dir,'run','examples/empty.json'],{env:settings})).stdout);
+  const input=file('input',{run_id});
+  await assert.rejects(cli('trial',draft.id,input),/MCP/);
+  assert.equal((await cli('trial',draft.id,input,'--allow-tools')).result,'done');
+  const suite=file('suite',{cases:[{inputs:{run_id},expected:'done'}]});
+  const verified=await cli('verify',draft.id,suite,'--allow-tools');
+  await cli('publish',draft.id,'--approve',verified.approval);
+  const invoke = () => cli('invoke','reader',input,'--allow-tools');
+  assert.equal((await invoke()).result,'done');
+  file('registry',{[tool]:{...config,args:[]}});
+  await assert.rejects(invoke(), /Изменились/);
+  file('registry',{});
+  await assert.rejects(invoke(), /MCP/);
+});
+
 test('a late model response cannot supersede a newer trial', { timeout: 15000 }, async t => {
   const { answers, cli, http } = await generationFixture(t);
   const { id } = await cli('generate', 'minutes', 'examples/agents/meeting-session.json',
@@ -817,6 +874,47 @@ if (args[0]==='exec') {
 `, { mode: 0o700 });
   return { dir, profiles, save, settings, cli };
 }
+
+test('autonomous CLI bounds decisions, checks consent and rejects changed executables', t => {
+  const {dir,profiles,cli}=native(t);
+  const plan={name:'Answer',purpose:'Answer a question',inputs:[{name:'query',type:'text',description:'Question'}],
+    steps:[{id:'answer',op:'agent',sources:['query'],instruction:'Give a short answer',returns:'text',evidence:[1]}],
+    output:'answer',example:{query:'sample'}};
+  const checks=['purpose','input.query','step.answer'].map(target=>({target,verdict:'supported',turn:1,reason:''}));
+  const executable=profiles.clients.work.bin;
+  writeFileSync(executable,`#!/usr/bin/env node
+const input=require('fs').readFileSync(0,'utf8');
+if (!process.argv.includes('--safe-mode')) process.exit(1);
+const result=input.includes('Independently audit') ? {checks:${JSON.stringify(checks)}} :
+  input.includes('Convert the owner') ? ${JSON.stringify(plan)} :
+  input.includes('"query":"unknown"') ? {action:'call',tool:'mcp__other__read',arguments:{}} :
+  input.includes('"query":"stop"') ? {action:'stop',reason:'Missing fact'} :
+  input.includes('"query":"wrong"') ? {action:'finish',value:1} :
+  input.includes('"query":"loop"') || input.includes('"drafts":[]') ? {action:'draft',value:'scratch'} :
+  {action:'finish',value:'answer'};
+console.log(JSON.stringify([{type:'result',subtype:'success',is_error:false,result:JSON.stringify(result),stats:{tools:{totalCalls:0}}}]));
+`);
+  const args=['generate','answer',sample('session'),'--autonomous'];
+  assert.throws(()=>cli(...args,'--client','http'),/CLI/);
+  const {id}=cli(...args,'--send');
+  const input=join(dir,'input.json');
+  const trial=(query:string)=>{
+    writeFileSync(input,JSON.stringify({query}));
+    return cli('trial',id,input,'--send');
+  };
+  assert.throws(()=>cli('trial',id),/Подтвердите/);
+  const result=trial('fresh');
+  assert.equal(result.result,'answer');
+  assert.equal(result.usage.model_calls,2);
+  assert.deepEqual(result.actions,[{action:'draft'},{action:'finish'}]);
+  assert.doesNotMatch(JSON.stringify(result),/scratch|fresh|observations/);
+  assert.throws(()=>trial('unknown'),/вне разрешённого/);
+  assert.throws(()=>trial('stop'),/Missing fact/);
+  assert.throws(()=>trial('wrong'),/тип/);
+  assert.throws(()=>trial('loop'),/за 6 решений/);
+  writeFileSync(executable,'changed');
+  assert.throws(()=>trial('fresh'),/программа/);
+});
 
 test('native authentication is opt-in, bound to preview and keeps the safe CLI flags', t => {
   const { cli, profiles, save, settings } = native(t);

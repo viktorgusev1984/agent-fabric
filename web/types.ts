@@ -78,6 +78,9 @@ export interface AgentSummary {
 export interface Agent extends Omit<AgentSummary, 'title'> {
   history: { revision: number; id: string; created: string | null; rollback: boolean; suite: string | null }[];
   trials: { id: number; status: 'pending' | 'failed' | 'succeeded'; run: number | null; started: string }[];
+  autonomous?: {rounds:number;seconds:number};
+  tools?: Record<string,{params:Record<string,string>; description:string}>;
+  grounding?: { reviewer: Provider; targets: Record<string,number> };
   attempts?: number;
   base: number;
   runtime: Provider | null;
@@ -92,6 +95,7 @@ export interface Agent extends Omit<AgentSummary, 'title'> {
       compare?: string;
       value?: unknown;
       template?: string;
+      tool?: string;
       instruction?: string;
       op: string;
       sources: string[];
@@ -109,6 +113,7 @@ export interface DraftSource {
   fingerprint: string;
 }
 export interface Preview {
+  tools?: Agent['tools'];
   excluded?: { filtered: number; outside_range: number };
   generation: { max_attempts: number; profile: string } | null;
   fingerprint: string;
@@ -122,6 +127,7 @@ export interface Assessment {
   findings: {quote: string; reason: string}[];
 }
 export interface Trial {
+  actions?: {action:string;tool?:string}[];
   semantic?: Assessment;
   run: number;
   revision?: number;
@@ -137,6 +143,6 @@ export interface CheckReport {
   review: boolean;
   approval?: string;
   repair_error?: string;
-  cases: { passed: boolean; expected: unknown; actual: unknown; differences: unknown[]; semantic?: Assessment }[];
+  cases: { actions?:Trial['actions']; passed: boolean; expected: unknown; actual: unknown; differences: unknown[]; semantic?: Assessment }[];
   previous: Omit<CheckReport, 'previous'>[];
 }

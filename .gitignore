@@ -27,5 +27,6 @@ goal-devices.json
 goal-targets.json
 goal-deny.json
 clients.local.json
+mcp.local.json
 ticket.json
 answer.json
