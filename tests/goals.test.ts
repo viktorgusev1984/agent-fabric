@@ -743,3 +743,31 @@ test('only a fully delivered result starts a downstream agent and a return edge 
   assert.equal(cycle.skip, 'cycle');
   assert.equal(cli('goals').length, 2);
 });
+
+test('equivalent GitLab and manifest rows produce the same worksheet and formats; equal totals alone are insufficient', t => {
+  const {home, run,cli} = fixture(t);
+  const primary = source('group', 1, example('gitlab'));
+  const backup = source('backup', 2, example('s3'));
+  const g = goal(primary, backup);
+  const expected = {avg_hours:6, merged_count:3, missing_duration_count:1};
+  const first = run({...g, check:{expected}});
+  assert.equal(first.report.format, 'gitlab');
+  assert.match(first.report.rows_hash, /^[a-f0-9]{64}$/);
+  const check = {expected, rows_hash:first.report.rows_hash};
+  primary.snapshot.data.pages[0].items[0].iid = 99;
+  const changed = run({...g, check:{expected}});
+  assert.deepEqual(changed.result, expected);
+  assert.notEqual(changed.report.rows_hash, check.rows_hash);
+  const second = run({...g,check});
+  assert.equal(second.trace.find((v:any) => v.action === 'reject').reason,'rows_mismatch');
+  assert.equal(second.report.format, 's3');
+  assert.deepEqual(cli('goals',second.id).report.metrics,expected);
+  assert.equal(second.report.rows_hash,check.rows_hash);
+  assert.notEqual(first.input_hash, second.input_hash);
+  for (const entry of ['xl/worksheets/sheet1.xml','xl/sharedStrings.xml','xl/styles.xml']) {
+    const extract = (r:any) => execFileSync('unzip',['-p',join(home,r.receipts.workspace.path),entry]);
+    assert.deepEqual(extract(first),extract(second));
+  }
+  assert.deepEqual(run({...g,allowed:['group'],check},2).receipts,{});
+  run({...g, check:{...check,rows_hash:'oops'}},1);
+});

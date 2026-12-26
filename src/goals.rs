@@ -124,6 +124,11 @@ impl Goal {
         );
         ensure!(
             exact(&self.check, &["expected"])
+                || (self.agent == "weekly-report"
+                    && exact(&self.check, &["expected", "rows_hash"])
+                    && self.check["rows_hash"]
+                        .as_str()
+                        .is_some_and(|s| re!("^[a-f0-9]{64}$").is_match(s)))
                 || (exact(&self.check, &["fields"])
                     && self.check["fields"]
                         .as_object()
@@ -674,9 +679,21 @@ impl Run<'_> {
         }
         if weekly {
             self.computation("evaluate", "evaluate")?;
-            if pipeline::evaluate(&s.data, doc["exclude_bots"] == true).is_err() {
+            let Ok((rows, metrics)) = pipeline::evaluate(&s.data, doc["exclude_bots"] == true)
+            else {
                 return Ok(Some("invalid_snapshot"));
+            };
+            // Compare the ordered, filtered MR rows, independently of pagination,
+            // object order, input encoding or the XLSX archive's timestamps.
+            let rows_hash = digest(serde_json::to_vec(&rows)?);
+            if let Some(expected) = g.check.get("rows_hash")
+                && expected != &rows_hash
+            {
+                return Ok(Some("rows_mismatch"));
             }
+            self.d["report"] = json!({"source":source.id, "format":s.data["source"],
+                "period":s.period, "rows_hash":rows_hash,
+                "metrics":metrics});
         } else if plan::check_inputs(&doc["plan"], &s.data).is_err() {
             return Ok(Some("invalid_inputs"));
         }
