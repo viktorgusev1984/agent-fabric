@@ -26,6 +26,9 @@ struct Client {
     project_dir: Option<String>,
     #[serde(default)]
     teams: bool,
+    // This opt-in path is bound separately. Adding it must not change older plans.
+    #[serde(default, skip_serializing)]
+    native_project: Option<PathBuf>,
 }
 impl Client {
     fn describe(&self, id: &str) -> Result<V> {
@@ -58,6 +61,9 @@ fn registry() -> Result<Registry> {
             id != "http"
                 && re!("^[a-z][a-z0-9-]{0,47}$").is_match(id)
                 && c.bin.is_absolute()
+                && c.native_project
+                    .as_ref()
+                    .is_none_or(|p| p.is_absolute() && c.kind == "qwen-code")
                 && re!("^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$").is_match(&c.model)
                 && match c.kind.as_str() {
                     "codex" =>
@@ -98,7 +104,15 @@ pub fn clients() -> Result<V> {
         .iter()
         .map(|(id, c)| (id, c.auth_type.as_deref().unwrap_or("Ollama")))
         .collect::<BTreeMap<_, _>>();
-    Ok(json!({"default":r.default,"clients":items,"auth_modes":auth_modes}))
+    let projects = r
+        .clients
+        .iter()
+        .filter(|(_, c)| c.native_project.is_some())
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"default":r.default,"clients":items,"auth_modes":auth_modes,"native_clients":projects}),
+    )
 }
 pub fn select(id: Option<&str>) -> Result<V> {
     let r = registry()?;
@@ -110,6 +124,21 @@ pub fn select(id: Option<&str>) -> Result<V> {
         .get(id)
         .context("Неизвестный клиент")?
         .describe(id)
+}
+
+pub fn native_root(model: &V) -> Result<PathBuf> {
+    let id = text(&model["client"]).context("Выберите профиль CLI")?;
+    let mut r = registry()?;
+    let c = r.clients.remove(id).context("Неизвестный клиент")?;
+    ensure!(c.describe(id)? == *model, "Профиль клиента изменился");
+    let root = c
+        .native_project
+        .context("Настройте native_project у профиля с поддержкой проектных инструментов")?;
+    ensure!(
+        !root.is_symlink() && root.is_dir(),
+        "Проверьте каталог native_project"
+    );
+    Ok(root.join(c.project_dir.unwrap_or_else(|| ".qwen".into())))
 }
 
 fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
@@ -138,15 +167,7 @@ fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
                 "Клиент не подтвердил выбранную модель. Укажите точное имя из событий CLI"
             );
         }
-        let tokens = result["usage"]["total_tokens"].as_u64().or_else(|| {
-            result["stats"]["models"]
-                .as_object()?
-                .values()
-                .map(|m| m["tokens"]["total"].as_u64())
-                .try_fold(0u64, |sum, n| sum.checked_add(n?))
-                .filter(|n| *n > 0)
-        });
-        overview::reported(tokens, result["usage"]["cost_micros"].as_u64());
+        report_usage(result, 1);
         answer = result["result"].as_str().map(str::to_owned);
     } else {
         let mut complete = false;
@@ -177,31 +198,22 @@ fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
         .context(fail)
 }
 
+pub fn report_usage(result: &V, calls: u64) {
+    let tokens = result["usage"]["total_tokens"].as_u64().or_else(|| {
+        result["stats"]["models"]
+            .as_object()?
+            .values()
+            .map(|m| m["tokens"]["total"].as_u64())
+            .try_fold(0u64, |sum, n| sum.checked_add(n?))
+            .filter(|n| *n > 0)
+    });
+    overview::reported_batch(calls, tokens, result["usage"]["cost_micros"].as_u64());
+}
+
 pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) -> Result<String> {
     let start = std::time::Instant::now();
-    let r = registry()?;
-    let id = text(&config["client"])?;
-    let c = r.clients.get(id).context("Неизвестный клиент")?;
-    ensure!(c.describe(id)? == *config, "Профиль клиента изменился");
     let dir = tempfile::tempdir()?;
-    let mut cmd = Command::new(&c.bin);
-    cmd.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", dir.path())
-        .env("CODEX_HOME", dir.path())
-        .env("NO_COLOR", "1")
-        .current_dir(dir.path());
-    if c.auth_type.is_some() {
-        // Only a trusted, explicitly configured native profile uses the logged-in CLI.
-        // Never forward the parent environment or read credentials in Fabric.
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .context("Для авторизации CLI нужен домашний каталог")?;
-        cmd.env("HOME", home).env("NODE_USE_SYSTEM_CA", "1");
-    } else {
-        cmd.env("OPENAI_API_KEY", "local").env("NO_PROXY", "*");
-    }
+    let (mut cmd, c) = command(config, dir.path())?;
     let format = if object {
         "Return only JSON without markdown."
     } else {
@@ -264,11 +276,87 @@ pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) 
         input.stream_position()? <= 192 * 1024,
         "Запрос LLM слишком велик"
     );
+    let raw = execute(cmd, input, start, timeout.min(Duration::from_secs(120)))?;
+    answer(
+        &c.kind,
+        &raw,
+        c.auth_type.as_ref().map(|_| c.model.as_str()),
+    )
+}
+
+fn command(config: &V, dir: &Path) -> Result<(Command, Client)> {
+    let mut r = registry()?;
+    let id = text(&config["client"])?;
+    let c = r.clients.remove(id).context("Неизвестный клиент")?;
+    ensure!(c.describe(id)? == *config, "Профиль клиента изменился");
+    let mut cmd = Command::new(&c.bin);
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("CODEX_HOME", dir)
+        .env("NO_COLOR", "1")
+        .current_dir(dir);
+    if c.auth_type.is_some() {
+        // Only a trusted, explicitly configured native profile uses the logged-in CLI.
+        // Never forward the parent environment or read credentials in Fabric.
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .context("Для авторизации CLI нужен домашний каталог")?;
+        cmd.env("HOME", home).env("NODE_USE_SYSTEM_CA", "1");
+    } else {
+        cmd.env("OPENAI_API_KEY", "local").env("NO_PROXY", "*");
+    }
+
+    Ok((cmd, c))
+}
+
+pub fn project_run(
+    config: &V,
+    dir: &Path,
+    args: &[String],
+    payload: &V,
+    limit: Duration,
+) -> Result<String> {
+    let start = std::time::Instant::now();
+    let (mut cmd, c) = command(config, dir)?;
+    ensure!(
+        c.kind == "qwen-code" && c.native_project.is_some(),
+        "Нужен профиль проекта"
+    );
+    if let Some(s) = c.sandbox {
+        cmd.args(["--sandbox", &s]);
+    }
+    if let Some(auth) = c.auth_type {
+        cmd.args(["--auth-type", &auth]);
+    } else {
+        cmd.args(["--auth-type", "openai", "--openai-base-url", BASE]);
+    }
+    cmd.args([
+        "--model",
+        &c.model,
+        "--approval-mode",
+        "default",
+        "--telemetry=false",
+        "--output-format",
+        "json",
+    ])
+    .args(args);
+    let mut input = tempfile::tempfile()?;
+    writeln!(input, "{payload}")?;
+    execute(cmd, input, start, limit)
+}
+
+fn execute(
+    mut cmd: Command,
+    mut input: fs::File,
+    start: std::time::Instant,
+    limit: Duration,
+) -> Result<String> {
     input.rewind()?;
-    let mut output = tempfile::tempfile_in(dir.path())?;
+    let mut output = tempfile::tempfile()?;
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let limit = timeout.min(Duration::from_secs(120));
     ensure!(start.elapsed() < limit, "Время вызова истекло");
     let mut child = cmd
         .stdin(input)
@@ -294,11 +382,8 @@ pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) 
         std::thread::sleep(Duration::from_millis(50));
     }
     output.rewind()?;
-    answer(
-        &c.kind,
-        &read_limited(output, MAX as usize)?,
-        c.auth_type.as_ref().map(|_| c.model.as_str()),
-    )
+
+    read_limited(output, MAX as usize)
 }
 
 // Pin the actual entry point, including local launchers that have no --version.

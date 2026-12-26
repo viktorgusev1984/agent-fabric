@@ -287,6 +287,16 @@ function semanticOptions() {
   return el('semantic').checked ? {semantic: true, requirements: el('requirements').value.trim()} : {};
 }
 
+function projectSummary(cap: NonNullable<Agent['autonomous']>) {
+  if (!cap.native) return '';
+  return [
+    cap.mcp.length && 'MCP · ' + cap.mcp.join(', '),
+    cap.skills.length && 'Навыки · ' + cap.skills.join(', '),
+    cap.team && 'Проверка Teams с передачей данных · ' + cap.roles.join(', '),
+    'До ' + cap.rounds + ' ходов и ' + cap.max_tool_calls + ' вызовов инструментов за ' + cap.seconds + ' с',
+  ].filter(Boolean).join('. ');
+}
+
 function updatePermissions() {
   const runtime = current?.runtime;
   const enabled = el('semantic').checked;
@@ -304,7 +314,9 @@ function updatePermissions() {
   const extra = enabled ? ', а для смысловой проверки — всех входных полей, требований и результата' : '';
   if (current?.autonomous) {
     const cap=current.autonomous;
-    const grant = (tools ? el('target').textContent + '. Разрешаю передачу входов и результатов MCP' : 'Разрешаю передачу входов') +
+    const grant = cap.native
+      ? 'Разрешаю запуск доверенного проекта CLI и передачу входов и наблюдений' + extra + ' в ' + destination(runtime) + '. ' + projectSummary(cap)
+      : (tools ? el('target').textContent + '. Разрешаю передачу входов и результатов MCP' : 'Разрешаю передачу входов') +
       extra + ' в ' + destination(runtime) + ' · до '+cap.rounds+' решений за '+cap.seconds+' с';
     el('target').textContent = grant;
     el('verifyTarget').textContent = grant + ' на каждый пример';
@@ -441,12 +453,31 @@ el('new').onclick = () =>
     clearResult();
     current = null;
     el('inputs').value = el('turns').value = el('name').value = el('session').value = '';
+    el('native').checked = false;
+    updateMode();
     el('replies').checked = el('mcp').checked = el('autonomous').checked = el('audit').checked = false;
     el('editor').hidden = true;
     el('create').hidden = false;
     await list();
   });
-for (const id of ['name', 'turns', 'session', 'replies', 'client', 'audit', 'mcp', 'autonomous']) el(id).oninput = forgetPreview;
+for (const id of ['name', 'turns', 'session', 'replies', 'client', 'audit', 'mcp', 'autonomous', 'native', 'team']) el(id).oninput = forgetPreview;
+
+const nativeClients = new Set<string>();
+function updateMode() {
+  const selected = el('client').value;
+  const available = nativeClients.has(selected);
+  el('native').disabled = !available;
+  el('nativeHint').hidden = available;
+  if (!available) el('native').checked = false;
+  const native = el('native').checked;
+  el('teamOption').hidden = !native || !discussProfiles.get(selected)?.teams;
+  if (el('teamOption').hidden) el('team').checked = false;
+  for (const id of ['mcp', 'autonomous']) {
+    if (native) el(id).checked = false;
+    el(id).disabled = native;
+  }
+}
+el('native').onchange = el('client').onchange = updateMode;
 
 el('session').oninput = () => {
   if(selectedSession) el('turns').value = '';
@@ -472,10 +503,12 @@ el('preview').onclick = () =>
       turns: standalone ? null : el('turns').value.trim() || null,
       replies: el('replies').checked,
       mcp: el('mcp').checked,
+      native: el('native').checked,
+      team: el('team').checked,
       autonomous: el('autonomous').checked,
-      audit: el('audit').checked || el('mcp').checked || el('autonomous').checked,
+      audit: el('native').checked || el('audit').checked || el('mcp').checked || el('autonomous').checked,
     };
-    const { fingerprint, provider, generation, messages, tools, excluded, source: meta } = await api<Preview>('/preview', request);
+    const { fingerprint, provider, generation, messages, tools, autonomous, excluded, source: meta } = await api<Preview>('/preview', request);
     source = { ...request, fingerprint };
     el('context').textContent =
       'Выбраны реплики ' +
@@ -490,6 +523,7 @@ el('preview').onclick = () =>
         ? `. До ${generation.max_attempts} запросов. При исправлении модель повторно получит фрагмент, ошибку и, если возможно, предыдущий план.`
         : '. Один запрос без автоматических исправлений.')
       : 'Провайдер LLM не настроен.';
+    if (autonomous?.native) el('provider').textContent += ' При запуске CLI получит новые входы. ' + projectSummary(autonomous) + '.';
     if (request.autonomous) el('provider').textContent += ' При запуске CLI получит новые входы и результаты разрешённых чтений.';
     if (tools) el('provider').textContent += ' Разрешённые MCP · ' + Object.entries(tools).map(([name,spec])=>name+'('+Object.keys(spec.params).join(', ')+')').join(' · ')+'. Вызовов при создании не будет.';
     if (request.audit) el('provider').textContent += ' Ещё один запрос для сверки цели, входов и шагов. Неподтверждённый план не сохранится.';
@@ -514,14 +548,14 @@ el('import').onclick = () =>
 el('reset').onclick = sample;
 el('inputs').oninput = () => {clearResult();el('inputForm').replaceChildren();};
 function actions(trace: Trial['actions']) {
-  const labels:Record<string,string>={finish:'Готово',draft:'Черновик',call:'Чтение'};
+  const labels:Record<string,string>={failed:'Вызов не выполнен',finish:'Готово',draft:'Черновик',call:'Чтение'};
   return trace?.map((row,i)=> (i+1)+'. '+(row.tool || labels[row.action] || row.action)).join(' → ') || '';
 }
 el('run').onclick = () =>
   action(async () => {
     const send = el('allow').checked;
     clearResult();
-    const args = { inputs: JSON.parse(el('inputs').value), send, allow_tools:send && !!current?.tools, ...semanticOptions() };
+    const args = { inputs: JSON.parse(el('inputs').value), send, allow_tools:send && !!(current?.tools || current?.autonomous?.native), ...semanticOptions() };
     if (!args.inputs || Array.isArray(args.inputs) || typeof args.inputs !== 'object') {
       throw new Error('Укажите входные данные в формате объекта JSON');
     }
@@ -652,7 +686,7 @@ el('verify').onclick = () => action(async () => {
   if (current.tools && !el('verifyAllow').checked) throw new Error('Подтвердите вызовы MCP для проверок.');
   const send = !!repairs || !!current.runtime;
   el('verifyAllow').checked = el('repairAllow').checked = false;
-  const options = JSON.stringify({repairs, send, allow_tools:!!current.tools, ...semanticOptions()});
+  const options = JSON.stringify({repairs, send, allow_tools:!!(current.tools || current.autonomous?.native), ...semanticOptions()});
   const report = await api<CheckReport>('/' + current.id + '/verify',
     '{"suite":' + suite + ',' + options.slice(1));
   if (report.id !== current.id) {
@@ -1180,6 +1214,7 @@ el('prefer').onclick=()=>action(async()=>{
   if(!profile)throw Error('Выберите профиль');
   localStorage.setItem('fabric.profile',JSON.stringify(profile));
   el('client').value=el('mapClient').value=id;
+  updateMode();
   forgetPreview();
   return 'Профиль сохранён для новых агентов. Действующие версии сохранили свои привязки.';
 });
@@ -1201,20 +1236,23 @@ function renderFile(){
   }
 }
 el('profileKind').onchange=()=>{
-  for(const field of ['profileAuth','profileDir','profileTeams','profileSandbox'])
+  for(const field of ['profileAuth','profileDir','profileProject','profileTeams','profileSandbox'])
     el(field).disabled=el('profileKind').value==='codex';
 };
 el('profileAdd').onclick=()=>action(async()=>{
   const name=el('profileName').value.trim(), kind=el('profileKind').value;
   const model=el('profileModel').value.trim(), bin=el('profileBin').value.trim();
   const auth=el('profileAuth').value.trim(), project=el('profileDir').value.trim();
+  const nativeProject=el('profileProject').value.trim();
+  if(kind==='qwen-code' && nativeProject && !nativeProject.startsWith('/'))
+    throw Error('Укажите абсолютный путь к доверенному проекту.');
   const slug=/^[a-z][a-z0-9-]{0,47}$/;
   if(!slug.test(name)||name==='http'||!bin.startsWith('/')||!(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/).test(model))
     throw Error('Укажите имя латиницей, абсолютный путь и модель.');
   if(kind==='qwen-code' && ((auth&&!slug.test(auth)) || (project&&!/^\.[a-z][a-z0-9-]{0,47}$/.test(project))))
     throw Error('Проверьте название способа входа и каталог проекта.');
   profileFile.set(name,{kind,model,bin,...(kind==='qwen-code'?{
-    auth_type:auth||undefined,project_dir:project||undefined,
+    auth_type:auth||undefined,project_dir:project||undefined,native_project:nativeProject||undefined,
     teams:el('profileTeams').checked,sandbox:el('profileSandbox').checked?'bash':undefined
   }:{})});
   const previous=el('fileDefault').value;
@@ -1235,7 +1273,8 @@ el('downloadProfiles').onclick=()=>action(async()=>{
 
 action(async () => {
   await list();
-  const profiles = await api<{ default: string; clients: Provider[]; auth_modes: Record<string,string> }>('/clients');
+  const profiles = await api<{ default: string; clients: Provider[]; auth_modes: Record<string,string>; native_clients: string[] }>('/clients');
+  for (const id of profiles.native_clients) nativeClients.add(id);
   for (const profile of profiles.clients) {
     const option = document.createElement('option');
     option.value = profile.client!;
@@ -1278,4 +1317,5 @@ action(async () => {
     el('benchRight').value=profiles.clients.find(p=>p.client!==chosen)?.client??'';
     profileInfo();
   }
+  updateMode();
 });

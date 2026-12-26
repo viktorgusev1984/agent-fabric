@@ -217,6 +217,12 @@ enum Command {
         /// Разрешить выбранному CLI определять действия при запуске. Включает сверку
         #[arg(long)]
         autonomous: bool,
+        /// Передать исполнение доверенному проекту CLI с его MCP и навыками
+        #[arg(long,conflicts_with_all=["mcp","autonomous"])]
+        native: bool,
+        /// Запросить независимую проверку через Agent Teams
+        #[arg(long, requires = "native")]
+        team: bool,
         /// Отправить запрос с указанным в предпросмотре лимитом попыток
         #[arg(long, conflicts_with = "response")]
         send: bool,
@@ -358,10 +364,30 @@ fn submit(f: &Factory, p: V, opts: Options, v: i64) -> Result<String> {
         Some(v),
     )
 }
+// Concurrent first launches may race when SQLite switches to WAL. Retry
+// only initialization on SQLITE_BUSY, before dispatching any user command.
+fn open_factory(home: PathBuf) -> Result<Factory> {
+    let start = std::time::Instant::now();
+    for delay in [10, 25, 50, 100, 200] {
+        match Factory::open(home.clone()) {
+            Err(e)
+                if start.elapsed() < Duration::from_secs(1)
+                    && e.downcast_ref::<rusqlite::Error>()
+                        .and_then(|e| e.sqlite_error_code())
+                        == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    Factory::open(home)
+}
+
 pub fn run() -> Result<i32> {
     use Command::*;
     let cli = Cli::parse();
-    let f = Factory::open(cli.home)?;
+    let f = open_factory(cli.home)?;
     let version = || engine::active(&f.db()?);
     let catalog = |action: &str, id: &str, b: V| catalog::handle(&f, action, id, &b);
     let mut code = 0;
@@ -526,11 +552,13 @@ pub fn run() -> Result<i32> {
             audit,
             mcp,
             autonomous,
+            native,
+            team,
             client,
             send,
             response,
         } => {
-            let mut body = json!({"autonomous":autonomous,"mcp":mcp,"audit":audit,"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
+            let mut body = json!({"native":native,"team":team,"autonomous":autonomous,"mcp":mcp,"audit":audit,"name":name,"session":session::generation_input(session,include_replies)?,"turns":turns,"replies":include_replies,"send":send,"response":response.map(read).transpose()?});
             if let Some(id) = client {
                 body["client"] = id.into()
             }

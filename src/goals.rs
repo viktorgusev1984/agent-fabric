@@ -536,14 +536,14 @@ impl Run<'_> {
             {
                 return Err(self.fail("no_allowed_action", "Нет разрешения на выбранный источник"));
             }
-            if self.d["input_hash"].is_null() {
-                if let Some(reason) = self.acquire(source, &doc)? {
-                    self.event(json!({"action":"reject","reason":reason}));
-                    self.d["selected"] = V::Null;
-                    self.d["reserved"] = V::Null;
-                    save(self.db, &self.d)?;
-                    continue;
-                }
+            if self.d["input_hash"].is_null()
+                && let Some(reason) = self.acquire(source, &doc)?
+            {
+                self.event(json!({"action":"reject","reason":reason}));
+                self.d["selected"] = V::Null;
+                self.d["reserved"] = V::Null;
+                save(self.db, &self.d)?;
+                continue;
             }
             let data = self.input()?;
             let (result, artifact) = if weekly {

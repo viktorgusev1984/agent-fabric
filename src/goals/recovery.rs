@@ -505,14 +505,13 @@ pub fn recover(f: &Factory, id: &str, send: bool, target: Option<&str>) -> Resul
         return Ok(d);
     }
     tx.commit()?;
-    if let Some(t) = target {
-        if send
+    if let Some(t) = target
+        && (send
             || d["code"] != "delivery_unconfirmed"
             || !d["receipts"][t].is_null()
-            || d["effects"][t].is_null()
-        {
-            return Err(conflict("Нет такой неподтверждённой доставки"));
-        }
+            || d["effects"][t].is_null())
+    {
+        return Err(conflict("Нет такой неподтверждённой доставки"));
     }
     if d["code"] == "delivery_unconfirmed" {
         // Persist the selected scope through a crash while recovering.

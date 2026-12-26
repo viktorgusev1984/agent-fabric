@@ -80,6 +80,7 @@ mod history;
 mod lab;
 mod learning;
 mod mcp;
+mod native;
 mod overview;
 mod package;
 mod patterns;
