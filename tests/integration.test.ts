@@ -630,6 +630,23 @@ test('manual proposals reject ambiguous outputs, invalid evidence and unused ste
   assert.throws(() => submit(keys), /финального шага/);
 });
 
+test('copied example values are rejected before storage and omitted from correction prompts',async t=>{
+  const {calls,answers,send,settings,cli}=await generationFixture(t);
+  const copy=JSON.parse(read(sample('plan')));
+  copy.example.tickets[0].team='Бери на вход массив tickets';
+  settings.FABRIC_GENERATION_REPAIRS='0';
+  answers.push(JSON.stringify(copy));
+  await assert.rejects(send(),/синтетический пример/);
+  assert.deepEqual(await cli('agents'),[]);
+  settings.FABRIC_GENERATION_REPAIRS='1';
+  answers.push(JSON.stringify(copy),read(sample('plan')));
+  const draft=await send();
+  assert.equal(draft.attempts,2);
+  assert.equal(draft.plan.example.tickets[0].team,'Alpha');
+  assert.deepEqual(calls[2].messages.map(m=>m.role),['system','user','user']);
+  assert.match(calls[2].messages.at(-1).content,/синтетический пример/);
+});
+
 test('malformed JSON can be regenerated without echoing unparsed content', async (t) => {
   const { calls, answers, send } = await generationFixture(t);
   answers.push('{"name":"bad-value","name":"duplicate"}', read(sample('plan')));

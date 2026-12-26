@@ -113,6 +113,20 @@ fn correction(preview: &V, previous: Option<&V>, error: &anyhow::Error, attempt:
     Ok(V::Array(messages))
 }
 
+// Match complete example values against the reviewed text, including nested
+// rows. Ignore short literals such as categories shared with a filter.
+fn copied_example(value: &V, sources: &[&str]) -> bool {
+    match value {
+        V::String(s) => {
+            let sample = s.trim();
+            sample.chars().nth(15).is_some() && sources.iter().any(|text| text.contains(sample))
+        }
+        V::Array(items) => items.iter().any(|v| copied_example(v, sources)),
+        V::Object(fields) => fields.values().any(|v| copied_example(v, sources)),
+        _ => false,
+    }
+}
+
 pub fn generate(preview: &V) -> Result<(V, bool, u64)> {
     let policy = &preview["generation"];
     let limit = policy["max_attempts"]
@@ -120,6 +134,19 @@ pub fn generate(preview: &V) -> Result<(V, bool, u64)> {
         .context("Настройте провайдера LLM")?;
     let turns = &preview["source"]["turns"];
     let mut messages = preview["messages"].clone();
+    let selection = parse(text(&messages[1]["content"])?)?;
+    let sources: Vec<_> = list(&selection)?
+        .iter()
+        .flat_map(|row| {
+            row["owner"].as_str().into_iter().chain(
+                row["assistant"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(V::as_str),
+            )
+        })
+        .collect();
     for attempt in 1..=limit {
         progress::emit("generate", &format!("{attempt}/{limit}"));
         let content = provider::request(
@@ -150,6 +177,12 @@ pub fn generate(preview: &V) -> Result<(V, bool, u64)> {
             provider::check(&V::String(content))?;
         }
         let (previous, error) = match parsed {
+            Ok(plan) if copied_example(&plan["example"], &sources) => (
+                None,
+                anyhow!(
+                    "В example скопирован текст из диалога. Придумайте новый синтетический пример."
+                ),
+            ),
             Ok(plan) => match compile(plan.clone())
                 .and_then(|fixed| validate(&fixed, turns).map(|calls| (fixed, calls)))
             {

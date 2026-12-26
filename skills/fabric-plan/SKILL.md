@@ -19,6 +19,7 @@ output. For one result, output is the last step id (a string). For an object wit
 multiple fields, name each result step after the exact requested key and set output
 to an array of 2-15 distinct step ids. Fabric will append a bundle step.
 Use at most 16 steps including the bundle. Include a small nonempty SYNTHETIC example matching all inputs.
+Invent fresh example values on a different topic. Never reuse a quoted input from the conversation.
 Prefer deterministic operations. Only these capabilities are available:
 pick reads one literal field from an object. pluck lists that field across array rows.
 filter compares a row field with a literal using eq/ne or numeric gt/ge/lt/le.
