@@ -59,7 +59,7 @@
         <div><button class="primary" id="build">Собрать фабрику</button></div>
       </form>
       <section id="diagram" class="card" hidden>
-        <div class="row"><h2 class="fill" id="title"></h2><strong id="state"></strong></div>
+        <div class="row"><h2 class="fill" id="title"></h2><strong id="state" role="status" aria-live="polite"></strong></div>
         <p id="repo"></p><div id="flow" class="flow" aria-label="Схема фабрики"></div>
         <div class="loop" id="loop">↶ Возврат на доработку</div>
         <details><summary>Обязанности специалистов</summary><div id="briefs"></div></details>
