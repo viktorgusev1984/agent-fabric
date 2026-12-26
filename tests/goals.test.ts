@@ -906,10 +906,66 @@ test('shadow rule holds out later independent examples, reports errors and never
   assert.equal(r.holdout,2);
   assert.equal(r.potential_questions_saved,2);
   assert.deepEqual(r.errors,[]);
-  assert.equal(cli('goals',ids[3]).suggestions,undefined);
+  assert.equal(cli('goals',ids[3]).suggestions,null);
   const p=cli('shadow-rule',ids[3],'--propose').proposal;
   assert.equal(p.status,'proposed');
   const bad=observe(5,'a');
   assert.deepEqual(cli('shadow-rule',bad).errors,[bad]);
   assert.equal(spawnSync(bin,[...args,'shadow-rule',bad,'--propose'],{env}).status,1);
+});
+
+test('isolated experiments pin the previous suite, client and extensions and reject regressions',t=>{
+  const {home,args,id,store,cli}=publishedTickets(t);
+  const registry=join(home,'registry.json'),client=join(home,'client');
+  const profile={kind:'codex',bin:client,model:'local'};
+  writeFileSync(client,'client-v1');
+  writeFileSync(registry,JSON.stringify({default:'local',clients:{local:profile}}));
+  const run=(status:number,...opts:string[])=>{
+    const result=spawnSync(bin,[...args,...opts],{encoding:'utf8',env:{...env,FABRIC_CLIENTS_FILE:registry}});
+    assert.equal(result.status,status,result.stderr+result.stdout);
+    return status===1 ? null: JSON.parse(result.stdout);
+  };
+  const draft=(value:string)=>{
+    const plan=example('agents/tickets-plan');
+    plan.steps[0].value=value;
+    return cli('generate','urgent','examples/agents/tickets-session.json','--response',store(plan)).id;
+  };
+  const suite='examples/agents/tickets-checks.json';
+  const options=['--client','local','--mode','agent'];
+  const bad=draft('low');
+  const rejected=run(2,'experiment',bad,suite,...options);
+  assert.equal(rejected.candidate.errors.length,2);
+  assert.equal(rejected.control.errors.length,0);
+  assert.equal(cli('agents',id).active,true);
+  const easier=example('agents/tickets-checks');
+  easier.cases=[{inputs:{tickets:[]},expected:{by_team:{},total:0}}];
+  const proof=cli('verify',bad,store(easier));
+  run(1,'publish',bad,'--approve',proof.approval);
+  const next=draft('high');
+  run(1,'experiment',next,store(easier),...options);
+  run(1,'experiment',next,suite,...options,'--steps','15');
+  const report=run(0,'experiment',next,suite,...options,'--challenge',store(easier));
+  assert.equal(report.cases,3);
+  assert.equal(report.candidate.steps,12);
+  assert.equal(cli('agents',next).trials.length,0);
+  assert.doesNotMatch(JSON.stringify(report),/North|South|West|Alpha/);
+  const restore=(status:number,folder:string)=>run(status,'extension',report.id,'--out',join(home,folder));
+  assert.equal(restore(0,'control').id,id);
+  const orig=cli('verify',next,suite);
+  run(1,'publish',next,'--approve',orig.approval);
+  const all=example('agents/tickets-checks');
+  all.cases.push(...easier.cases);
+  const publish=['publish',next,'--approve',cli('verify',next,store(all)).approval];
+  writeFileSync(client,'client-v2');
+  run(1,...publish);
+  restore(1,'changed');
+  assert.equal(existsSync(join(home,'changed')),false);
+  writeFileSync(client,'client-v1');
+  run(0,...publish);
+  assert.equal(restore(0,'candidate').id,next);
+  for(const [path,digest] of Object.entries(report.candidate.files)){
+    assert.equal(sha(readFileSync(join(home,'candidate',path))),digest);
+  }
+  restore(1,'candidate');
+  assert.equal(readFileSync(client,'utf8'),'client-v1');
 });

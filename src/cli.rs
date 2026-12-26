@@ -20,6 +20,29 @@ struct Options {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Сравнить черновик с активной версией без публикации и доставки
+    Experiment {
+        candidate: String,
+        suite: PathBuf,
+        #[arg(long)]
+        challenge: Option<PathBuf>,
+        #[arg(long)]
+        client: String,
+        #[arg(long, default_value="skill", value_parser=["skill","agent","team"])]
+        mode: String,
+        #[arg(long, default_value_t = 320)]
+        steps: usize,
+        #[arg(long, default_value_t = 0)]
+        model_calls: usize,
+        #[arg(long)]
+        send: bool,
+    },
+    /// Вывести манифест или воспроизвести проект активной версии
+    Extension {
+        id: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Сравнить новое правило с отложенными решениями владельца
     ShadowRule {
         id: String,
@@ -316,6 +339,36 @@ pub fn run() -> Result<i32> {
         Ok(r)
     };
     let result = match cli.command {
+        Experiment {
+            candidate,
+            suite,
+            challenge,
+            client,
+            mode,
+            steps,
+            model_calls,
+            send,
+        } => {
+            let opts = lab::Options {
+                client,
+                mode,
+                steps,
+                model_calls,
+                send,
+            };
+            let report = lab::experiment(
+                &f,
+                &candidate,
+                input(suite)?,
+                challenge.map(input).transpose()?,
+                opts,
+            )?;
+            if report["eligible"] != true {
+                code = 2
+            }
+            report
+        }
+        Extension { id, out } => lab::extension(&f, &id, out)?,
         ShadowRule { id, propose } => goals::experience::shadow(&f, &id, propose)?,
         FactoryId => {
             json!({"id":exchange::identity(&f.db()?)?,"transfers":exchange::peers(&f.db()?)?})

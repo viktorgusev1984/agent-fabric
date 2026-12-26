@@ -81,3 +81,8 @@ CREATE TABLE IF NOT EXISTS package_transfers(
   package_hash TEXT NOT NULL, created TEXT NOT NULL,
   PRIMARY KEY(direction,peer,plan_id,package_hash)
 );
+
+CREATE TABLE IF NOT EXISTS experiments (
+  id TEXT PRIMARY KEY, candidate TEXT NOT NULL, manifest BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS candidate_history ON experiments(candidate);

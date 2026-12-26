@@ -9,6 +9,10 @@ const ROLE: &str = "Check the assigned contract or consistency question against 
 
 pub fn export(doc: &V, client: &str, out: &Path, mode: &str) -> Result<V> {
     ensure!(doc["active"] == true, "Экспортируйте активную версию");
+    stage(doc, client, out, mode)
+}
+
+pub(crate) fn stage(doc: &V, client: &str, out: &Path, mode: &str) -> Result<V> {
     let (project, codex, teams) = harness::project(client)?;
     ensure!(
         mode != "team" || teams,

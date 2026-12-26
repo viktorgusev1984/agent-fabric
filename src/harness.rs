@@ -287,6 +287,21 @@ pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) 
     )
 }
 
+// Pin the actual entry point, including local launchers that have no --version.
+pub fn installation(id: &str) -> Result<V> {
+    use sha2::{Digest, Sha256};
+    let r = registry()?;
+    let c = r.clients.get(id).context("Нужен профиль CLI")?;
+    let mut file = fs::File::open(&c.bin)?;
+    ensure!(file.metadata()?.is_file(), "Нет файла клиента");
+    let mut sha = Sha256::new();
+    std::io::copy(&mut file, &mut sha)?;
+    Ok(
+        json!({"profile":c.describe(id)?,"entry_sha256":format!("{:x}",sha.finalize()),
+        "project_dir":project(id)?.0, "sandbox":c.sandbox}),
+    )
+}
+
 pub fn project(id: &str) -> Result<(String, bool, bool)> {
     let mut r = registry()?;
     let c = r

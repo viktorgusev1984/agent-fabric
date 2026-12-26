@@ -178,7 +178,7 @@ fn check_model(d: &V) -> Result<()> {
     }
     Ok(())
 }
-fn ready(d: &V, b: &V) -> Result<()> {
+pub(crate) fn ready(d: &V, b: &V) -> Result<()> {
     let calls = plan::validate(&d["plan"], &d["source"]["turns"])?;
     ensure!(
         !calls || (b["send"] == true && !d["runtime"].is_null()),
@@ -432,6 +432,9 @@ fn activate(db: &Connection, id: &str, b: &V, rollback: bool) -> Result<V> {
         return Err(conflict("Черновик устарел"));
     }
     if active != id {
+        if !rollback {
+            lab::admit(&tx, id, &checked)?;
+        }
         check_model(&doc)?;
         rev += 1;
         tx.execute("INSERT INTO agent_activations(name,revision,plan_id,attempt,created,rollback) VALUES(?,?,?,?,?,?)",
