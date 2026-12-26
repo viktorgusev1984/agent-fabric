@@ -179,6 +179,8 @@ function clearResult() {
 async function list() {
   const versions = await api<AgentSummary[]>();
   el('versions').replaceChildren();
+  const active = versions.filter(v => v.active).length;
+  el('versionsCount').textContent = 'Активных ' + active + ' из ' + versions.length;
   if (!versions.length) el('versions').textContent = 'Здесь появится первый проверенный план.';
   for (const v of versions) {
     const button = document.createElement('button');
