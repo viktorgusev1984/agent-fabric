@@ -70,6 +70,13 @@ pub fn measure(d: &mut V, start: std::time::Instant, before: Option<(i64, i64)>)
     stats["scope"] = json!("executor_process");
 }
 
+pub fn read_usage(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<V> {
+    let doc: Option<String> = row.get(column)?;
+    Ok(doc
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(V::Null))
+}
+
 fn version(db: &Connection, name: &str, id: V) -> Result<V> {
     let weekly = name == "weekly-report";
     let mut v = json!({"agent":name,"version":id});
@@ -93,20 +100,26 @@ fn version(db: &Connection, name: &str, id: V) -> Result<V> {
         v["active"] = json!(catalog::head(db, name)?.1 == key);
         v["description"] = p["plan"]["purpose"].clone();
         v["schema"] = p["plan"]["inputs"].clone();
+        v["turns"] = p["source"]["turns"].clone();
         v["output"] = p["plan"]["output"].clone();
         v["limitations"] =
             json!({"model_required":!p["runtime"].is_null(),"max_steps":16,"max_model_calls":4});
         v["steps"] = json!(
             list(&p["plan"]["steps"])?
                 .iter()
-                .map(|s| fields(s, &["id", "op", "sources", "field", "compare", "returns"]))
+                .map(|s| fields(
+                    s,
+                    &[
+                        "id", "op", "sources", "field", "compare", "returns", "evidence"
+                    ]
+                ))
                 .collect::<Vec<_>>()
         );
-        let mut stmt=db.prepare("SELECT t.status,c.suite_hash,c.case_count,c.failures,r.elapsed_ms,c.report_hash
+        let mut stmt=db.prepare("SELECT t.status,c.suite_hash,c.case_count,c.failures,COALESCE(r.elapsed_ms,json_extract(u.doc,'$.active_us')/1000),c.report_hash,u.doc
           FROM agent_trials t JOIN agent_checks c ON c.attempt=t.id LEFT JOIN agent_runs r ON r.id=t.run_id
-          WHERE t.plan_id=? ORDER BY t.id DESC")?;
+          LEFT JOIN agent_usage u ON u.attempt=t.id WHERE t.plan_id=? ORDER BY t.id DESC")?;
         v["tests"]=json!(stmt.query_map([key],|r|Ok(json!({"status":r.get::<_,String>(0)?,"suite":r.get::<_,String>(1)?,
-            "cases":r.get::<_,i64>(2)?,"failures":r.get::<_,i64>(3)?,"elapsed_ms":r.get::<_,Option<i64>>(4)?,"report":r.get::<_,String>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
+            "cases":r.get::<_,i64>(2)?,"failures":r.get::<_,i64>(3)?,"elapsed_ms":r.get::<_,Option<i64>>(4)?,"report":r.get::<_,String>(5)?,"usage":read_usage(r,6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
     }
     Ok(v)
 }

@@ -614,6 +614,7 @@ fn legacy_trial_needs_independent_checks_and_interruptions_revoke_them() -> Resu
     let first = catalog::handle(&f, "trial", id, &V::Null)?;
 
     // Reopen a temporary database with only the pre-upgrade run history.
+    f.db()?.execute("DROP TABLE agent_usage", [])?;
     f.db()?.execute("DROP TABLE agent_trials", [])?;
     let f = Factory::open(dir.path().into())?;
     let plan = catalog::handle(&f, "show", id, &V::Null)?;
