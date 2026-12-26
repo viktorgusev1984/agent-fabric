@@ -116,7 +116,13 @@ export interface Preview {
   messages: { content: string }[];
   source: { turns: number[]; skipped: number[] };
 }
+export interface Assessment {
+  verdict: 'supported' | 'unsupported' | 'uncertain' | 'unavailable' | 'invalid';
+  omitted?: number;
+  findings: {quote: string; reason: string}[];
+}
 export interface Trial {
+  semantic?: Assessment;
   run: number;
   revision?: number;
   elapsed_ms: number;
@@ -131,6 +137,6 @@ export interface CheckReport {
   review: boolean;
   approval?: string;
   repair_error?: string;
-  cases: { passed: boolean; expected: unknown; actual: unknown; differences: unknown[] }[];
+  cases: { passed: boolean; expected: unknown; actual: unknown; differences: unknown[]; semantic?: Assessment }[];
   previous: Omit<CheckReport, 'previous'>[];
 }

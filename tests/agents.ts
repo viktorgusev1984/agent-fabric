@@ -82,6 +82,44 @@ async function click(id) {
     assert.deepEqual(JSON.parse(dom.selection.textContent).map(row=>row.turn), [1,2]);
     return;
   }
+  if (process.argv[3] === 'semantic') {
+    dom.session.files = [new Blob([fs.readFileSync(import.meta.dirname + '/../examples/agents/meeting-session.json')])];
+    await click('preview');
+    await click('send');
+    assert.equal(dom.semantic.checked, false);
+    dom.allow.checked = true;
+    dom.semantic.checked = true;
+    dom.semantic.onchange();
+    assert.equal(dom.allow.checked, false);
+    assert.match(dom.target.textContent, /всех входных полей/);
+    dom.allow.checked = true;
+    await click('run');
+    assert.match(dom.assessment.children[0].children[1].textContent, /до пятницы/);
+    dom.suite.value = JSON.stringify({cases:[{
+      inputs:{title:'Итоги',notes:'Обсудили макет'},
+      text:{all:['макет'],any:['Обсудили','локальная проверка'],review:false}
+    }]});
+    dom.suite.oninput();
+    dom.verifyAllow.checked = true;
+    await dom.verify.onclick();
+    assert.match(dom.status.textContent, /Выпуск заблокирован/);
+    assert.equal(dom.publish.hidden, true);
+    assert.match(dom.comparisons.children[0].children[1].children[1].children[2].textContent, /Срок/);
+    dom.verifyAllow.checked = true;
+    dom.requirements.value = 'Срок до пятницы согласован';
+    dom.requirements.oninput();
+    assert.equal(dom.verifyAllow.checked, false);
+    dom.verifyAllow.checked = true;
+    await click('verify');
+    assert.equal(dom.manual.hidden, false);
+    assert.equal(dom.publish.hidden, false);
+    dom.reviewed.checked = true;
+    dom.requirements.value = '';
+    dom.requirements.oninput();
+    assert.equal(dom.publish.hidden, true);
+    assert.equal(dom.reviewed.checked, false);
+    return;
+  }
   if (process.argv[3] === 'lifecycle') {
     dom.session.files = [new Blob([fs.readFileSync(import.meta.dirname + '/../examples/agents/meeting-session.json')])];
     await click('preview');
