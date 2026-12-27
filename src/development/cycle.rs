@@ -15,19 +15,20 @@ pub fn ask(model: &V, rule: &str, data: &V) -> Result<V> {
     Ok(v)
 }
 impl Job {
+    fn appointment(&mut self, message: &str) {
+        self.log("lead", message);
+        self.history.last_mut().unwrap()["parts"] = json!(self.adaptation.parts);
+    }
     pub(super) fn setback(&mut self) -> bool {
         self.adaptation.setbacks += 1;
         let hired = self.adaptation.parts.is_empty()
             && self.adaptation.setbacks >= 2
             && self.adaptation.plan(&self.files, false);
         if hired {
-            self.log(
-                "lead",
-                &format!(
-                    "После повторных затруднений подключил помощь. Назначений — {}.",
-                    self.adaptation.parts.len()
-                ),
-            );
+            self.appointment(&format!(
+                "После повторных затруднений подключил помощь. Назначений — {}.",
+                self.adaptation.parts.len()
+            ));
         }
         hired
     }
@@ -143,13 +144,10 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
                 None
             };
             if let Some(reason) = reason {
-                j.log(
-                    "lead",
-                    &format!(
-                        "Назначил разработчиков по частям ({reason}). Количество частей — {}.",
-                        j.adaptation.parts.len()
-                    ),
-                );
+                j.appointment(&format!(
+                    "Назначил разработчиков по частям ({reason}). Количество частей — {}.",
+                    j.adaptation.parts.len()
+                ));
             }
             j.feedback.clear();
             j.files = paths;
@@ -229,10 +227,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
                     w.read(&combined)?;
                     j.files = combined;
                     j.adaptation.plan(&j.files, true);
-                    j.log(
-                        "lead",
-                        "Разделил работу из-за повторных переключений между файлами.",
-                    );
+                    j.appointment("Разделил работу из-за повторных переключений между файлами.");
                 } else {
                     j.files = paths;
                     j.log(&role, "Уточнил набор файлов.");
