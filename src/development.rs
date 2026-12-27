@@ -355,12 +355,34 @@ fn message(b: &V) -> Result<String> {
     ensure!(!s.is_empty() && s.len() <= 16384, "Нужен текст до 16 КиБ");
     Ok(s.into())
 }
+fn require_free_project(db: &Connection, p: &Policy) -> Result<()> {
+    if projects::owner(db, p)?.is_some() {
+        return Err(conflict(
+            "У проекта уже есть фабрика. Поставьте ей новую задачу",
+        ));
+    }
+    Ok(())
+}
+
+fn insert_team(db: &Connection, t: &Team, p: &Policy) -> Result<()> {
+    // Повторная проверка под блокировкой записи после обращения к модели.
+    let tx = engine::transaction(db)?;
+    require_free_project(&tx, p)?;
+    tx.execute(
+        "INSERT INTO dev_teams VALUES(?,?)",
+        params![t.id, serde_json::to_vec(t)?],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn create(f: &Factory, b: &V) -> Result<V> {
     let p = policy()?;
     let prompt = message(b)?;
     let model = harness::select(b.get("client").map(text).transpose()?)?;
     ensure!(!model.is_null(), "Выберите профиль модели");
     let db = f.db()?;
+    require_free_project(&db, &p)?;
     let mut source = V::Null;
     if let Some(id) = b.get("agent") {
         let doc = catalog::load(&db, text(id)?)?;
@@ -390,35 +412,31 @@ fn create(f: &Factory, b: &V) -> Result<V> {
     ensure!(!title.is_empty() && title.len() < 512, "Проверьте название");
     let t = Team {
         id: uuid::Uuid::new_v4().simple().to_string(),
-        repository: p.repository,
-        base: p.base,
+        repository: p.repository.clone(),
+        base: p.base.clone(),
         model,
         prompt,
         source,
         title: title.into(),
         roles,
     };
-    db.execute(
-        "INSERT INTO dev_teams VALUES(?,?)",
-        params![t.id, serde_json::to_vec(&t)?],
-    )?;
+    insert_team(&db, &t, &p)?;
     let mut result = json!(t);
     result.as_object_mut().unwrap().remove("prompt");
     Ok(result)
 }
-fn clone_team(db: &Connection, id: &str) -> Result<Team> {
+fn clone_team(db: &Connection, id: &str, p: &Policy) -> Result<Team> {
     let mut t = team(db, id)?;
+    t.repository.clone_from(&p.repository);
+    t.base.clone_from(&p.base);
     t.id = uuid::Uuid::new_v4().simple().to_string();
     t.title = format!("{} · копия {}", t.title, &t.id[..8]);
-    db.execute(
-        "INSERT INTO dev_teams VALUES(?,?)",
-        params![t.id, serde_json::to_vec(&t)?],
-    )?;
+    insert_team(db, &t, p)?;
     Ok(t)
 }
 fn clone(f: &Factory, b: &V) -> Result<V> {
     let db = f.db()?;
-    let t = clone_team(&db, text(&b["team"])?)?;
+    let t = clone_team(&db, text(&b["team"])?, &policy()?)?;
     let mut result = json!(t);
     result.as_object_mut().unwrap().remove("prompt");
     Ok(result)
@@ -535,6 +553,9 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
         let registry = projects::registry()?;
         let choice = b.get("project").map(text).transpose()?;
         let (project, p) = projects::select(&t, registry.as_ref(), choice, policy)?;
+        if registry.is_none() && projects::owner(&tx, &p)?.as_ref() != Some(&t.id) {
+            return Err(conflict("Выберите основную фабрику проекта"));
+        }
         let mut j = Job::pinned(f, &t, &p, project, message(b)?)?;
         learning::pin(f, &tx, &mut j)?;
         if let Some(category) = b["category"].as_str() {
@@ -795,7 +816,7 @@ pub fn tools() -> V {
         ),
         (
             "clone",
-            "Clone a development factory: create a new independent team with the same roles, model, repository, base and specialization, without history or jobs. Does not call the model or publish.",
+            "Copy roles, model and specialization to a different configured project with no factory. No history or jobs are copied. Does not call the model or publish.",
             "team",
             "",
         ),
@@ -807,7 +828,7 @@ pub fn tools() -> V {
         ),
         (
             "start",
-            "Start autonomous implementation of explicit owner requirements including GitHub PR and merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
+            "Start a separate job, even when other jobs in this project are open. Implement explicit owner requirements including GitHub PR and merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
             "project category",
         ),
@@ -933,11 +954,22 @@ mod tests {
             params![source.id, serde_json::to_vec(&source).unwrap()],
         )
         .unwrap();
-        let copy = clone_team(&db, "source").unwrap();
+        let mut p = Policy {
+            repository: "Owner/Repo.git".into(),
+            base: "main".into(),
+            paths: vec!["src/".into()],
+            check: vec!["/bin/true".into()],
+            git_auth: false,
+            exclude: vec![],
+        };
+        assert!(clone_team(&db, "source", &p).is_err());
+        p.repository = "owner/another".into();
+        let copy = clone_team(&db, "source", &p).unwrap();
+        assert!(clone_team(&db, "source", &p).is_err());
         assert_ne!(copy.id, source.id);
         assert!(copy.title.contains("копия"));
         assert_ne!(copy.title, source.title);
-        assert_eq!(copy.repository, source.repository);
+        assert_eq!(copy.repository, p.repository);
         assert_eq!(copy.base, source.base);
         assert_eq!(copy.model, source.model);
         assert_eq!(copy.source, source.source);
@@ -997,7 +1029,7 @@ mod tests {
         ])
     }
     #[test]
-    fn active_job_index_is_migrated_per_project() -> Result<()> {
+    fn both_open_job_indexes_allow_parallel_jobs_after_migration() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let f = Factory::open(dir.path().into())?;
         let (db, t) = seed_team();
@@ -1042,31 +1074,31 @@ mod tests {
         second
             .save(&db)
             .context("Запуск второго независимого проекта")?;
-        db.execute_batch(legacy_index)?;
+        // Индекс из промежуточной версии, где разные проекты уже разрешены.
+        db.execute_batch(
+            "CREATE UNIQUE INDEX dev_active ON dev_jobs(
+            team, COALESCE(json_extract(CAST(doc AS TEXT), '$.project'), '')
+        ) WHERE state NOT IN ('merged','stopped')",
+        )?;
         first.state = "paused".into();
         first.save(&db)?;
         let mut duplicate = Job::pinned(&f, &t, &p, Some("first".into()), "Повтор".into())?;
-        assert!(duplicate.save(&db).is_err());
-        assert_eq!(duplicate.rev, 0);
+        duplicate.save(&db)?;
+        assert_ne!(
+            projects::workspace_id(&first),
+            projects::workspace_id(&duplicate)
+        );
         let mut another_legacy = Job::new(&f, &t, &p, "Повтор без проекта".into())?;
-        assert!(another_legacy.save(&db).is_err());
-        assert_eq!(another_legacy.rev, 0);
-        legacy.state = "stopped".into();
-        legacy.save(&db)?;
-        another_legacy
-            .save(&db)
-            .context("Повторный запуск без проекта после остановки")?;
-        first.state = "stopped".into();
+        another_legacy.save(&db)?;
+        first.state = "running".into();
         first.save(&db)?;
-        duplicate
-            .save(&db)
-            .context("Повторный запуск освобождённого проекта")?;
+        db.execute_batch(legacy_index)?;
         let active: i64 = db.query_row(
             "SELECT count(*) FROM dev_jobs WHERE team=? AND state='running'",
             [&t.id],
             |row| row.get(0),
         )?;
-        assert_eq!(active, 3);
+        assert_eq!(active, 5);
         let saved: Vec<u8> =
             db.query_row("SELECT doc FROM dev_jobs WHERE id=?", [&second.id], |row| {
                 row.get(0)

@@ -592,7 +592,7 @@ else if(method==='POST' && path==='pulls'){
     }
     assert.fail('timeout waiting for '+id);
   }
-  return {answers,calls,request,mcp,git,until,db,url,
+  return {answers,calls,request,mcp,git,until,db,url,policy:settings.FABRIC_DEVELOPMENT_FILE!,
     enable:(team:string,files=['extra.ts'])=>writeFileSync(settings.FABRIC_MAINTENANCE_FILE!,JSON.stringify({team,files}))};
 }
 
@@ -812,7 +812,7 @@ test('maintenance evaluates only aggregate signals while the source job continue
 });
 
 test('factory delegates after repeated failures and learns independently for the next job',async t=>{
-  const {answers,calls,request,mcp,git,until}=await developmentFixture(t);
+  const {answers,calls,request,mcp,git,until,policy}=await developmentFixture(t);
   const pass={verdicts:[true],reason:'ok'};
   const edit=(path:string,old:string,value:string)=>({summary:path,edits:[{path,old,new:value}]});
   const plan={criteria:['new value'],files:['index.ts','extra.ts']};
@@ -847,9 +847,13 @@ test('factory delegates after repeated failures and learns independently for the
   assert.ok(done.history.some((e:any)=>e.role==='developer#2'));
   assert.equal(answers.length,0);
   answers.push(...[teamDef,{question:'Hold'}].map(x=>JSON.stringify(x)));
+  const original=read(policy);
+  writeFileSync(policy,JSON.stringify({...JSON.parse(original),base:'release'}));
+  git('branch','release');
   const another=await request('api/factories/create',{message:'another software team'});
   const other=await request('api/factories/start',{team:another.id,message:'different'});
   await until(other.id,j=>j.state==='paused');
+  writeFileSync(policy,original);
   let teams:any[]=[];
   for(let i=0;i<80;i++){
     teams=(await request('api/factories')).teams;
@@ -900,6 +904,38 @@ test('an unchanged rejected tree returns to the lead with evidence before anothe
   assert.equal(answers.length,0);
 });
 
+test('one project runs simultaneous MCP and HTTP jobs without sharing owner actions',async t=>{
+  const {answers,calls,request,mcp,until}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  await request('api/factories/create',{message:'duplicate'},409);
+  await request('api/factories/clone',{team:team.id},409);
+  assert.equal(calls.length,1);
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  const hold=async()=>{await gate;return JSON.stringify({question:'Clarify'})};
+  answers.push(hold,hold);
+  const a=mcp('factory_start',{team:team.id,message:'first'}).structuredContent;
+  const b=await request('api/factories/start',{team:team.id,message:'second'});
+  assert.notEqual(a.id,b.id);
+  try{
+    // Both planners must reach the model before either response is available.
+    for(let i=0;i<200&&calls.length<3;i++)await delay(50);
+    assert.equal(calls.length,3);
+    const index=await request('api/factories');
+    assert.equal(index.teams.length,1);
+    assert.deepEqual(index.teams[0].jobs.map((j:any)=>[j.id,j.state]),[[b.id,'running'],[a.id,'running']]);
+  }finally{release()}
+  const first=await until(a.id,j=>j.state==='paused');
+  const second=await until(b.id,j=>j.state==='paused');
+  await request('api/factories/stop',{job:a.id,rev:first.rev});
+  assert.deepEqual(await request('api/factories/'+b.id),second);
+  answers.push(JSON.stringify({question:'Confirm'}));
+  await request('api/factories/message',{job:b.id,rev:second.rev,message:'only second'});
+  assert.deepEqual((await until(b.id,j=>j.state==='paused')).messages,['second','only second']);
+  assert.equal((await request('api/factories/'+a.id)).state,'stopped');
+});
+
 test('development MCP delegates to the worker, rechecks revisions and merges only the reviewed tree', async t => {
   const {answers,calls,request,mcp,git,until}=await developmentFixture(t);
   const patch=(old:string,value:string)=>({summary:'update',edits:[{path:'index.ts',old,new:value}]});
@@ -914,7 +950,6 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
   const team=await request('api/factories/create',{message:'build a software team'});
   assert.equal(mcp('factory_list',{}).structuredContent.teams[0].id,team.id);
   const job=mcp('factory_start',{team:team.id,message:'local-only change'}).structuredContent;
-  await request('api/factories/start',{team:team.id,message:'duplicate'},409);
   const paused=await until(job.id,j=>j.state==='paused');
   await request('api/factories/resume',{job:job.id,rev:job.rev},409);
   await request('api/factories/message',{job:job.id,rev:paused.rev,message:'final'});
