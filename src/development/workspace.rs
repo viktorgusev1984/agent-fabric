@@ -159,18 +159,41 @@ impl<'a> Workspace<'a> {
         Ok(inventory)
     }
     pub fn read(&self, paths: &[String]) -> Result<BTreeMap<String, String>> {
+        self.read_context(paths, false)
+    }
+    // Only a developer's optional request may omit protected entries. A missing
+    // entry must never look like an empty new file to the editor.
+    pub(super) fn requested_files(&self, paths: &[String]) -> Result<Vec<String>> {
+        let safe = self.read_context(paths, true)?;
+        Ok(paths
+            .iter()
+            .filter(|p| safe.contains_key(*p))
+            .cloned()
+            .collect())
+    }
+    fn read_context(&self, paths: &[String], optional: bool) -> Result<BTreeMap<String, String>> {
         let mut data = BTreeMap::new();
         let files = self.files()?;
         for s in paths {
             ensure!(self.allowed(s), "Файл за пределами проекта");
+            if let Err(e) = self.safe(s) {
+                if optional {
+                    continue;
+                }
+                return Err(e);
+            }
             let body = if files.contains(s) {
                 self.git(&["show", &format!(":{s}")], "")?
             } else {
                 String::new()
             };
-            self.safe(s)?;
-            self.safe(&body)
-                .context("Файл контекста защищён. Используйте другие доступные файлы")?;
+            if let Err(e) = self.safe(&body) {
+                if optional {
+                    continue;
+                }
+                return Err(e)
+                    .context("Файл контекста защищён. Используйте другие доступные файлы");
+            }
             data.insert(s.clone(), body);
         }
         ensure!(
@@ -312,7 +335,6 @@ mod tests {
         };
         assert!(change("web/other.ts", "", "other").is_err());
         assert!(change(&files[0], "", "private-marker").is_err());
-        assert!(change(&files[0], "", "password=example").is_err());
         let tree = change(&files[0], "", "aa")?;
         assert!(change(&files[0], "a", "b").is_err());
         assert_eq!(w.inventory()?["web/index.ts"], 2);

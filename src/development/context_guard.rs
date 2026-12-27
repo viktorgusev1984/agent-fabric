@@ -2,6 +2,21 @@ use super::*;
 
 // Never include an untrusted path, matching line or rejected value in an error.
 impl Workspace<'_> {
+    // A policy may list individual files. Do not reintroduce a rejected
+    // indexed path via the list of allowed destinations sent to the lead.
+    pub(super) fn planning_paths(&self, inventory: &BTreeMap<String, usize>) -> Result<Vec<&str>> {
+        let indexed = self.files()?;
+        Ok(self
+            .policy
+            .paths
+            .iter()
+            .filter(|p| {
+                self.safe(p).is_ok() && (!indexed.contains(p) || inventory.contains_key(*p))
+            })
+            .map(String::as_str)
+            .collect())
+    }
+
     pub(super) fn candidates(&self) -> Result<BTreeMap<String, usize>> {
         let mut inventory = self.inventory()?;
         inventory.retain(|_, n| *n <= 110000);
@@ -64,6 +79,17 @@ mod tests {
         let safe = w.read(&paths)?;
         assert!(!json!(safe).to_string().contains("password"));
         assert!(w.read(&[blocked.into()]).is_err());
+        let mut mixed = paths.clone();
+        mixed.extend([
+            blocked.into(),
+            "src/private.rs".into(),
+            "src/excluded-value.rs".into(),
+        ]);
+        assert_eq!(w.requested_files(&mixed)?, paths);
+        assert!(w.requested_files(&mixed[2..])?.is_empty());
+        assert!(w.requested_files(&["../src/ok.rs".into()]).is_err());
+        assert!(w.read(&mixed).is_err());
+        w.safe(include_str!("workspace.rs"))?;
         assert!(
             w.edit(
                 &[blocked.into()],
@@ -72,6 +98,14 @@ mod tests {
             .is_err()
         );
         let base = w.git(&["write-tree"], "")?;
+        assert!(
+            w.edit(
+                &paths,
+                &json!([{"path":"src/new.rs","old":"","new":secret}])
+            )
+            .is_err()
+        );
+        assert_eq!(base, w.git(&["write-tree"], "")?);
         for forbidden in [
             secret,
             "excluded-value",

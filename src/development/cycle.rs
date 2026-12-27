@@ -501,12 +501,14 @@ fn develop(
         let instruction = if split {
             context["assignment"] = json!({"part":i+1,"your_files":files,"plan":a.parts});
             "Implement ONLY the assigned part using the provided files. Other developers handle the other parts. Do not request or edit files outside this assignment."
+        } else if a.context_limited {
+            "Some requested files are protected. Implement using only the supplied files. Do not request more files or reconstruct protected content."
         } else {
             "Implement the task now. If needed first request different files with {\"files\":[\"...\"]}."
         };
         requests.push((i,
                 format!(
-                    r#"{instruction} Resolve feedback. Return {{"summary":"...","edits":[{{"path":"...","old":"unique exact substring","new":"replacement"}}]}}. Edits applied sequentially. Use short precise literal anchors, no ellipses, old empty only for new empty files. No unrelated changes, do not disable tests. Verify each of your files against the criteria using its current content. Return {{"ready":true}} only when no edit is needed in any assigned file."#
+                    r#"{instruction} Resolve feedback. Use project-relative paths and neutral synthetic examples. Omit local settings, private client names and credentials. Return {{"summary":"...","edits":[{{"path":"...","old":"unique exact substring","new":"replacement"}}]}}. Edits applied sequentially. Use short precise literal anchors, no ellipses, old empty only for new empty files. No unrelated changes, do not disable tests. Verify each of your files against the criteria using its current content. Return {{"ready":true}} only when no edit is needed in any assigned file."#
                 ),
                 json!({"specialist":role,"brief":t.roles["developer"],"task":request,"context":context}),
             ));
@@ -543,8 +545,25 @@ fn develop(
                 let result = response.and_then(|v| -> Result<()> {
                     if v.get("files").is_some() {
                         ensure!(!split, "Нельзя менять границы назначенной части");
+                        ensure!(
+                            !j.adaptation.context_limited,
+                            "Используйте уже предоставленные файлы"
+                        );
                         let paths = unique_paths(&v["files"])?;
-                        w.read(&paths)?;
+                        let available = w.requested_files(&paths)?;
+                        if available.len() != paths.len() {
+                            let mut combined = j.files.clone();
+                            combined.extend(available.into_iter().filter(|p| !j.files.contains(p)));
+                            if combined.len() <= 24 && w.read(&combined).is_ok() {
+                                j.files = combined;
+                            }
+                            j.adaptation.context_limited = true;
+                            j.log(
+                                &role,
+                                "Часть контекста защищена. Продолжаю с проверенными файлами.",
+                            );
+                            return Ok(());
+                        }
                         ensure!(paths != j.files, "Повторный запрос тех же файлов");
                         j.adaptation.switches += 1;
                         if j.adaptation.switches >= 3 {
@@ -588,6 +607,7 @@ fn develop(
                             summary
                         };
                     j.adaptation.switches = 0;
+                    j.adaptation.context_limited = false;
                     j.log(&role, summary);
                     if split {
                         j.adaptation.completed.push(i);
@@ -617,11 +637,32 @@ fn develop(
             j.rework("system", &errors.join("\n"));
             return Ok(());
         }
-        if !split && j.adaptation.switches > 0 {
+        if !split && (j.adaptation.switches > 0 || j.adaptation.context_limited) {
             return Ok(());
         }
     }
     if j.adaptation.current < j.adaptation.parts.len() {
+        return Ok(());
+    }
+    if j.tree == j.base && j.improvement.is_none() {
+        let retried = j
+            .history
+            .iter()
+            .rev()
+            .take_while(|e| e["role"] != "owner")
+            .any(|e| e["kind"] == "empty_patch");
+        if retried {
+            j.state = "paused".into();
+            j.adaptation.restart();
+            j.log("system", "Пауза · После пересмотра плана исполнители повторно не внесли изменений");
+            return Ok(());
+        }
+        j.feedback =
+            "Исполнители не внесли изменений. Уточните файлы и назначьте реализацию.".into();
+        j.log("lead", "Патч пуст. Пересматриваю план до запуска проверок.");
+        j.history.last_mut().unwrap()["kind"] = json!("empty_patch");
+        j.adaptation.reset();
+        j.stage = Plan;
         return Ok(());
     }
     if let Err(e) = w.diff(&j.base) {
@@ -695,7 +736,16 @@ pub(super) fn step(
     meter: analytics::Meter,
 ) -> Result<()> {
     projects::revalidate(t, j, &w.policy)?;
-    if j.base.is_empty() || matches!(j.stage, Publish | Merge) {
+    // A clarification can resume an untouched job after the project has
+    // removed a protected fixture. Never replace a baseline or a saved patch.
+    let refresh = j.stage == Plan
+        && j.iteration > 0
+        && j.history.last().is_some_and(|e| e["role"] == "owner")
+        && j.tree == j.base
+        && j.head.is_empty()
+        && !j.updated_base
+        && !j.history.iter().any(|e| e["role"] == BASELINE_ROLE);
+    if j.base.is_empty() || refresh || matches!(j.stage, Publish | Merge) {
         projects::check_remote(w)?;
     }
     // На этапе доставки нельзя подменять утраченную проверенную базу
@@ -703,7 +753,7 @@ pub(super) fn step(
     if matches!(j.stage, Publish | Merge) {
         verify_candidate(j, w)?;
     }
-    if j.base.is_empty() {
+    if j.base.is_empty() || refresh {
         j.base = w.fetch()?;
         j.tree = j.base.clone();
         projects::revalidate(t, j, &w.policy)?;
@@ -734,6 +784,7 @@ pub(super) fn step(
         }
         Plan => {
             let inventory = w.candidates()?;
+            let allowed = w.planning_paths(&inventory)?;
             let learned: Vec<_> = j
                 .adaptation
                 .experience
@@ -745,7 +796,7 @@ pub(super) fn step(
                 ask_role(
                     "lead",
                     r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Decide staffing yourself. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
-                    json!({"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":w.policy.paths,"previous_error":j.feedback}),
+                    json!({"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":allowed,"previous_error":j.feedback}),
                 )
             });
             j.pending_operations.push(op);

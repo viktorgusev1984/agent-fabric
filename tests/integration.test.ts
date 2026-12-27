@@ -512,7 +512,7 @@ async function generationFixture(t: TestContext, usage?:object) {
   return { calls, answers, settings, cli, args, send, http };
 }
 
-async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts']) {
+async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts'],exclude:string[]=[]) {
   const { answers, calls, settings } = await generationFixture(t,{
     prompt_tokens:90, prompt_tokens_details:{cached_tokens:30}, completion_tokens:20, total_tokens:110
   });
@@ -553,7 +553,7 @@ exec git "$service" "$HOME/project"
   git('add','index.ts','extra.ts');
   git('commit','-qm','Initial');
   writeFileSync(settings.FABRIC_DEVELOPMENT_FILE!, JSON.stringify({
-    repository:'example/project',base:'main',paths:['index.ts','extra.ts'],check
+    repository:'example/project',base:'main',paths:['index.ts','extra.ts'],check,exclude
   }));
   writeFileSync(join(dir,'gh'), `#!/usr/bin/env node
 const fs=require('node:fs'), {execFileSync}=require('node:child_process');
@@ -595,6 +595,50 @@ else if(method==='POST' && path==='pulls'){
   return {answers,calls,request,mcp,git,until,db,url,
     enable:(team:string,files=['extra.ts'])=>writeFileSync(settings.FABRIC_MAINTENANCE_FILE!,JSON.stringify({team,files}))};
 }
+
+test('protected optional context keeps the assignment and empty work returns to the lead once',async t=>{
+  const {answers,calls,request,until,git}=await developmentFixture(t,undefined,['untouched']);
+  const plan={criteria:['fixed'],files:['index.ts']};
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    plan,{files:['extra.ts']},{ready:true},plan,
+    {summary:'edit',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},pass,pass
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const done=await until(job.id,j=>j.state==='merged');
+  const steps=calls.slice(1).map(call=>JSON.parse(call.messages[1].content));
+  assert.deepEqual(steps.map(s=>s.specialist),['lead','developer','developer','lead','developer','tester','critic']);
+  assert.deepEqual(steps[2].context.files,{'index.ts':'initial'});
+  assert.ok(!JSON.stringify([calls,done.history]).includes('untouched'));
+  assert.ok(!JSON.stringify([calls,done.history]).includes('extra.ts'));
+  assert.equal(done.history.filter((e:any)=>e.kind==='empty_patch').length,1);
+  assert.ok(!done.history.some((e:any)=>e.kind==='rework'));
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
+  assert.equal(git('show',done.merged+':extra.ts'),'untouched');
+});
+
+test('repeated empty work pauses before publication and a clarification refreshes an untouched base',async t=>{
+  const {answers,request,until,git}=await developmentFixture(t);
+  const plan={criteria:['fixed'],files:['index.ts']};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    plan,{ready:true},plan,{ready:true},{question:'Hold'}
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const paused=await until(job.id,j=>j.state==='paused');
+  assert.equal(paused.iteration,2);
+  assert.ok(!paused.pr);
+  assert.match(paused.history.at(-1).text,/повторно не внесли/);
+  git('commit','--allow-empty','-qm','Project update');
+  await request('api/factories/message',{job:job.id,rev:paused.rev,message:'use current project'});
+  const updated=await until(job.id,j=>j.state==='paused');
+  assert.equal(updated.base,git('rev-parse','main'));
+  assert.equal(updated.tree,updated.base);
+  assert.notEqual(updated.base,paused.base);
+});
 
 test('baseline failure on the original tree never replaces post-change testing',async t=>{
   const evidence='FAIL add(2,3): expected 5, got -1';
