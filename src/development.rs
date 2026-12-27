@@ -6,7 +6,11 @@ mod context_guard;
 mod cycle;
 mod delivery;
 mod maintenance;
+mod orchestration;
 mod projects;
+mod task_graph;
+mod task_rework;
+mod task_scheduler;
 mod timeline;
 mod workspace;
 
@@ -103,6 +107,8 @@ struct Job {
     project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resources: Option<Policy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strong: Option<V>,
     #[serde(default)]
     updated_base: bool,
     #[serde(default)]
@@ -160,6 +166,7 @@ impl Job {
             policy: digest,
             project,
             resources: Some(p.clone()),
+            strong: orchestration::strong_profile()?,
             updated_base: false,
             rev: 0,
             state: "running".into(),
@@ -197,6 +204,7 @@ impl Job {
             "retries",
             "policy",
             "resources",
+            "strong",
             "updated_base",
         ] {
             v.as_object_mut().unwrap().remove(k);
@@ -571,11 +579,23 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
     {
         let j = job(&db, &id?)?;
         if j.after <= Utc::now().timestamp() {
-            next = Some(j);
+            // Keep the claim while model I/O runs, without holding a SQLite transaction.
+            let claim = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(f.root.join(format!("dev-job-{}.lock", hash(&json!(j.id)))))?;
+            match claim.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => continue,
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+            next = Some((j, claim));
             break;
         }
     }
-    let Some(mut j) = next else { return Ok(false) };
+    let Some((mut j, _claim)) = next else {
+        return Ok(false);
+    };
     let _guard = if matches!(j.stage, Stage::Publish | Stage::Merge) {
         Some(lock(f, background)?)
     } else {
@@ -587,6 +607,12 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
     let t = team(&db, &j.team)?;
     let result = (|| -> Result<()> {
         let p = projects::resolve(&t, &j)?;
+        if j.strong.is_some() {
+            ensure!(
+                j.strong == orchestration::strong_profile()?,
+                "Изменился усиленный профиль команды"
+            );
+        }
         ensure!(
             harness::select(t.model["client"].as_str().or(Some("http")))? == t.model,
             "Изменилась конфигурация фабрики"
@@ -663,7 +689,9 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
 pub fn worker(f: Factory) {
     adaptation::background(f.clone());
     run_queue(f.clone(), true);
-    run_queue(f, false);
+    for _ in 0..4 {
+        run_queue(f.clone(), false);
+    }
 }
 fn run_queue(f: Factory, background: bool) {
     std::thread::spawn(move || {

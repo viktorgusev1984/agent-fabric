@@ -117,9 +117,13 @@ fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -
         a.completed.extend(0..a.current);
     }
     let split = !a.parts.is_empty();
+    let scheduler = a.schedule()?;
     let mut requests = vec![];
     for i in 0..a.parts.len().max(1) {
-        if a.completed.contains(&i) {
+        if scheduler
+            .as_ref()
+            .is_some_and(|s| !s.ready().iter().any(|node| node.id == (i + 1).to_string()))
+        {
             continue;
         }
         let files = if split { &a.parts[i] } else { &j.files };
@@ -147,6 +151,18 @@ fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -
                     .filter(|file| !changed.lines().any(|line| line == *file))
                     .collect::<Vec<_>>()
             );
+        }
+        if let Some(s) = &scheduler {
+            let inputs = s
+                .graph
+                .nodes()
+                .iter()
+                .filter(|n| s.graph.precedes(&n.id, &(i + 1).to_string()))
+                .flat_map(|n| n.writes.iter().cloned())
+                .collect::<Vec<_>>();
+            if !inputs.is_empty() {
+                context["read_only_dependencies"] = json!(w.read(&inputs)?);
+            }
         }
         let instruction = if split {
             context["assignment"] = json!({"part":i+1,"your_files":files,"plan":a.parts});
@@ -177,9 +193,10 @@ fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -
             for (i, instruction, payload) in requests {
                 let sender = send.clone();
                 let key = j.adaptation.role(i);
+                let model = j.developer_model(t, i).clone();
                 scope.spawn(move || {
                     let reply =
-                        timeline::measure(&key, "model", || ask(&t.model, &instruction, &payload));
+                        timeline::measure(&key, "model", || ask(&model, &instruction, &payload));
                     let _ = sender.send((i, reply));
                 });
             }
@@ -269,6 +286,9 @@ fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -
         if !split && j.adaptation.switches > 0 {
             return Ok(());
         }
+    }
+    if j.adaptation.current < j.adaptation.parts.len() {
+        return Ok(());
     }
     if let Err(e) = w.diff(&j.base) {
         j.adaptation.restart();
@@ -360,7 +380,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
     }
     let ask_role = |role: &str, instruction: &str, context: V| {
         ask(
-            &t.model,
+            j.lead_model(t),
             instruction,
             &json!({"specialist":role,"brief":t.roles[role],"task":request,"context":context}),
         )
@@ -379,8 +399,8 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
             let (response, op) = timeline::measure("lead", "model", || {
                 ask_role(
                     "lead",
-                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide staffing yourself. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
-                    json!({"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":w.policy.paths,"previous_error":j.feedback}),
+                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide staffing yourself. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
+                    json!({"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":w.policy.paths,"previous_error":j.feedback}),
                 )
             });
             j.pending_operations.push(op);
@@ -415,6 +435,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
             } else {
                 None
             };
+            j.adaptation.configure(&v, j.strong.is_some())?;
             if let Some(reason) = reason {
                 j.appointment(&format!(
                     "Назначил разработчиков по частям ({reason}). Количество частей — {}.",
@@ -561,6 +582,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
             j.save(db)?;
             let requirement_count = j.requirements.len();
             let mut rejections = Vec::new();
+            let mut hints = vec![];
             let mut errors = Vec::new();
             std::thread::scope(|scope| -> Result<()> {
                 let (send, recv) = std::sync::mpsc::channel();
@@ -571,7 +593,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                     } else {
                         key.as_str()
                     };
-                    let mut context = json!({"patch":diff,"check_exit":0,"check_output":j.tests});
+                    let mut context = json!({"parts":j.adaptation.parts,"patch":diff,"check_exit":0,"check_output":j.tests});
                     if let Some(files) = focus {
                         context["focus_files"] = json!(files);
                     }
@@ -579,11 +601,17 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                         "specialist":key, "brief":t.roles[role], "task":request, "context":context
                     });
                     let instruction = format!(
-                        r#"Independently review the actual patch against all {requirement_count} criteria in order. Examine behavior, missing work, regressions and tests. Pay special attention to focus_files if present. Do not request scope outside the task. Return {{"verdicts":[true,false],"reason":"concrete evidence or actionable defects"}} with exactly {requirement_count} booleans, true only if satisfied."#
+                        r#"Independently review the actual patch against all {requirement_count} criteria in order. Examine behavior, missing work, regressions and tests. Pay special attention to focus_files if present. Do not request scope outside the task. Return {{"verdicts":[true,false],"reason":"concrete evidence or actionable defects"}} with exactly {requirement_count} booleans, true only if satisfied. When rejecting specific parts, add "affected_parts":[1,2] using the 1-based part numbers. Omit for a general rejection."#
                     );
+                    let model = if role == "critic" {
+                        j.lead_model(t)
+                    } else {
+                        &t.model
+                    }
+                    .clone();
                     scope.spawn(move || {
                         let reply =
-                            timeline::measure(key, "model", || ask(&t.model, &instruction, &data));
+                            timeline::measure(key, "model", || ask(&model, &instruction, &data));
                         let _ = sender.send((idx, reply));
                     });
                 }
@@ -596,6 +624,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                             j.log(role, text(&v["reason"])?);
                             Ok(true)
                         } else {
+                            hints.push(v["affected_parts"].clone());
                             rejections.push((role, rejected_reason(&v)?));
                             Ok(false)
                         }
@@ -620,7 +649,12 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                     .map(|(role, reason)| format!("{role} — {reason}"))
                     .collect::<Vec<_>>()
                     .join("\n");
+                let retained = j.adaptation.retained(&hints);
                 j.rework(rejections[0].0, &reason);
+                if let Some(ids) = retained {
+                    j.adaptation.current = ids.len();
+                    j.adaptation.completed = ids;
+                }
                 return Ok(());
             }
             // Invalid or unavailable reviews must retry the same stage, never

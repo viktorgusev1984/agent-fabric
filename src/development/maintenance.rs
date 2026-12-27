@@ -127,7 +127,7 @@ pub(super) fn assess(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
     );
     let (answer, op) = timeline::measure("lead", "model", || {
         cycle::ask(
-            &t.model,
+            j.lead_model(t),
             r#"As lead, assess the development factory's own implementation after repeated setbacks. The metrics alone do not prove a bug. Inspect the supplied source for one concrete, small reliability improvement related to those symptoms (for instance actionable diagnostics for rework, missing retry context or incorrect state tracking). Do not solve the original user's task. Preserve all safeguards, limits, approvals, and required tests. Never change permissions, commands, delivery, or credentials. If there is no supported improvement return {"improve":false,"reason":"..."}. Otherwise return {"improve":true,"reason":"evidence in code","objective":"one specific, independently testable change to existing code, include paths and constraints"}."#,
             &json!({"specialist":"lead","metrics":signal.metrics,"factory_source":files}),
         )

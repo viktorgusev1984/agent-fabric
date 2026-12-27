@@ -36,6 +36,8 @@ impl Experience {
 #[serde(default)]
 pub(super) struct Adaptation {
     pub(super) parts: Vec<Vec<String>>,
+    pub(super) depends_on: Vec<Vec<usize>>,
+    pub(super) strong_parts: Vec<usize>,
     // current remains the completed count for existing clients and learning.
     pub(super) current: usize,
     pub(super) completed: Vec<usize>,
@@ -57,6 +59,8 @@ impl Adaptation {
     }
     pub(super) fn reset(&mut self) {
         self.parts.clear();
+        self.depends_on.clear();
+        self.strong_parts.clear();
         self.restart();
         self.setbacks = 0;
         self.switches = 0;
@@ -91,6 +95,8 @@ impl Adaptation {
             flat == selected,
             "набор путей групп должен в точности совпадать с выбранными файлами"
         );
+        self.depends_on.clear();
+        self.strong_parts.clear();
         self.parts = groups;
         self.restart();
         self.delegated_after_stall = false;
@@ -113,6 +119,8 @@ impl Adaptation {
         if split {
             self.delegated_after_stall = self.setbacks >= 2 || self.switches >= 3;
             let chunk = files.len().div_ceil(4);
+            self.depends_on.clear();
+            self.strong_parts.clear();
             self.parts = files.chunks(chunk).map(|c| c.to_vec()).collect();
             self.restart();
         }
