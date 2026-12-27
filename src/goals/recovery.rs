@@ -2,7 +2,16 @@
 //! released by the OS even when the owner cannot run any cleanup code.
 use super::*;
 
-pub(super) fn lock(f: &Factory, id: &str) -> Result<Option<fs::File>> {
+pub(super) struct RunLock(fs::File);
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // A duplicated descriptor can keep the lock alive after this file closes.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn lock(f: &Factory, id: &str) -> Result<Option<RunLock>> {
     ensure!(uuid::Uuid::parse_str(id).is_ok(), "Неверный ID цели");
     let dir = f.root.join("goal-locks");
     fs::create_dir_all(&dir)?;
@@ -11,10 +20,30 @@ pub(super) fn lock(f: &Factory, id: &str) -> Result<Option<fs::File>> {
         .create(true)
         .open(dir.join(id))?;
     match handle.try_lock() {
-        Ok(()) => Ok(Some(handle)),
+        Ok(()) => Ok(Some(RunLock(handle))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(e)) => Err(e.into()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_run_lock_releases_it_with_duplicate_descriptor_open() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let guard = lock(&f, &id)?.expect("Первый захват должен быть успешным");
+    let duplicate = guard.0.try_clone()?;
+
+    assert!(lock(&f, &id)?.is_none());
+    // A failed acquisition must not release the current owner's lock.
+    assert!(lock(&f, &id)?.is_none());
+    drop(guard);
+    let next = lock(&f, &id)?.expect("Блокировка должна освободиться сразу после drop");
+    drop(duplicate);
+    assert!(lock(&f, &id)?.is_none());
+    drop(next);
+    Ok(())
 }
 
 pub(super) fn pending_request(db: &Connection, id: &str) -> Result<V> {
@@ -341,7 +370,7 @@ pub(super) fn admit(
     b: &V,
     key: Option<&str>,
     trigger: Option<&V>,
-) -> Result<(V, Option<fs::File>)> {
+) -> Result<(V, Option<RunLock>)> {
     let spec = &b["goal"];
     let queue = b["queue"] == true;
     let send = b["send"] == true;
