@@ -61,7 +61,7 @@ impl Assignment {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Edit {
-    path: String,
+    pub(super) path: String,
     old: String,
     new: String,
 }
