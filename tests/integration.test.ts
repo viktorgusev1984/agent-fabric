@@ -776,7 +776,7 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
     {question:'Which value?'},
     {criteria:['new value'],files:['index.ts']},
     patch('initial','first'),{verdicts:[],reason:'incomplete'},pass,{verdicts:[false],reason:'wrong value'},
-    patch('first','final'),pass,pass,
+    patch('does not exist','final'),patch('first','final'),pass,pass,
   ].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
   assert.equal(mcp('factory_list',{}).structuredContent.teams[0].id,team.id);
@@ -786,7 +786,7 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
   await request('api/factories/resume',{job:job.id,rev:job.rev},409);
   await request('api/factories/message',{job:job.id,rev:paused.rev,message:'final'});
   const done=await until(job.id,j=>j.state==='merged');
-  assert.equal(done.iteration,2);
+  assert.equal(done.iteration,3);
   assert.equal(done.url,'https://github.com/example/project/pull/7');
   assert.equal(done.merged,git('rev-parse','factory/'+job.id));
   assert.equal(git('show',done.merged+':index.ts'),'final');
@@ -794,6 +794,9 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
   assert.ok(!JSON.stringify(calls[1]).includes('build a software team'));
   assert.deepEqual(calls.slice(4,6).map(call=>JSON.parse(call.messages[1].content).specialist),['tester','tester']);
   assert.ok(JSON.stringify(calls[7]).includes('wrong value'));
+  const retry=JSON.parse(calls[8].messages[1].content).context;
+  assert.match(retry.review_feedback,/wrong value/);
+  assert.match(retry.feedback,/ровно один раз/);
   assert.equal(answers.length,0);
 });
 

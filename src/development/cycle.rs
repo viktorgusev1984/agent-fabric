@@ -118,6 +118,20 @@ fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -
         let files = if split { &a.parts[i] } else { &j.files };
         let role = a.role(i);
         let mut context = json!({"files":w.read(files)?,"feedback":j.feedback});
+        // A failed edit has its own diagnostic. Do not lose the reason
+        // the checked tree was rejected when retrying that edit.
+        if !a.rejected_tree.is_empty()
+            && let Some(reason) = j
+                .history
+                .iter()
+                .rev()
+                .take_while(|event| event["role"] != "owner" && event["role"] != "github")
+                .filter(|event| event["role"] != "system")
+                .find_map(|event| event["text"].as_str()?.strip_prefix("На доработку. "))
+            && !j.feedback.contains(reason)
+        {
+            context["review_feedback"] = json!(reason);
+        }
         if !a.rejected_tree.is_empty() || a.setbacks > 0 {
             let changed = w.git(&["diff", "--cached", "--name-only", &j.base, "--"], "")?;
             context["unchanged_assigned_files"] = json!(
