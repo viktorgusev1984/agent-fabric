@@ -252,12 +252,13 @@ function conversation(t:Team,j?:Job){
   el('stop').hidden=newJob;el('resume').hidden=j?.state!=='paused';
   const link=el('pr') as HTMLAnchorElement;link.hidden=!j?.url;
   if(j?.url){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
-  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,...j.files,(j.merged||j.head)?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]),...(j?.improvement?[node('span',j.improvement.auto_merge?'Автослияние в GitHub включено':'Только локальный коммит')]:[]));
+  else{link.removeAttribute('href');link.textContent=''}
+  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,(j.merged||j.head)?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]),...(j?.improvement?[node('span',j.improvement.auto_merge?'Автослияние в GitHub включено':'Только локальный коммит')]:[]));
   const feed=el('feed');
   const end=feed.scrollHeight-feed.clientHeight-feed.scrollTop<35||job?.id!==j?.id;
   feed.replaceChildren(...(j?.history??[]).map(e=>{
     const article=node('article','',e.role==='owner'?'owner':e.role==='system'?'system':'');
-    article.append(node('small',(names[e.role]??e.role.replace(/^developer#(\d+)$/,'Разработчик $1'))+' · '+new Date(e.time).toLocaleTimeString('ru')),node('p',e.text));
+    article.append(node('small',(names[e.role]??e.role.replace(/^developer#(\d+)$/,'Разработчик $1').replace(/^tester#(\d+)$/,'Тестировщик $1'))+' · '+new Date(e.time).toLocaleTimeString('ru')),node('p',e.text));
     return article;
   }));
   if(end)feed.scrollTop=feed.scrollHeight;
