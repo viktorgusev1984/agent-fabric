@@ -479,12 +479,13 @@ test('reject remote HTTP, embedded credentials and query parameters before sendi
 async function generationFixture(t: TestContext) {
   const dir = home(t);
   const calls: any[] = [];
-  const answers: (string | number | Promise<string>)[] = [];
+  const answers: (string | number | Promise<string> | ((data:any)=>string|Promise<string>))[] = [];
   const http = createServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
     calls.push(JSON.parse(raw));
-    const content = await answers.shift();
+    const answer=answers.shift();
+    const content = await (typeof answer==='function'?answer(JSON.parse(calls.at(-1).messages[1].content)):answer);
     if (typeof content !== 'string') {
       res.writeHead(content ?? 500).end();
       return;
@@ -581,12 +582,26 @@ test('factory delegates after repeated failures and learns independently for the
   const teamDef={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}};
   answers.push(...[
     teamDef,plan,edit('index.ts','missing','first'), edit('index.ts','again','bad'),
-    edit('extra.ts','untouched','forbidden'),edit('index.ts','initial','first'),
-    edit('extra.ts','untouched','second'),pass,pass,
   ].map(x=>JSON.stringify(x)));
+  let release!:()=>void;
+  const barrier = new Promise<void>(resolve=>{release=resolve});
+  const concurrent=async (data:any)=>{
+    if(data.specialist==='developer#1'){
+      await barrier;
+      return JSON.stringify(edit('extra.ts','untouched','forbidden'));
+    }
+    return JSON.stringify(edit('extra.ts','untouched','second'));
+  };
+  answers.push(concurrent,concurrent,...[edit('index.ts','initial','first'),pass,pass].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
   const job=mcp('factory_start',{team:team.id,message:'local-only change'}).structuredContent;
+  const partial=await until(job.id,j=>j.adaptation.completed?.includes(1)&&j.adaptation.running?.includes(0));
+  assert.deepEqual(partial.adaptation.completed,[1]);
+  assert.deepEqual(partial.history.find((e:any)=>e.parts).parts,partial.adaptation.parts);
+  release();
   const done=await until(job.id,j=>j.state==='merged');
+  assert.deepEqual(done.adaptation.completed,[1,0]);
+  assert.equal(calls.filter(c=>JSON.parse(c.messages[1].content).specialist==='developer#2').length,1);
   assert.equal(git('show',done.merged+':index.ts'),'first');
   assert.equal(git('show',done.merged+':extra.ts'),'second');
   assert.deepEqual(done.adaptation.parts,[['index.ts'],['extra.ts']]);
@@ -625,8 +640,11 @@ test('an unchanged rejected tree returns to the lead with evidence before anothe
   answers.push(...[
     {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
     {criteria:['both updated'],files,parts:files.map(f=>[f])},
-    {summary:'first',edits:[{path:'index.ts',old:'initial',new:'one'}]},
-    {ready:true},{verdicts:[false],reason:'missing update'},
+  ].map(x=>JSON.stringify(x)));
+  const part=(data:any)=>JSON.stringify(data.specialist==='developer#1'?
+    {summary:'first',edits:[{path:'index.ts',old:'initial',new:'one'}]}:{ready:true});
+  answers.push(part,part,...[
+    {verdicts:[false],reason:'missing update'},
     {ready:true},{ready:true},
     {criteria:['both updated'],files,split:false},
     {ready:true,summary:'second',edits:[{path:'extra.ts',old:'untouched',new:'two'}]},

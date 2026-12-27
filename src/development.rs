@@ -113,6 +113,14 @@ impl Job {
         v
     }
     fn save(&mut self, db: &Connection) -> Result<()> {
+        let old = self.rev;
+        let result = self.persist(db);
+        if result.is_err() {
+            self.rev = old;
+        }
+        result
+    }
+    fn persist(&mut self, db: &Connection) -> Result<()> {
         self.rev += 1;
         let doc = serde_json::to_vec(self)?;
         if self.rev == 1 {
@@ -350,6 +358,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
         }
         match action {
             "stop" => {
+                j.adaptation.running.clear();
                 j.state = "stopped".into();
                 j.log(
                     "lead",
@@ -439,7 +448,7 @@ fn tick(f: &Factory) -> Result<bool> {
         );
         let w = Workspace::open(f, &p, &j.id)?;
         let stage = j.stage;
-        let result = cycle::step(&t, &mut j, &w);
+        let result = cycle::step(&t, &mut j, &w, &db);
         if let Err(e) = &result {
             if stage == Stage::Plan || (stage == Stage::Develop && j.feedback.is_empty()) {
                 j.feedback = e.to_string();
