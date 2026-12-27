@@ -618,6 +618,31 @@ test('factory delegates after repeated failures and learns independently for the
   await request('api/factories/stop',{job:next.id,rev:split.rev});
 });
 
+test('an unchanged rejected tree returns to the lead with evidence before another review',async t=>{
+  const {answers,calls,request,git,until}=await developmentFixture(t);
+  const pass={verdicts:[true],reason:'accepted'};
+  const files=['index.ts','extra.ts'];
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['both updated'],files,parts:files.map(f=>[f])},
+    {summary:'first',edits:[{path:'index.ts',old:'initial',new:'one'}]},
+    {ready:true},{verdicts:[false],reason:'missing update'},
+    {ready:true},{ready:true},
+    {criteria:['both updated'],files,split:false},
+    {ready:true,summary:'second',edits:[{path:'extra.ts',old:'untouched',new:'two'}]},
+    pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'update both files'});
+  const done=await until(job.id,j=>j.state==='merged');
+  assert.ok(JSON.stringify(calls[7]).includes('Без правок extra.ts'));
+  assert.ok(JSON.stringify(calls[7]).includes('missing update'));
+  assert.deepEqual(done.adaptation.parts,[]);
+  assert.equal(git('show',done.merged+':index.ts'),'one');
+  assert.equal(git('show',done.merged+':extra.ts'),'two');
+  assert.equal(answers.length,0);
+});
+
 test('development MCP delegates to the worker, rechecks revisions and merges only the reviewed tree', async t => {
   const {answers,calls,request,mcp,git,until}=await developmentFixture(t);
   const patch=(old:string,value:string)=>({summary:'update',edits:[{path:'index.ts',old,new:value}]});

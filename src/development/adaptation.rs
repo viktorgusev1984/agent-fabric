@@ -42,6 +42,7 @@ pub(super) struct Adaptation {
     pub(super) switches: usize,
     // Only a change of strategy after solo difficulties is evidence for learning.
     pub(super) delegated_after_stall: bool,
+    pub(super) rejected_tree: String,
 }
 impl Adaptation {
     pub(super) fn reset(&mut self) {
@@ -50,6 +51,7 @@ impl Adaptation {
         self.setbacks = 0;
         self.switches = 0;
         self.delegated_after_stall = false;
+        self.rejected_tree.clear();
     }
 
     /// Назначает части по явному плану руководителя.

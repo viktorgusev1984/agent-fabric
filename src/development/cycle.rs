@@ -32,6 +32,9 @@ impl Job {
         hired
     }
     pub(super) fn rework(&mut self, role: &str, reason: &str) {
+        if matches!(self.stage, Check | Test | Critic | Merge) {
+            self.adaptation.rejected_tree.clone_from(&self.tree);
+        }
         let hired = self.setback();
         self.stage = Develop;
         self.feedback = reason.to_owned();
@@ -168,6 +171,15 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
             };
             let role = a.role();
             let mut context = json!({"files":w.read(files)?,"feedback":j.feedback});
+            if !a.rejected_tree.is_empty() || a.setbacks > 0 {
+                let changed = w.git(&["diff", "--cached", "--name-only", &j.base, "--"], "")?;
+                context["unchanged_assigned_files"] = json!(
+                    files
+                        .iter()
+                        .filter(|file| !changed.lines().any(|line| line == *file))
+                        .collect::<Vec<_>>()
+                );
+            }
             let instruction = if split {
                 let summaries: Vec<_> = j
                     .history
@@ -188,7 +200,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
                             .collect::<String>()
                     })
                     .collect();
-                context["assignment"] = json!({"part":a.current+1,"plan":a.parts,"previous_summaries_newest_first":summaries});
+                context["assignment"] = json!({"part":a.current+1,"your_files":files,"plan":a.parts,"previous_summaries_newest_first":summaries});
                 "Implement ONLY the assigned part using the provided files. Other developers handle the other parts. Do not request or edit files outside this assignment."
             } else {
                 "Implement the task now. If needed first request different files with {\"files\":[\"...\"]}."
@@ -196,7 +208,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
             let v = ask(
                 &t.model,
                 &format!(
-                    r#"{instruction} Resolve feedback. Return {{"summary":"...","edits":[{{"path":"...","old":"unique exact substring","new":"replacement"}}]}}. Edits applied sequentially. Use short precise literal anchors, no ellipses, old empty only for new empty files. No unrelated changes, do not disable tests. Return {{"ready":true}} only if your work is already complete."#
+                    r#"{instruction} Resolve feedback. Return {{"summary":"...","edits":[{{"path":"...","old":"unique exact substring","new":"replacement"}}]}}. Edits applied sequentially. Use short precise literal anchors, no ellipses, old empty only for new empty files. No unrelated changes, do not disable tests. Verify each of your files against the criteria using its current content. Return {{"ready":true}} only when no edit is needed in any assigned file."#
                 ),
                 &json!({"specialist":role,"brief":t.roles["developer"],"task":request,"context":context}),
             )?;
@@ -228,21 +240,44 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
                 return Ok(());
             }
             let last = !split || a.current + 1 == a.parts.len();
-            let (summary, tree) = if v["ready"] == true {
-                ("Часть проверена, правки не нужны.", j.tree.clone())
-            } else {
-                let summary = text(&v["summary"])?;
-                let tree = match w.edit(files, &v["edits"]) {
-                    Ok(tree) => tree,
-                    Err(e) => {
-                        j.rework("system", &e.to_string());
-                        return Ok(());
-                    }
+            let (summary, tree) =
+                if v["ready"] == true && v["edits"].as_array().is_none_or(Vec::is_empty) {
+                    ("Часть проверена, правки не нужны.", j.tree.clone())
+                } else {
+                    let summary = text(&v["summary"])?;
+                    let tree = match w.edit(files, &v["edits"]) {
+                        Ok(tree) => tree,
+                        Err(e) => {
+                            j.rework("system", &e.to_string());
+                            return Ok(());
+                        }
+                    };
+                    (summary, tree)
                 };
-                (summary, tree)
-            };
             if last {
                 w.diff(&j.base)?;
+                if tree == j.adaptation.rejected_tree {
+                    let changed = w.git(&["diff", "--cached", "--name-only", &j.base, "--"], "")?;
+                    let untouched: Vec<_> = j
+                        .files
+                        .iter()
+                        .filter(|file| !changed.lines().any(|line| line == *file))
+                        .cloned()
+                        .collect();
+                    j.feedback = format!(
+                        "Команда повторно сдала отклонённую версию без изменений. Пересмотри распределение работы. Изменены файлы {}. Без правок {}. Замечание проверки — {}",
+                        changed.lines().collect::<Vec<_>>().join(", "),
+                        untouched.join(", "),
+                        j.feedback
+                    );
+                    j.log(
+                        "lead",
+                        "После возврата изменений нет. Пересматриваю распределение работы.",
+                    );
+                    j.adaptation.reset();
+                    j.stage = Plan;
+                    return Ok(());
+                }
             }
             j.tree = tree;
             j.adaptation.switches = 0;
