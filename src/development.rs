@@ -168,8 +168,13 @@ impl Job {
     ) -> Result<Self> {
         let digest = projects::digest(&t.id, project.as_deref(), p)?;
         let scope = projects::scope(&t.id, project.as_deref(), &digest);
+        let strong = orchestration::strong_profile()?;
+        let mut profile = analytics::Profile::new(t, p)?;
+        if let Some(client) = &strong {
+            profile.version = Some(hash(&json!([profile.version, client]))[..12].to_owned());
+        }
         Ok(Self {
-            profile: analytics::Profile::new(t, p)?,
+            profile,
             recovery: None,
             improvement: None,
             patch: None,
@@ -183,7 +188,7 @@ impl Job {
             policy: digest,
             project,
             resources: Some(p.clone()),
-            strong: orchestration::strong_profile()?,
+            strong,
             updated_base: false,
             rev: 0,
             state: "running".into(),
@@ -226,6 +231,9 @@ impl Job {
             "updated_base",
         ] {
             v.as_object_mut().unwrap().remove(k);
+        }
+        if let Some(client) = &self.strong {
+            v["lead_model"] = client["model"].clone();
         }
         let repository = self
             .resources
@@ -464,6 +472,7 @@ pub fn list_all(f: &Factory) -> Result<V> {
     let registry = projects::registry()?;
     let db = f.db()?;
     let mut teams = vec![];
+    let strong = orchestration::strong_profile()?;
     let mut counter = db.prepare("SELECT count(*) FROM dev_usage WHERE job=?")?;
     for id in db
         .prepare("SELECT id FROM dev_teams ORDER BY rowid DESC")?
@@ -489,6 +498,9 @@ pub fn list_all(f: &Factory) -> Result<V> {
             improvements.push(json!({"id":j.id,"measurements":measurements,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
         }
         let mut v = json!(t);
+        if let Some(client) = &strong {
+            v["lead_model"] = client["model"].clone();
+        }
         v["improvements"] = improvements.into();
         v.as_object_mut().unwrap().remove("prompt");
         v["jobs"] = jobs.into();

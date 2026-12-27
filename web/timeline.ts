@@ -14,10 +14,11 @@ export type Frame = Batch & {
 };
 export type Summary = {id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
 export type Job = Summary & {
+  lead_model?:string;
   target?:{repository:string;base:string};
   usage?:import('./metrics.js').Report;
   improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];
-  adaptation?:Batch & {current:number;parts:string[][];setbacks:number};
+  adaptation?:Batch & {strong_parts?:number[];current:number;parts:string[][];setbacks:number};
   team:string;iteration:number;history:Log[];url:string|null;pr:number|null;merged:string;
   files:string[];workers?:Workers;timeline?:Frame[];role_keys?:string[];
 };
@@ -40,7 +41,7 @@ export function atFrame(j:Job,f:Frame):Job {
   return {
     id:j.id,team:j.team,title:j.title,rev:f.seq,state:f.state,stage:f.stage,iteration:f.iteration,
     timeline:j.timeline?.filter(e=>e.seq<=f.seq),
-    improvement:j.improvement,history,pr:f.pr,url:f.pr?j.url:null,workers:f.workers,role_keys:j.role_keys,
+    lead_model:j.lead_model,improvement:j.improvement,history,pr:f.pr,url:f.pr?j.url:null,workers:f.workers,role_keys:j.role_keys,
     messages:history.filter(e=>e.role==='owner').map(e=>e.text),head:'',merged:'',files:[],
     adaptation:{parts,current:f.completed?.length??0,completed:f.completed,running:f.running,failed:f.failed,setbacks:0}
   };

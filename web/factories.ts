@@ -3,7 +3,7 @@ import {projection,type Report} from './metrics.js';
 import {atFrame,column,phase,handoffRows,graph,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
 import type {Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
-type Team={projects?:{id:string;repository:string;base:string}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
+type Team={lead_model?:string;projects?:{id:string;repository:string;base:string}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
 type Index={target:{repository:string;base:string;paths:string[]}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
@@ -285,7 +285,10 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   box.dataset.key=key;
   box.replaceChildren(node('strong',c.title+' · '+c.status));
   if(!['system','github','check'].includes(role)){
-    box.append(node('p',[t.model.client,t.model.model].filter(Boolean).join(' · ')));
+    const lead=j?j.lead_model:t.lead_model;
+    const strong=role==='lead'||role==='critic'||(role==='developer'&&j?.adaptation?.strong_parts?.includes(Number(c.key.split('#')[1]??1)));
+    if(mode==='replay'&&lead&&role==='developer')box.append(node('p','Модель исполнителя не записана в истории'));
+    else box.append(node('p',strong&&lead?lead:[t.model.client,t.model.model].filter(Boolean).join(' · ')));
     if(mode!=='replay'&&t.roles[role])box.append(node('p','Текущая роль · '+t.roles[role]));
   }
   if(c.files.length)box.append(node('p',c.files.join('\n')));
@@ -541,7 +544,7 @@ function conversation(t:Team,j?:Job){
     el('categoryLabel').hidden=!start;
     el('submit').textContent=start?'Поставить задачу':'Уточнить';
     btn('submit').disabled=picker.required&&!target||!start&&['publish','merge'].includes(j!.stage);
-    el('consent').textContent=start?'Передать требования и нужные файлы модели, открыть PR и автоматически слить в '+(target??t).repository+' · '+(target??t).base:'Команда пересмотрит критерии с учётом сообщения.';
+    el('consent').textContent=start?'Передать требования и нужные файлы '+(t.lead_model?'моделям '+t.model.model+' и '+t.lead_model:'модели')+', открыть PR и автоматически слить в '+(target??t).repository+' · '+(target??t).base:'Команда пересмотрит критерии с учётом сообщения.';
   };
   picker.onchange=choose;
   choose();
