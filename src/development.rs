@@ -6,6 +6,10 @@ pub(crate) mod analytics;
 mod context_guard;
 mod cycle;
 mod delivery;
+pub(crate) mod learning;
+mod learning_eval;
+mod learning_rules;
+mod learning_scope;
 mod maintenance;
 mod orchestration;
 mod projects;
@@ -516,6 +520,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
         let choice = b.get("project").map(text).transpose()?;
         let (project, p) = projects::select(&t, registry.as_ref(), choice, policy)?;
         let mut j = Job::pinned(f, &t, &p, project, message(b)?)?;
+        learning::pin(f, &tx, &mut j)?;
         if let Some(category) = b["category"].as_str() {
             ensure!(
                 matches!(category, "general" | "feature" | "fix" | "test" | "docs"),

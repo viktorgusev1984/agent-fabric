@@ -45,6 +45,8 @@ pub(super) struct Adaptation {
     pub(super) failed: Vec<usize>,
     pub(super) setbacks: usize,
     pub(super) experience: Experience,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) learning_version: Option<usize>,
     pub(super) switches: usize,
     // Only a change of strategy after solo difficulties is evidence for learning.
     pub(super) delegated_after_stall: bool,

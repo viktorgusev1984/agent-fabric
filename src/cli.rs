@@ -155,6 +155,15 @@ enum Command {
     },
     /// Проверить активные правила прежнего выпуска на встроенных примерах
     Migrate,
+    /// Управление версиями правил распределения работы в проекте
+    FactoryLearning {
+        job: String,
+        #[arg(value_parser=["status","evaluate","activate","rollback","pause","resume"])]
+        action: String,
+        target: Option<usize>,
+        #[arg(long)]
+        rev: Option<usize>,
+    },
     State,
     Drain,
     Capture {
@@ -502,6 +511,12 @@ pub fn run() -> Result<i32> {
         }
         State => f.state()?,
         Capture { id } => f.capture(&id)?,
+        FactoryLearning {
+            job,
+            action,
+            target,
+            rev,
+        } => development::learning::control(&f, &job, &action, target, rev)?,
         Migrate => json!({"version":f.migrate()?}),
         Build { task, sample } => {
             let base = version()?;
