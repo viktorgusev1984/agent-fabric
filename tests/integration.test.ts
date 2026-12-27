@@ -2161,6 +2161,32 @@ test('dependency snapshots and targeted review preserve the independent accepted
   assert.equal(answers.length,0);
 });
 
+test('recovery transfers a failed scope once and reviews the replacement before merging',async t=>{
+  const {answers,request,git,until,calls}=await developmentFixture(t);
+  const files=['index.ts'];
+  const edit=(old:string)=>({summary:'change',edits:[{path:files[0],old,new:'fixed'}]});
+  const pass={verdicts:[true],reason:'ok'};
+  const assign=(...slots:number[])=>({strategy:'assign',assignments:slots.map(slot=>({
+    role:'developer',slot,files,instructions:'fix index '+slot,reason:'retry'
+  }))});
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fix index'],files},edit('missing'),edit('missing'),edit('missing'),
+    assign(1),edit('missing'),assign(4,3),edit('initial'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const done=await until(j.id,j=>j.state==='merged');
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
+  const assignments=calls.map(c=>JSON.parse(c.messages[1].content)).filter(d=>d.assignment);
+  assert.deepEqual(assignments.map(d=>d.assignment.slot),[1,3]);
+  assert.match(assignments[1].feedback,/fix index 4/);
+  assert.ok(done.history.some((e:any)=>e.role==='lead'&&e.text.includes('Конфликт назначений разрешён')));
+  const roles=(await request('api/factories/'+j.id+'/usage')).ops.map((o:any)=>o.role);
+  for(const role of ['tester','critic','github'])assert.ok(roles.indexOf(role)>roles.indexOf('developer#3'));
+  assert.equal(answers.length,0);
+});
+
 test('recovery recruits a scoped developer and still checks and reviews before publishing',async t=>{
   const {answers,request,git,until}=await developmentFixture(t);
   const files=['index.ts'];

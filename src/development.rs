@@ -584,7 +584,11 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
                 )
             }
             "resume" if j.state == "paused" => {
-                j.recovery = None;
+                j.recovery = j
+                    .recovery
+                    .take()
+                    .and_then(recovery_plan::RecoveryPlan::resume_after_invalid_assignment);
+                j.retries = 0;
                 if let Some(signal) = &mut j.improvement {
                     signal.limit = j.iteration + 3;
                 }
