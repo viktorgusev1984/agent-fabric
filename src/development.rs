@@ -11,6 +11,10 @@ mod learning_eval;
 mod learning_rules;
 mod learning_scope;
 mod maintenance;
+pub(crate) use maintenance::control as diagnostics;
+mod maintenance_boundary;
+mod maintenance_evidence;
+mod maintenance_idle;
 mod orchestration;
 mod projects;
 mod recovery_plan;
@@ -732,10 +736,7 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
     }
     if job(&db, &j.id)?.rev == j.rev {
         j.save(&db)?;
-        if !background
-            && j.project.is_none()
-            && let Err(e) = maintenance::schedule(f, &db, &t, &j)
-        {
+        if !background && let Err(e) = maintenance::schedule(f, &db, &t, &j) {
             eprintln!("Фоновое улучшение — {e}");
         }
     }
@@ -751,7 +752,12 @@ pub fn worker(f: Factory) {
 fn run_queue(f: Factory, background: bool) {
     std::thread::spawn(move || {
         loop {
-            match tick(&f, background) {
+            let next = if background {
+                maintenance_idle::poll(|| tick(&f, true), || maintenance::diagnose_idle(&f))
+            } else {
+                tick(&f, false)
+            };
+            match next {
                 Ok(true) => continue,
                 Ok(false) => (),
                 Err(e) => eprintln!("Фабрика разработки — {e}"),

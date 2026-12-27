@@ -77,27 +77,10 @@ pub(super) fn schedule(f: &Factory, db: &Connection, t: &Team, j: &Job) -> Resul
     if duplicate {
         return Ok(());
     }
+    projects::resolve(t, j)?;
     let p = policy()?;
-    ensure!(binding(&p)? == j.policy, "Изменились настройки проекта");
     let s = settings(t, &p)?;
-    let review_returns = j
-        .history
-        .iter()
-        .filter(|e| {
-            e["role"] != "system"
-                && e["role"] != "owner"
-                && e["text"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("На доработку."))
-        })
-        .count();
-    let metrics = json!({
-        "setbacks":setbacks,
-        "file_switches":j.adaptation.switches,
-        "parts":j.adaptation.parts.len(),
-        "failed_parts":j.adaptation.failed.len(),
-        "review_returns":review_returns
-    });
+    let metrics = maintenance_boundary::Counters::collect(j).model_input()?;
     let mut next = Job::new(f, t, &p, "Анализ повторных затруднений".into())?;
     next.adaptation = Default::default();
     next.improvement = Some(Signal {
@@ -148,4 +131,75 @@ pub(super) fn assess(t: &Team, j: &mut Job, w: &Workspace, meter: analytics::Met
     }
     j.log("lead", reason);
     Ok(())
+}
+
+pub(crate) fn control(f: &Factory, action: &str, amount: Option<u32>) -> Result<V> {
+    let db = f.db()?;
+    let idle = maintenance_idle::Idle::open(&db, 0)?;
+    match action {
+        "status" => (),
+        "pause" | "resume" => idle.pause(action == "pause")?,
+        "quota" => idle.set_quota(amount.context("Нужно число проверок")?)?,
+        _ => bail!("Неизвестная команда диагностики"),
+    }
+    let (paused, remaining, cases, pending) = db.query_row(
+        "SELECT paused,remaining,(SELECT count(*) FROM maintenance_idle_cases),
+          (SELECT count(*) FROM maintenance_idle_cases WHERE outcome IS NULL)
+          FROM maintenance_idle_control WHERE id=1",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, bool>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, u64>(2)?,
+                r.get::<_, u64>(3)?,
+            ))
+        },
+    )?;
+    let last=db.query_row("SELECT outcome FROM maintenance_idle_cases WHERE outcome IS NOT NULL ORDER BY rowid DESC LIMIT 1",[],|r|r.get::<_,Vec<u8>>(0)).optional()?;
+    Ok(
+        json!({"paused":paused,"remaining":remaining,"cases":cases,"pending":pending,
+        "last":last.map(|raw|serde_json::from_slice::<V>(&raw)).transpose()?}),
+    )
+}
+
+pub(super) fn diagnose_idle(f: &Factory) -> Result<bool> {
+    use maintenance_boundary::{Target, Trusted};
+    let Some(file) = std::env::var_os("FABRIC_MAINTENANCE_FILE") else {
+        return Ok(false);
+    };
+    let db = f.db()?;
+    // The local owner explicitly grants diagnostic quota. Normal polling must
+    // never acquire a write lock simply to find out diagnostics are disabled.
+    if !db
+        .prepare("SELECT 1 FROM sqlite_master WHERE name='maintenance_idle_control'")?
+        .exists([])?
+        || !maintenance_idle::Idle::available(&db)?
+    {
+        return Ok(false);
+    }
+    let s: Settings = serde_json::from_str(&read_limited(fs::File::open(file)?, 65536)?)?;
+    let t = team(&db, &s.team)?;
+    let p = policy()?;
+    let config = settings(&t, &p)?;
+    let principal = hash(&json!([t, config]));
+    let trusted = Trusted {
+        policy: &p,
+        principal: &principal,
+        auto_merge: config.auto_merge,
+    };
+    let idle = maintenance_idle::Idle::open(&db, 0)?;
+    if !db
+        .prepare("SELECT 1 FROM maintenance_idle_cases WHERE outcome IS NULL")?
+        .exists([])?
+    {
+        let mut stmt=db.prepare("SELECT id FROM dev_jobs WHERE team=? AND state IN ('merged','stopped','paused') ORDER BY rowid DESC LIMIT 100")?;
+        for id in stmt.query_map([&s.team], |r| r.get::<_, String>(0))? {
+            let id = id?;
+            if !idle.recorded(&id)? && idle.schedule(&job(&db, &id)?, &trusted)? {
+                break;
+            }
+        }
+    }
+    Ok(idle.diagnose(&Target::Maintenance(trusted))?.is_some())
 }

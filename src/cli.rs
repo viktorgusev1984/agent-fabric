@@ -155,6 +155,12 @@ enum Command {
     },
     /// Проверить активные правила прежнего выпуска на встроенных примерах
     Migrate,
+    /// Квота локальной диагностики в простое
+    FactoryDiagnostics {
+        #[arg(value_parser=["status","quota","pause","resume"])]
+        action: String,
+        amount: Option<u32>,
+    },
     /// Управление версиями правил распределения работы в проекте
     FactoryLearning {
         job: String,
@@ -517,6 +523,7 @@ pub fn run() -> Result<i32> {
             target,
             rev,
         } => development::learning::control(&f, &job, &action, target, rev)?,
+        FactoryDiagnostics { action, amount } => development::diagnostics(&f, &action, amount)?,
         Migrate => json!({"version":f.migrate()?}),
         Build { task, sample } => {
             let base = version()?;
