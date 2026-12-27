@@ -35,6 +35,13 @@
     .owner p {background:#e8edff;border-radius:14px 4px 14px 14px}
     .system p {background:#fff4db}
     #error {margin-top:12px;color:var(--danger)}
+    .roles {display:grid;gap:10px}
+    .role {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:start;border:1px solid var(--line);border-radius:10px;padding:12px;background:#f8fafc}
+    .role small {display:block;color:#7486a1;margin-top:2px}
+    .role .danger {margin-top:24px}
+    .add-role {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:end}
+    #editError {color:var(--danger)}
+    input {border:1px solid #cfd7e5;border-radius:10px;padding:12px;font:inherit;width:100%;color:inherit}
     #briefs p {margin-top:8px}
     details summary {cursor:pointer;color:var(--blue)}
     @media(max-width:1000px){.flow{grid-template-columns:repeat(3,1fr)}.node:nth-child(3)::after{content:""}.loop{margin:0 10%}}
@@ -58,9 +65,17 @@
         <p id="target"></p><p>Описание и специализация выбранного агента будут переданы модели. Запуск задачи отдельно разрешает публикацию и слияние в GitHub.</p>
         <div><button class="primary" id="build">Собрать фабрику</button></div>
       </form>
+      <form class="card" id="edit" hidden>
+        <h2>Редактировать фабрику</h2>
+        <label>Название фабрики<input id="editTitle" required></label>
+        <div id="editRoles" class="roles"></div>
+        <div class="add-role"><label class="fill">Добавить специалиста<input id="addSlug" placeholder="slug, например analyst"></label><button type="button" id="addRole">Добавить</button></div>
+        <p id="editError" role="alert"></p>
+        <div class="row"><button class="primary" id="save">Сохранить</button><button type="button" id="cancel">Отмена</button></div>
+      </form>
       <section id="diagram" class="card" hidden>
         <div class="row"><h2 class="fill" id="title"></h2><strong id="state" role="status" aria-live="polite"></strong></div>
-        <p id="repo"></p><div class="row"><button id="clone" class="primary">Клонировать фабрику</button></div>
+        <p id="repo"></p><div class="row"><button id="clone" class="primary">Клонировать фабрику</button><button id="editBtn">Редактировать фабрику</button></div>
         <div id="flow" class="flow" aria-label="Схема фабрики"></div>
         <div class="loop" id="loop">↶ Возврат на доработку</div>
         <details><summary>Обязанности специалистов</summary><div id="briefs"></div></details>
