@@ -115,7 +115,7 @@ function renderGraph(t:Team,j?:Job){
     if(j?.state==='skipped'&&i===0){state='passed';status='✓ Оценка завершена'}
     if(worker==='passed'){state='passed';status='✓ Готово'}
     else if(worker==='running'&&j?.state==='running'){state='active';status='● В работе'}
-    else if(worker==='failed'){state='hold';status='Повторная попытка'}
+    else if(worker==='failed'&&j?.state==='running'){state='hold';status='Повторная попытка'}
     else if(part!==undefined&&i===active){
       if(a?.completed?.includes(part)||(!a?.completed?.length&&part<(a?.current??0)))state='passed';
       else if(j?.state==='running'&&a?.failed?.includes(part)){state='hold';status='Повторная попытка'}
@@ -148,7 +148,7 @@ function renderGraph(t:Team,j?:Job){
   const checkers=j?.workers?.check?.length?j.workers.check:[{key:'system',title:'Общие проверки',status:''}];
   tier(...checkers.map(w=>card(2,w.key,w.title,[],undefined,w.status)));
   const testers=j?.workers?.test?.length?j.workers.test:[{key:'tester',title:'Тестировщик',status:''}];
-  tier(...testers.map(w=>card(3,w.key,w.title,[],undefined,w.status)));
+  tier(...testers.map((w,i)=>card(3,w.key,w.title,w.key.startsWith('tester#')?parts[i]:[],undefined,w.status)));
   const critics=j?.workers?.critic?.length?j.workers.critic:Object.keys(t.roles).filter(k=>!['lead','developer','tester'].includes(k)).map(k=>({key:k,title:names[k]??k,status:''}));
   tier(...critics.map(w=>card(4,w.key,w.title,[],undefined,w.status)));
   tier(card(5,'github',j?.improvement&&!j.improvement.auto_merge?'Локальный коммит':j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR и слияние'));
@@ -168,8 +168,6 @@ function compact(t:Team,j?:Job){
   const source=el('cSourceJob') as HTMLAnchorElement;
   source.hidden=!j?.improvement;
   if(j?.improvement){source.href='#'+j.improvement.source;source.textContent='← Исходная задача'}
-  const nameEl=el('cTaskName');
-  nameEl.hidden=!j?.title;nameEl.textContent=j?.title??'';
   const flow=el('compactFlow');
   flow.replaceChildren();
   const stages=['plan','develop','check','test','critic','publish'];
@@ -206,8 +204,8 @@ function compact(t:Team,j?:Job){
       btn.type='button';
       let cls='',status='Ожидает';
       if(ex.status==='passed'||stagePassed){cls='passed';status='✓ Готово'}
-      else if(ex.status==='failed'||stageHold){cls='hold';status=ex.status==='failed'?'Повторная попытка':label(j!)}
-      else if(ex.status==='running'&&j?.state==='running'||stageActive){cls='active';status='● В работе'}
+      else if(ex.status==='failed'||stageHold){cls='hold';status=stageHold?label(j!):'Повторная попытка'}
+      else if(ex.status==='running'&&j?.state==='running'||stageActive&&!(i===1&&parts.length)){cls='active';status='● В работе'}
       btn.className='cexec '+cls;
       btn.append(node('span',ex.name));
       if(ex.invited)btn.append(node('em','Приглашён'));
