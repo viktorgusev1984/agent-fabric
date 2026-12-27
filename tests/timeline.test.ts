@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {atFrame,graph,handoffRows,phase,liveHandoff,transition} from '../dist/timeline.js';
+import {atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
 const team=['a.ts','b.ts'].map(path=>[path]);
@@ -29,6 +29,93 @@ test('seeking restores the original split and hides future results without mutat
   assert.doesNotMatch(rows[5][0].title,/#7/);
   assert.deepEqual(graph(roles,job)[1].map(c=>c.key),['developer']);
   assert.deepEqual(job,before);
+});
+
+test('без назначения входной проверки руководитель связан со всеми разработчиками напрямую',()=>{
+  const rows=graph(roles,atFrame(job,frame));
+  assert.deepEqual(rows[0].map(c=>c.key),['lead']);
+  const route=planRoute(rows[0]);
+  assert.deepEqual(route.links,[]);
+  assert.deepEqual(route.outgoing.map(c=>c.key),['lead']);
+  assert.deepEqual(rows[1].map(c=>c.key),['developer#1','developer#2']);
+  assert.deepEqual(rows[3].map(c=>c.key),['tester']);
+  assert.ok(!rows.flat().some(c=>c.key==='tester#baseline'));
+  assert.deepEqual(graph(roles)[0].map(c=>c.key),['lead']);
+});
+
+test('назначение входной проверки перестраивает маршрут только с соответствующего кадра',()=>{
+  const worker={key:'tester#baseline',title:'Входная проверка',status:'running'};
+  const before={...frame,seq:1,from:null,stage:'plan',kind:'start',completed:[],running:[]};
+  const assigned={...before,seq:2,from:'plan',kind:'workers',history_len:3,workers:{reproduce:[worker]}};
+  const finished={...assigned,seq:3,history_len:4,workers:{reproduce:[{...worker,status:'passed'}]}};
+  const develop={...frame,seq:4,history_len:4,kind:'stage',completed:[],running:[0,1]};
+  const source={...job,workers:finished.workers,timeline:[before,assigned,finished,develop],history:[
+    ...job.history.slice(0,2),
+    {role:'tester#baseline',text:'Начата входная проверка'},
+    {role:'tester#baseline',text:'Дефект не подтверждён'}
+  ]};
+  const original=structuredClone(source);
+  const initial=graph(roles,atFrame(source,before));
+  assert.deepEqual(initial[0].map(c=>c.key),['lead']);
+  assert.equal(initial[0][0].state,'active');
+  const checking=graph(roles,atFrame(source,assigned));
+  assert.deepEqual(checking[0].map(c=>c.key),['lead','tester#baseline']);
+  assert.deepEqual(checking[0].map(c=>c.state),['passed','active']);
+  assert.equal(checking[0][1].title,'Входная проверка');
+  assert.ok(checking[1].every(c=>!c.state));
+  const route=planRoute(checking[0]);
+  assert.deepEqual(route.links.map(({from,to})=>[from.key,to.key]),[['lead','tester#baseline']]);
+  assert.deepEqual(route.outgoing.map(c=>c.key),['tester#baseline']);
+  assert.deepEqual(graph(roles,atFrame(source,finished))[0].map(c=>c.state),['passed','passed']);
+  const developing=graph(roles,atFrame(source,develop));
+  assert.deepEqual(developing[0].map(c=>c.state),['passed','passed']);
+  assert.deepEqual(developing[1].map(c=>c.state),['active','active']);
+  assert.deepEqual(planRoute(developing[0]).outgoing.flatMap(from=>developing[1].map(to=>[from.key,to.key])),[
+    ['tester#baseline','developer#1'],['tester#baseline','developer#2']
+  ]);
+  assert.deepEqual(source,original);
+});
+
+test('входная проверка сохраняется по журналу при доработке и не заменяет финальных тестировщиков',()=>{
+  const history=[...job.history.slice(0,2),
+    {role:'tester#baseline',text:'Назначена входная проверка'},
+    {role:'tester#baseline',text:'Дефект подтверждён'},
+    {role:'tester#2',kind:'rework',text:'На доработку.'}
+  ];
+  const testing={...frame,seq:5,history_len:4,stage:'test',from:'test',kind:'workers',
+    completed:[0,1],running:[],workers:{test:[
+      {key:'tester#1',title:'Тестировщик 1',status:'passed'},
+      {key:'tester#2',title:'Тестировщик 2',status:'failed'}
+    ]}};
+  const returned={...frame,seq:6,history_len:5,from:'test',kind:'rework',completed:[],running:[],workers:{}};
+  const retry={...returned,seq:7,from:'develop',kind:'workers',iteration:2,running:[0,1]};
+  const source={...job,history,timeline:[testing,returned,retry],workers:{}};
+  const final=graph(roles,atFrame(source,testing));
+  assert.deepEqual(final[0].map(c=>c.key),['lead','tester#baseline']);
+  assert.equal(final[0][1].state,'passed');
+  assert.deepEqual(final[2].map(c=>c.key),['system']);
+  assert.deepEqual(final[3].map(c=>c.key),['tester#1','tester#2']);
+  assert.deepEqual(final[3].map(c=>c.state),['passed','failed']);
+  const rework=handoffRows(roles,atFrame(source,returned));
+  assert.deepEqual(rework[0].map(c=>c.state),['passed','passed']);
+  assert.equal(rework[3][1].state,'returned');
+  const next=handoffRows(roles,atFrame(source,retry));
+  assert.deepEqual(next[0].map(c=>c.key),['lead','tester#baseline']);
+  assert.equal(next[0][1].state,'passed');
+  assert.deepEqual(planRoute(next[0]).outgoing.map(c=>c.key),['tester#baseline']);
+  assert.deepEqual(next[1].map(c=>c.state),['active','active']);
+  assert.deepEqual(next[3].map(c=>c.key),['tester']);
+  assert.equal(next.flat().filter(c=>c.key==='tester#baseline').length,1);
+});
+
+test('входная проверка видна в текущем состоянии по назначению и по событиям без workers',()=>{
+  const worker={key:'tester#baseline',title:'Входная проверка',status:'running'};
+  const live={...job,state:'running',stage:'plan',history:[],workers:{reproduce:[worker]}};
+  assert.deepEqual(graph(roles,live)[0].map(c=>c.state),['passed','active']);
+  const started={...live,workers:{},history:[{role:'tester#baseline',text:'Начало'}]};
+  assert.deepEqual(graph(roles,started)[0].map(c=>c.state),['passed','active']);
+  const complete={...started,history:[...started.history,{role:'tester#baseline',text:'Недостаточно данных'}]};
+  assert.deepEqual(graph(roles,complete)[0].map(c=>c.state),['passed','passed']);
 });
 
 test('directed transitions use recorded causes only',()=>{

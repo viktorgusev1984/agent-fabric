@@ -1,6 +1,6 @@
 import {badge,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {atFrame,column,phase,handoffRows,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
+import {atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
 import type {Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type Team={lead_model?:string;projects?:{id:string;repository:string;base:string}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
@@ -8,7 +8,7 @@ type Index={target:{repository:string;base:string;paths:string[]}|null;teams:Tea
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
-const names:Record<string,string>={lead:'Руководитель',tester:'Тестировщик',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
+const names:Record<string,string>={lead:'Руководитель',tester:'Тестировщик',[baselineKey]:'Входная проверка',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
 let job:Job|undefined,team:Team|undefined,creating=false,busy=false,epoch=0;
 function node(tag:string,text:string,cls=''){
   const n=document.createElement(tag); n.textContent=text; n.className=cls; return n;
@@ -92,8 +92,12 @@ function connect(frame?:Frame){
   const rows=phases.map(group=>[...group.querySelectorAll(':scope > .tier > button,:scope > .check-panel')].map(b=>{
     const rect=b.getBoundingClientRect();
     const x=(rect.left-bounds.left)*scale,y=(rect.top-bounds.top)*scale;
-    return vertical?{start:y,end:y+rect.height*scale,mid:x+rect.width*scale/2,outer:x+rect.width*scale}:
-      {start:x,end:x+rect.width*scale,mid:y+rect.height*scale/2,outer:y+rect.height*scale};
+    const w=rect.width*scale,h=rect.height*scale;
+    return {
+      start:vertical?y:x,end:vertical?y+h:x+w,
+      mid:vertical?x+w/2:y+h/2,outer:vertical?x+w:y+h,
+      centerX:x+w/2,top:y,bottom:y+h,active:b.classList.contains('active')
+    };
   }));
   if(rows.some(r=>!r.length))return;
   const ns='http://www.w3.org/2000/svg';
@@ -124,6 +128,18 @@ function connect(frame?:Frame){
     const size=vertical?4:6;
     line('M'+point(u-sign*size,v-size*.64)+' L'+point(u,v)+' L'+point(u-sign*size,v+size*.64),color,2);
   }
+  const streaming=!motion.matches&&!el('flow').classList.contains('frozen');
+  const plan=planRoute(rows[0]);
+  // Внутри первой фазы направление всегда вертикальное, даже на широком экране.
+  for(const {from,to} of plan.links){
+    const x=to.centerX,tip=to.top-4;
+    const d='M'+from.centerX+' '+from.bottom+' L'+x+' '+tip;
+    line(d);
+    line('M'+(x-4)+' '+(tip-6)+' L'+x+' '+tip+' L'+(x+4)+' '+(tip-6),'#97acce',2);
+    if(to.active&&streaming)line(d,'#4166e8',2.4).classList.add('stream');
+  }
+  // Шина, стрелки и анимация передачи начинаются только от последнего узла.
+  rows[0]=plan.outgoing;
   const buses:number[]=[];
   for(let i=1;i<rows.length;i++){
     const left=rows[i-1],right=rows[i];
@@ -146,7 +162,7 @@ function connect(frame?:Frame){
       const a=left[k%left.length],b=right[k%right.length];
       const d='M'+point(a.end,a.mid)+' L'+point(mid,a.mid)+' L'+point(mid,b.mid)+' L'+point(b.start-5,b.mid);
       const busy=phases[i].querySelector('.active');
-      if(busy&&!motion.matches&&!el('flow').classList.contains('frozen')&&
+      if(busy&&streaming&&
         (i!==1||phases[i].querySelectorAll('button')[k].classList.contains('active'))){
         line(d,'#4166e8',2.4).classList.add('stream');
       }
@@ -211,10 +227,11 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   }
   const local=j?.improvement&&!j.improvement.auto_merge;
   const title=i===5&&!local?'GitHub':c.title;
-  const sub=i===0?(j?.stage==='assess'?'Оценка улучшения':'План и критерии'):
+  const sub=c.key===baselineKey?'Тестировщик · до разработки':
+    i===0?(j?.stage==='assess'?'Оценка улучшения':'План и критерии'):
     i===5?(local?'Ветка improvement':j?.pr?'PR #'+j.pr:'Pull request'):
     c.invited?'Приглашён':'В команде';
-  const status=c.state==='passed'?(i===0?'План готов':i===5&&j?label(j):'Готово'):c.status.replace(/^↶ /,'');
+  const status=c.state==='passed'?(c.key==='lead'?'План готов':c.key===baselineKey?'Завершена':i===5&&j?label(j):'Готово'):c.status.replace(/^↶ /,'');
   button.replaceChildren(node('strong',title),node('span',sub,'sub'),node('small',status));
   if(i===1)button.prepend(signal);
   button.title=[title,sub,status].join(' · ');
@@ -223,6 +240,14 @@ function draw(rows:Card[][],j?:Job){
   const tiers=el('flow').querySelectorAll<HTMLElement>('.tier');
   rows.forEach((row,i)=>{
     const group=tiers[i];
+    if(i===0){
+      const sequential=row.length>1;
+      group.style.display=sequential?'grid':'';
+      group.style.gridTemplateColumns=sequential?'minmax(0, 1fr)':'';
+      group.style.gridAutoFlow=sequential?'row':'';
+      group.style.justifyItems=sequential?'center':'';
+      group.style.rowGap=sequential?'28px':'';
+    }
     const existing=new Map([...group.querySelectorAll('button')].map(b=>[b.dataset.id,b]));
     for(const [k,c] of row.entries()){
       const id=i+'/'+c.key;
