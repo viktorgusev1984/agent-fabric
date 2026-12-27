@@ -508,7 +508,7 @@ async function generationFixture(t: TestContext) {
   return { calls, answers, settings, cli, args, send, http };
 }
 
-test('development MCP delegates to the worker, rechecks revisions and merges only the reviewed tree', async t => {
+async function developmentFixture(t:TestContext) {
   const { answers, calls, settings } = await generationFixture(t);
   const dir = home(t);
   const origin = join(dir, 'project');
@@ -527,10 +527,11 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
 `);
   git('init','-q','-b','main');
   writeFileSync(join(origin,'index.ts'),'initial');
-  git('add','index.ts');
+  writeFileSync(join(origin,'extra.ts'),'untouched');
+  git('add','index.ts','extra.ts');
   git('commit','-qm','Initial');
   writeFileSync(settings.FABRIC_DEVELOPMENT_FILE!, JSON.stringify({
-    repository:'example/project',base:'main',paths:['index.ts'],check:['/bin/cat','index.ts']
+    repository:'example/project',base:'main',paths:['index.ts','extra.ts'],check:['/bin/cat','index.ts']
   }));
   writeFileSync(join(dir,'gh'), `#!/usr/bin/env node
 const fs=require('node:fs'), {execFileSync}=require('node:child_process');
@@ -560,6 +561,65 @@ else if(method==='POST' && path==='pulls'){
     ['--home',db,'mcp',...(development?['--development']:[])],{env:settings,encoding:'utf8',
       input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})+'\n'})).result;
   assert.ok(mcp('factory_list',{},false).isError);
+  async function until(id:string,fn:(x:any)=>boolean){
+    for(let i=0;i<800;i++){
+      const data=await request('api/factories/'+id);
+      if(fn(data))return data;
+      if(data.state==='paused')assert.fail(JSON.stringify(data.history.slice(-4)));
+      await delay(100);
+    }
+    assert.fail('timeout waiting for '+id);
+  }
+  return {answers,calls,request,mcp,git,until};
+}
+
+test('factory delegates after repeated failures and learns independently for the next job',async t=>{
+  const {answers,calls,request,mcp,git,until}=await developmentFixture(t);
+  const pass={verdicts:[true],reason:'ok'};
+  const edit=(path:string,old:string,value:string)=>({summary:path,edits:[{path,old,new:value}]});
+  const plan={criteria:['new value'],files:['index.ts','extra.ts']};
+  const teamDef={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}};
+  answers.push(...[
+    teamDef,plan,edit('index.ts','missing','first'), edit('index.ts','again','bad'),
+    edit('extra.ts','untouched','forbidden'),edit('index.ts','initial','first'),
+    edit('extra.ts','untouched','second'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=mcp('factory_start',{team:team.id,message:'local-only change'}).structuredContent;
+  const done=await until(job.id,j=>j.state==='merged');
+  assert.equal(git('show',done.merged+':index.ts'),'first');
+  assert.equal(git('show',done.merged+':extra.ts'),'second');
+  assert.deepEqual(done.adaptation.parts,[['index.ts'],['extra.ts']]);
+  assert.equal(done.adaptation.current,2);
+  assert.ok(done.adaptation.setbacks>=2);
+  assert.ok(done.history.some((e:any)=>e.role==='developer#2'));
+  assert.equal(answers.length,0);
+  answers.push(...[teamDef,{question:'Hold'}].map(x=>JSON.stringify(x)));
+  const another=await request('api/factories/create',{message:'another software team'});
+  const other=await request('api/factories/start',{team:another.id,message:'different'});
+  await until(other.id,j=>j.state==='paused');
+  let teams:any[]=[];
+  for(let i=0;i<80;i++){
+    teams=(await request('api/factories')).teams;
+    if(teams.find(t=>t.id===team.id).experience?.learned?.length>0)break;
+    await delay(150);
+  }
+  const originTeam=teams.find(t=>t.id===team.id);
+  assert.equal(originTeam.jobs.length,1);
+  assert.deepEqual(originTeam.experience.learned.sort(),plan.files.slice().sort());
+  assert.equal(teams.find(t=>t.id===another.id).experience.learned.length,0);
+  answers.push(JSON.stringify(plan),JSON.stringify({ready:true}));
+  const next=await request('api/factories/start',{team:team.id,message:'new'});
+  const split=await until(next.id,j=>j.stage==='develop');
+  assert.equal(split.adaptation.setbacks,0);
+  assert.equal(split.adaptation.parts.length,2);
+  assert.equal(split.adaptation.current,0);
+  assert.ok(!JSON.stringify(calls.at(-1)).includes('local-only change'));
+  await request('api/factories/stop',{job:next.id,rev:split.rev});
+});
+
+test('development MCP delegates to the worker, rechecks revisions and merges only the reviewed tree', async t => {
+  const {answers,calls,request,mcp,git,until}=await developmentFixture(t);
   const patch=(old:string,value:string)=>({summary:'update',edits:[{path:'index.ts',old,new:value}]});
   const pass={verdicts:[true],reason:'ok'};
   answers.push(...[
@@ -573,19 +633,10 @@ else if(method==='POST' && path==='pulls'){
   assert.equal(mcp('factory_list',{}).structuredContent.teams[0].id,team.id);
   const job=mcp('factory_start',{team:team.id,message:'local-only change'}).structuredContent;
   await request('api/factories/start',{team:team.id,message:'duplicate'},409);
-  async function until(state:string){
-    for(let i=0;i<600;i++){
-      const data=await request('api/factories/'+job.id);
-      if(data.state===state)return data;
-      if(data.state==='paused')assert.fail(JSON.stringify(data.history.at(-1)));
-      await delay(100);
-    }
-    assert.fail('timeout waiting for '+state);
-  }
-  const paused=await until('paused');
+  const paused=await until(job.id,j=>j.state==='paused');
   await request('api/factories/resume',{job:job.id,rev:job.rev},409);
   await request('api/factories/message',{job:job.id,rev:paused.rev,message:'final'});
-  const done=await until('merged');
+  const done=await until(job.id,j=>j.state==='merged');
   assert.equal(done.iteration,2);
   assert.equal(done.url,'https://github.com/example/project/pull/7');
   assert.equal(done.merged,git('rev-parse','factory/'+job.id));

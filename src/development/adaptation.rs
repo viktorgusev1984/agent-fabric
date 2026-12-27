@@ -1,0 +1,314 @@
+use super::*;
+
+/// Only these aggregates cross job boundaries. Assignments are always per job.
+#[derive(Default, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+pub(super) struct Experience {
+    pub(super) learned: Vec<String>,
+    samples: usize,
+    saved: usize,
+    reviewed: usize,
+}
+impl Experience {
+    fn path(f: &Factory, team: &str) -> PathBuf {
+        f.root
+            .join("development")
+            .join(format!("{}.json", hash(&json!(team))))
+    }
+    pub(super) fn load(f: &Factory, team: &str) -> Self {
+        fs::File::open(Self::path(f, team))
+            .ok()
+            .and_then(|file| read_limited(file, 1024 * 1024).ok())
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self, f: &Factory, team: &str) -> Result<()> {
+        let path = Self::path(f, team);
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(tmp.as_file_mut(), self)?;
+        tmp.persist(path)?;
+        Ok(())
+    }
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Adaptation {
+    pub(super) parts: Vec<Vec<String>>,
+    pub(super) current: usize,
+    pub(super) setbacks: usize,
+    pub(super) experience: Experience,
+    pub(super) switches: usize,
+    // Only a change of strategy after solo difficulties is evidence for learning.
+    pub(super) delegated_after_stall: bool,
+}
+impl Adaptation {
+    pub(super) fn reset(&mut self) {
+        self.parts.clear();
+        self.current = 0;
+        self.setbacks = 0;
+        self.switches = 0;
+        self.delegated_after_stall = false;
+    }
+
+    /// Назначает части по явному плану руководителя.
+    ///
+    /// Требуются от 2 до 4 непустых групп; объединение путей групп после
+    /// сортировки должно в точности совпадать с отсортированными выбранными
+    /// файлами без дубликатов. Иначе части не меняются, возвращается ошибка.
+    pub(super) fn assign(&mut self, files: &[String], groups: Vec<Vec<String>>) -> Result<()> {
+        ensure!(
+            (2..=4).contains(&groups.len()),
+            "ожидается от 2 до 4 групп, получено {}",
+            groups.len()
+        );
+        ensure!(
+            groups.iter().all(|g| !g.is_empty()),
+            "группы не должны быть пустыми"
+        );
+        let mut flat: Vec<&String> = groups.iter().flatten().collect();
+        ensure!(
+            flat.iter().collect::<std::collections::HashSet<_>>().len() == flat.len(),
+            "пути в группах не должны повторяться"
+        );
+        flat.sort();
+        let mut selected: Vec<&String> = files.iter().collect();
+        selected.sort();
+        ensure!(
+            flat == selected,
+            "набор путей групп должен в точности совпадать с выбранными файлами"
+        );
+        self.parts = groups;
+        self.current = 0;
+        self.delegated_after_stall = false;
+        Ok(())
+    }
+
+    /// Решает, нужно ли разбить файлы на части, и строит части.
+    ///
+    /// Разбиение выполняется, если файлов больше одного и (руководитель запросил,
+    /// файлов не меньше четырёх или есть пересечение с опытом), либо при двух и более
+    /// затруднениях даже для одного файла. Группы — непересекающиеся упорядоченные
+    /// смежные наборы путей: не более четырёх групп размером `ceil(files/4)`;
+    /// при двух-четырёх файлах каждый файл получает отдельного разработчика.
+    pub(super) fn plan(&mut self, files: &[String], requested: bool) -> bool {
+        let overlaps_learned = files
+            .iter()
+            .any(|f| self.experience.learned.iter().any(|l| l == f));
+        let multi = files.len() > 1 && (requested || files.len() >= 4 || overlaps_learned);
+        let split = multi || (self.setbacks >= 2 && !files.is_empty());
+        if split {
+            self.delegated_after_stall = self.setbacks >= 2 || self.switches >= 3;
+            let chunk = files.len().div_ceil(4);
+            self.parts = files.chunks(chunk).map(|c| c.to_vec()).collect();
+            self.current = 0;
+        }
+        split
+    }
+
+    /// '#' cannot collide with a permanent specialist's identifier.
+    pub(super) fn role(&self) -> String {
+        if self.parts.is_empty() {
+            return "developer".to_string();
+        }
+        let base = if self.parts.len() == 1 { 2 } else { 1 };
+        format!("developer#{}", base + self.current)
+    }
+}
+
+// No job, model request, or write lock on the project database.
+// Merged jobs are immutable. Restarting also rebuilds missing snapshots.
+pub(super) fn background(f: Factory) {
+    std::thread::spawn(move || {
+        let mut seen = None;
+        loop {
+            if let Err(e) = refresh(&f, &mut seen) {
+                eprintln!("Фоновый анализ фабрик — {e}");
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
+
+fn refresh(f: &Factory, seen: &mut Option<i64>) -> Result<()> {
+    let db = f.db()?;
+    db.busy_timeout(Duration::ZERO)?;
+    let count = db.query_row(
+        "SELECT count(*) FROM dev_jobs WHERE state='merged'",
+        [],
+        |row| row.get(0),
+    )?;
+    if *seen == Some(count) {
+        return Ok(());
+    }
+    let teams = db
+        .prepare("SELECT DISTINCT team FROM dev_jobs WHERE state='merged'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for team in teams {
+        // Close the read cursor before analysis or filesystem access.
+        let docs = db
+            .prepare(
+                "SELECT doc FROM dev_jobs WHERE team=? AND state='merged'
+                      ORDER BY rowid DESC LIMIT 20",
+            )?
+            .query_map([&team], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let experience = evaluate(&docs);
+        if Experience::load(f, &team) != experience {
+            experience.save(f, &team)?;
+        }
+    }
+    *seen = Some(count);
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Outcome {
+    files: Vec<String>,
+    adaptation: Adaptation,
+}
+
+// Replay the peak file count per developer, not elapsed time.
+// A later clean solo completion supersedes a prior preference for splitting.
+fn evaluate(docs: &[Vec<u8>]) -> Experience {
+    let mut result = Experience::default();
+    let mut decisions = BTreeMap::new();
+    for doc in docs {
+        let Ok(Outcome {
+            files,
+            adaptation: a,
+        }) = serde_json::from_slice(doc)
+        else {
+            continue;
+        };
+        result.reviewed += 1;
+        if a.parts.is_empty() && a.setbacks == 0 && files.len() > 1 {
+            for file in files {
+                decisions.entry(file).or_insert(false);
+            }
+            continue;
+        }
+        if a.current != a.parts.len() || a.parts.len() < 2 || !a.delegated_after_stall {
+            continue;
+        }
+        let largest = a.parts.iter().map(Vec::len).max().unwrap_or(0);
+        if largest == 0 || largest >= files.len() {
+            continue;
+        }
+        if Adaptation::default().assign(&files, a.parts).is_err() {
+            continue;
+        }
+        result.samples += 1;
+        result.saved += files.len() - largest;
+        for file in files {
+            decisions.entry(file).or_insert(true);
+        }
+    }
+    result.learned = decisions
+        .into_iter()
+        .filter_map(|(path, use_split)| use_split.then_some(path))
+        .collect();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_learns_from_merges_without_changing_active_work() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let f = Factory::open(dir.path().into())?;
+        let db = f.db()?;
+        let mut seen = None;
+        for team in ["a", "b"] {
+            db.execute("INSERT INTO dev_teams VALUES(?,?)", params![team, b"{}"])?;
+        }
+        let mut merged = json!({"messages":["private"],"files":["a","b"],"adaptation":{"parts":[["a"],["b"]],"current":2,"setbacks":2}});
+        assert!(evaluate(&[serde_json::to_vec(&merged)?]).learned.is_empty());
+        merged["adaptation"]["delegated_after_stall"] = true.into();
+        let insert = |id: &str, team: &str, state: &str, doc: &V| {
+            db.execute(
+                "INSERT INTO dev_jobs(id,team,rev,state,doc) VALUES(?,?,1,?,?)",
+                params![id, team, state, serde_json::to_vec(doc).unwrap()],
+            )
+        };
+        insert("1", "a", "merged", &merged)?;
+        insert("2", "b", "running", &merged)?;
+        insert("3", "a", "running", &merged)?;
+        assert_eq!(Experience::load(&f, "a"), Experience::default());
+        refresh(&f, &mut seen)?;
+        let learned = Experience::load(&f, "a");
+        assert_eq!(learned.learned, ["a", "b"]);
+        assert_eq!(learned.saved, 1);
+        assert!(!serde_json::to_string(&learned)?.contains("private"));
+        assert_eq!(Experience::load(&f, "b"), Experience::default());
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM dev_jobs WHERE state='running' AND rev=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        let mut next = Adaptation {
+            experience: learned,
+            ..Default::default()
+        };
+        assert!(!next.plan(&["c".into(), "d".into()], false));
+        assert!(next.plan(&["a".into(), "d".into()], false));
+        insert("4", "a", "merged", &json!({"files":["a","b"]}))?;
+        refresh(&f, &mut seen)?;
+        assert!(Experience::load(&f, "a").learned.is_empty());
+        assert_eq!(next.parts.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn hires_are_bounded_and_reset_on_replan() {
+        let mut a = Adaptation::default();
+        let paths: Vec<_> = (0..24).map(|i| format!("file{i}")).collect();
+        assert!(!a.plan(&paths[..1], true));
+        assert!(!a.plan(&paths[..3], false));
+        assert!(a.plan(&paths[..4], false));
+        a.reset();
+        a.setbacks = 2;
+        assert!(a.plan(&paths[..1], false));
+        assert_eq!(a.role(), "developer#2");
+        assert!(a.delegated_after_stall);
+        a.reset();
+        a.switches = 3;
+        assert!(a.plan(&paths[..2], true));
+        assert!(a.delegated_after_stall);
+        a.reset();
+        assert!(!a.delegated_after_stall);
+        assert!(a.parts.is_empty());
+        assert_eq!(a.setbacks, 0);
+        for n in 2..=24 {
+            assert!(a.plan(&paths[..n], true));
+            assert!((2..=4).contains(&a.parts.len()));
+            assert_eq!(a.parts.concat(), paths[..n]);
+        }
+    }
+
+    #[test]
+    fn assign_groups_valid_and_invalid() {
+        let files = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let mut a = Adaptation::default();
+        let valid = vec![files[..2].to_vec(), files[2..].to_vec()];
+        a.assign(&files, valid.clone()).unwrap();
+        for groups in [
+            vec![files.to_vec()],
+            vec![files.to_vec(), vec![]],
+            vec![files.to_vec(), vec!["d".into()]],
+            vec![files[..1].to_vec(), files[2..].to_vec()],
+            vec![files[..1].to_vec(), files.to_vec()],
+        ] {
+            assert!(a.assign(&files, groups).is_err());
+            assert_eq!(a.parts, valid);
+        }
+    }
+}
