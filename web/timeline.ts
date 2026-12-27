@@ -3,7 +3,8 @@ export type Worker = {key:string;title:string;status:string};
 export type Log = {parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string};
 type Workers = Record<string,Worker[]>;
 type Batch = {completed?:number[];running?:number[];failed?:number[]};
-type Operation = {
+export type Operation = {
+  input_tokens?:number|null;cached_tokens?:number|null;output_tokens?:number|null;cpu_us?:number|null;stage?:string;rework?:boolean;
   role:string;name:string;elapsed_us:number;tokens:number|null;cost_micros:number|null;ok:boolean;
 };
 export type Frame = Batch & {
@@ -11,9 +12,10 @@ export type Frame = Batch & {
   seq:number;time:string;from:string|null;stage:string;state:string;iteration:number;
   kind:string;history_len:number;parts:number;pr:number|null;workers:Workers;
 };
-export type Summary = {id:string;project?:string;state:string;stage:string;title:string;rev:number};
+export type Summary = {id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
 export type Job = Summary & {
   target?:{repository:string;base:string};
+  usage?:import('./metrics.js').Report;
   improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];
   adaptation?:Batch & {current:number;parts:string[][];setbacks:number};
   team:string;iteration:number;history:Log[];url:string|null;pr:number|null;merged:string;

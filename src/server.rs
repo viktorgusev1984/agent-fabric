@@ -83,6 +83,21 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
                 include_str!("../web/index.html"),
             ));
         }
+        ["analytics.css"] => return Ok(asset("text/css", include_str!("../web/analytics.css"))),
+        #[cfg(web_assets)]
+        ["metrics.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/metrics.js"),
+            ));
+        }
+        #[cfg(web_assets)]
+        ["analytics.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/analytics.js"),
+            ));
+        }
         ["factories"] => {
             return Ok(asset(
                 "text/html; charset=utf-8",
@@ -133,6 +148,8 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
         }
         ["openapi.json"] => return Ok(asset("application/json", include_str!("openapi.json"))),
         ["api", "factories"] => development::list_all(f)?,
+        ["api", "factories", team, "analytics"] => development::analytics::read(f, team, false)?,
+        ["api", "factories", job, "usage"] => development::analytics::read(f, job, true)?,
         ["api", "factories", id] => development::status(f, id)?,
         ["api", "state"] => f.state()?,
         ["api", "examples", n @ ("gitlab" | "s3" | "empty")] => {

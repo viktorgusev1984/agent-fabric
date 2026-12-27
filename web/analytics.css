@@ -1,0 +1,499 @@
+.analytics {
+  --rule: #dbe4f3;
+  --p: clamp(16px, 3.35vw, 64px);
+  --ink: #152442;
+  --muted: #556985;
+  --blue: #3056ed;
+  color: var(--ink);
+  font-family:
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    Arial,
+    sans-serif;
+  min-width: 0;
+}
+dialog.analytics {
+  border: 0;
+  border-radius: 16px;
+  padding: 24px;
+  width: min(96vw, 1060px);
+  max-width: 96vw;
+  max-height: 94dvh;
+}
+dialog.analytics::backdrop {
+  background: #132a5155;
+}
+dialog#statsModal {
+  margin: 0;
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  padding: 0;
+  border-radius: 0;
+  background: #f5f8fe;
+}
+#rates {
+  width: min(96vw, 560px);
+}
+.statsHead {
+  background: white;
+  border-bottom: 1px solid var(--rule);
+  padding: 12px var(--p);
+}
+.statsHead strong {
+  font-size: 21px;
+  letter-spacing: -0.7px;
+}
+#statsName {
+  color: var(--muted);
+  font-size: 16px;
+  padding-left: 17px;
+  border-left: 1px solid #c5d2ec;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#closeStats,
+.analytics [data-close] {
+  font-size: 22px;
+  border: none;
+  box-shadow: none;
+  padding: 0 10px;
+}
+.analytics [data-formula] {
+  color: var(--blue);
+  font-weight: 650;
+}
+#factory {
+  padding: 20px var(--p);
+}
+.analytics .between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.analytics .top {
+  margin-bottom: 16px;
+}
+.analytics .panel,
+.analytics .stats {
+  border: 1px solid #dce5f4;
+  border-radius: 15px;
+  background: white;
+  box-shadow: 0 3px 6px #21366204;
+  margin-bottom: 16px;
+}
+.analytics .panel {
+  padding: 18px 22px;
+  min-width: 0;
+}
+.analytics .stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr));
+  row-gap: 12px;
+  padding: 15px 0;
+}
+.analytics .metric {
+  border-left: 1px solid var(--rule);
+  padding: 0 clamp(10px, 1.4vw, 25px);
+  min-width: 0;
+}
+.metric:first-child {
+  border: 0;
+}
+.metric small,
+.analytics .sm {
+  display: block;
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 13px;
+}
+.metric b {
+  display: block;
+  font-size: clamp(20px, 1.85vw, 32px);
+  line-height: 1.55;
+  letter-spacing: -0.7px;
+  overflow-wrap: anywhere;
+}
+.metric .sm,
+.analytics .foot,
+#trendFoot {
+  font-size: 12px;
+}
+#compactStats .metric b,
+#interval .metric b {
+  font-size: 19px;
+}
+#compactStats .stats {
+  margin: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(139px, 100%), 1fr));
+}
+#taskSummary {
+  padding: 0 var(--pad);
+}
+#taskSummary .stats {
+  background: #f7faff;
+}
+#taskBreakdown {
+  padding: 0 var(--pad) 14px;
+}
+#taskBreakdown h2 {
+  font-size: 18px;
+}
+#taskBreakdown .between {
+  border-top: 1px solid var(--rule);
+  padding-top: 12px;
+}
+#expanded .tier .nodeUsage {
+  margin-left: auto;
+  font-size: 0.81em;
+  white-space: nowrap;
+  color: var(--ink);
+}
+#expanded .tier small {
+  flex-wrap: wrap;
+}
+#expanded .check-panel button {
+  flex-wrap: wrap;
+}
+#expanded #fullStats {
+  font-weight: 650;
+  color: var(--blue);
+  min-height: 32px;
+  padding: 5px 9px;
+}
+.analytics .pair {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr;
+  gap: 16px;
+}
+.analytics h2 {
+  font-size: 19px;
+}
+.analytics .panel select,
+.filters select {
+  font-weight: 600;
+  min-height: 33px;
+  padding: 5px 8px;
+}
+#statsNotice:not(:empty) {
+  margin-bottom: 14px;
+}
+#chartLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  margin-top: 8px;
+  font-size: 13px;
+}
+#chartLegend span:before {
+  content: '';
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  margin-right: 6px;
+  background: var(--c);
+}
+#plot svg {
+  width: 100%;
+  display: block;
+  overflow: visible;
+}
+#plot text {
+  fill: var(--muted);
+  font-size: 11px;
+}
+#plot g[data-bin] {
+  cursor: pointer;
+}
+#plot g[data-bin]:hover .target,
+#plot g[data-bin]:focus .target {
+  fill: #4a71e511;
+}
+.analytics .scroll {
+  overflow-x: auto;
+  margin-top: 8px;
+}
+.analytics table {
+  width: 100%;
+  border-collapse: collapse;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.analytics :is(td, th) {
+  padding: 8px 10px;
+  text-align: right;
+  border-bottom: 1px solid #e8edf7;
+}
+.analytics th {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--muted);
+}
+.analytics tr > *:first-child {
+  text-align: left;
+  padding-left: 2px;
+}
+.analytics tr > *:last-child {
+  padding-right: 3px;
+}
+.analytics tfoot td {
+  font-weight: bold;
+  background: #f4f7ff;
+  border-top: 1px solid #d3def6;
+}
+.analytics .compare tr > * {
+  padding: 7px 3px;
+}
+.analytics .compare td:last-child {
+  font-weight: bold;
+}
+.analytics .sm.foot {
+  margin-top: 11px;
+}
+.analytics .good {
+  color: #087d65;
+}
+.analytics .warn {
+  color: #ad520e;
+}
+.analytics .tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+.analytics .tabs button {
+  padding: 5px 12px;
+  border: 0;
+  min-height: 30px;
+  color: var(--muted);
+  font-weight: bold;
+  background: #f2f5fb;
+}
+.analytics .tabs button[aria-pressed='true'] {
+  color: white;
+  background: var(--blue);
+}
+.analytics .tabs button:hover:not([aria-pressed='true']) {
+  color: var(--blue);
+}
+.analytics .tinyBar {
+  background: #edf1fa;
+  display: inline-flex;
+  width: clamp(44px, 6.8vw, 130px);
+  height: 7px;
+  border-radius: 8px;
+  margin-right: 12px;
+  vertical-align: 2px;
+  overflow: hidden;
+}
+.analytics .tinyBar span {
+  height: 100%;
+  border-radius: 8px;
+  background: #4165f1;
+}
+.analytics .jobLink {
+  padding: 0;
+  min-height: 25px;
+  border: 0;
+  box-shadow: none;
+  font-weight: 600;
+  color: var(--blue);
+  max-width: 320px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  display: block;
+}
+.analytics tbody tr:hover td {
+  background: #f6f9ff;
+}
+#rates form {
+  display: grid;
+  gap: 10px;
+  margin-top: 16px;
+}
+#rates label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+#rates input[type='number'] {
+  width: 119px;
+  text-align: right;
+}
+#rates output {
+  background: #eff4ff;
+  padding: 13px;
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1100px) {
+  .analytics .pair {
+    grid-template-columns: 1.18fr 1fr;
+  }
+  .analytics .panel {
+    padding: 14px;
+  }
+  .analytics .compare :is(td, th) {
+    font-size: 12px;
+  }
+}
+@media (max-width: 950px) {
+  .analytics .pair {
+    display: block;
+  }
+  .analytics .stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 760px) {
+  .analytics .stats,
+  #compactStats .stats {
+    grid-template-columns: 1fr 1fr;
+    padding: 12px 0;
+  }
+  .analytics .metric:nth-child(odd) {
+    border: none;
+  }
+  .analytics .metric:last-child:nth-child(odd) {
+    grid-column: span 2;
+  }
+  .analytics .metric b {
+    font-size: 19px;
+  }
+  .analytics .metric .sm {
+    font-size: 11px;
+  }
+  .analytics .panel {
+    padding: 13px 10px;
+  }
+  .analytics .panel h2 {
+    font-size: 16px;
+  }
+  .analytics .tabs button {
+    font-size: 12px;
+    padding: 5px 8px;
+  }
+  .analytics .scroll table {
+    font-size: 12px;
+  }
+  .analytics .scroll tr > *:first-child {
+    position: sticky;
+    left: 0;
+    background: white;
+    box-shadow: 4px 0 4px #172b5007;
+    padding-right: 10px;
+    max-width: 162px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .analytics .jobLink {
+    max-width: 145px;
+  }
+  .analytics .filters {
+    gap: 7px;
+  }
+  .analytics .filters select {
+    font-size: 12px;
+    flex: 1;
+  }
+  .analytics .compare tr > * {
+    font-size: 11px;
+    padding-inline: 1px;
+  }
+  .statsHead {
+    gap: 6px;
+  }
+  .statsHead strong {
+    font-size: 17px;
+  }
+  #statsName {
+    flex-basis: 50%;
+  }
+  .statsHead button {
+    padding: 5px 8px;
+    min-height: 30px;
+  }
+  #closeStats {
+    margin-left: auto;
+  }
+  dialog.analytics {
+    padding: 14px;
+  }
+}
+
+@media (min-width: 761px) {
+  #expanded .task-heading {
+    padding-block: 14px;
+  }
+  #expanded #taskSummary .stats {
+    padding-block: 9px;
+  }
+  #expanded .task-map {
+    min-height: 320px;
+    padding-block: 62px 76px;
+    font-size: clamp(13px, 1.08vw, 18px);
+  }
+  #expanded .phase > h3 {
+    top: 18px;
+  }
+  #expanded .tier button {
+    padding-block: 0.8em;
+  }
+  #expanded .developers {
+    gap: 15px;
+  }
+  #expanded .check-panel {
+    padding: 0.75em;
+  }
+  #expanded .check-panel button {
+    gap: 0.52em;
+    font-size: 0.95em;
+    padding: 0.46em 0.1em;
+  }
+  #expanded #story {
+    padding-block: 13px;
+  }
+  #expanded #loop {
+    bottom: 51px;
+  }
+  #expanded #eventLine p {
+    margin-block: 5px;
+  }
+}
+.analytics td:last-child {
+  color: inherit;
+}
+.analytics th {
+  background: white;
+}
+.analytics .metric b {
+  line-height: 1.42;
+}
+#rates input[type='checkbox'] {
+  width: 17px;
+}
+
+#expanded #loop {
+  display: block;
+  border: none;
+  background: none;
+  min-height: 0;
+  padding: 0;
+  line-height: 1.3;
+}
+#expanded #loop:disabled {
+  opacity: 1;
+}
+#expanded #loop:not(:disabled):hover {
+  text-decoration: underline;
+}

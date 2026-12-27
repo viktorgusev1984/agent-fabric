@@ -207,7 +207,10 @@ fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
                     }
                     _ => bail!("{fail}"),
                 },
-                Some("turn.completed") => complete = true,
+                Some("turn.completed") => {
+                    report_usage(&e, 1);
+                    complete = true
+                }
                 _ => bail!("{fail}"),
             }
         }
@@ -219,15 +222,7 @@ fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
 }
 
 pub fn report_usage(result: &V, calls: u64) {
-    let tokens = result["usage"]["total_tokens"].as_u64().or_else(|| {
-        result["stats"]["models"]
-            .as_object()?
-            .values()
-            .map(|m| m["tokens"]["total"].as_u64())
-            .try_fold(0u64, |sum, n| sum.checked_add(n?))
-            .filter(|n| *n > 0)
-    });
-    overview::reported_batch(calls, tokens, result["usage"]["cost_micros"].as_u64());
+    overview::provider_usage(result, calls);
 }
 
 pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) -> Result<String> {

@@ -1,0 +1,122 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  metrics,
+  projection,
+  totals,
+  defaults,
+  estimate,
+  series,
+  day,
+  selectPeriod,
+} from '../dist/metrics.js';
+
+const start = Date.UTC(2026, 0, 1);
+const iso = (ms: number) => new Date(start + ms).toISOString();
+const sample = {
+  role: 'lead',
+  name: 'model',
+  tokens: 12000,
+  input_tokens: 11000,
+  cached_tokens: 2000,
+  output_tokens: 1000,
+  elapsed_us: 8000000,
+  seq: 1,
+  time: iso(1),
+  ok: true,
+};
+const task = {
+  id: 'a',
+  state: 'merged',
+  started: iso(0),
+  last: iso(9000),
+  returns: 0,
+  retries: 0,
+  ops: [sample],
+};
+
+test('a cache hit is not charged twice and missing counters are not free', () => {
+  assert.deepEqual(estimate(task.ops, defaults), { kopecks: 240, partial: false });
+  const unknown = { ...sample, cached_tokens: null };
+  assert.equal(estimate([unknown], defaults).partial, true);
+  assert.equal(estimate([unknown], [200, 200, 500, 0, 0, 0, 0, 0]).kopecks, 270);
+  assert.equal(estimate([sample], [0, 0, 0, 0, 0, 0, 1, 0]).partial, true);
+  assert.equal(estimate([{ ...sample, name: 'github' }], [0, 0, 0, 0, 0, 0, 0, 3]).kopecks, 300);
+  assert.equal(
+    estimate(Array(100).fill({ ...sample, input_tokens: 100, cached_tokens: 0, output_tokens: 0 }), defaults)
+      .kopecks,
+    200,
+  );
+});
+
+test('one accepted result absorbs retries and cancellations while wall time stays independent', () => {
+  const jobs = [
+    task,
+    {
+      ...task,
+      id: 'b',
+      state: 'stopped',
+      returns: 1,
+      last: iso(31000),
+      ops: [sample, { ...sample, rework: true, ok: false }],
+    },
+  ];
+  const s = metrics(jobs);
+  assert.deepEqual(
+    [s.n, s.ok, s.first, s.returned, s.perOk, s.median, s.p90],
+    [2, 1, 50, 50, 36000, 9000, 31000],
+  );
+  assert.equal(s.rework.value, 12000);
+  assert.equal(s.time, 24000000);
+  assert.equal(metrics(jobs.slice(1)).perOk, null);
+  assert.equal(metrics([]).median, null);
+});
+
+test('a legacy total survives missing breakdown, incomplete averages and missing CPU', () => {
+  const m = metrics([
+    task,
+    {
+      ...task,
+      ops: [{ ...sample, input_tokens: null, output_tokens: null, cached_tokens: null, tokens: 3000 }],
+    },
+  ]);
+  assert.equal(m.total.value, 15000);
+  assert.deepEqual(m.avgIn, { value: 11000, n: 1 });
+  assert.equal(m.input.missing, 1);
+  assert.equal(m.cpu.missing, 2);
+  assert.equal(totals([{ ...sample, tokens: null }]).total.value, 12000);
+  assert.equal(metrics([{ ...task, partial: true }]).avg.value, null);
+  assert.equal(
+    metrics([{ ...task, ops: [{ ...sample, tokens: null, input_tokens: null }] }]).incomplete,
+    true,
+  );
+});
+
+test('UTC period boundaries separate operation time from completion and retain empty days', () => {
+  const jobs = [
+    { ...task, last: iso(day), ops: [sample, { ...sample, time: iso(day) }] },
+    { ...task, state: 'running', ops: [sample] },
+  ];
+  const bins = series(jobs, start, start + 3 * day, false);
+  assert.deepEqual(
+    bins.map((b) => b.jobs.length),
+    [0, 1, 0],
+  );
+  assert.equal(bins[1].jobs[0].ops.length, 2);
+  assert.deepEqual(
+    selectPeriod(jobs, start, start + day, true).map((x) => x.ops.length),
+    [1, 1],
+  );
+  assert.equal(selectPeriod(jobs, start + day, start + day * 2, true)[0].ops.length, 1);
+  assert.equal(jobs[0].ops.length, 2);
+});
+test('replay has no future or detached charges, live includes both', () => {
+  const j = {
+    ...task,
+    rev: 1,
+    history: [],
+    usage: { ...task, ops: [sample, { ...sample, seq: 2 }, { ...sample, seq: null }] },
+  };
+  assert.deepEqual(projection(j, true).ops, [sample]);
+  assert.equal(projection(j, false).ops.length, 3);
+});

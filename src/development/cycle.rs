@@ -37,6 +37,7 @@ impl Job {
         hired
     }
     pub(super) fn rework(&mut self, role: &str, reason: &str) {
+        self.profile.through = Some(self.profile.through.unwrap_or(self.stage).max(self.stage));
         self.workers.clear();
         if matches!(self.stage, Check | Test | Critic | Merge) {
             self.adaptation.rejected_tree.clone_from(&self.tree);
@@ -110,7 +111,14 @@ fn rejected_reason(v: &V) -> Result<String> {
         Ok(format!("Не выполнены критерии {numbers}. {reason}"))
     }
 }
-fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -> Result<()> {
+fn develop(
+    t: &Team,
+    j: &mut Job,
+    w: &Workspace,
+    db: &Connection,
+    request: &V,
+    meter: analytics::Meter,
+) -> Result<()> {
     let a = &mut j.adaptation;
     if a.completed.is_empty() && a.current > 0 {
         // Sequential jobs saved by an earlier release completed a prefix.
@@ -196,7 +204,7 @@ fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -
                 let model = j.developer_model(t, i).clone();
                 scope.spawn(move || {
                     let reply =
-                        timeline::measure(&key, "model", || ask(&model, &instruction, &payload));
+                        meter.measure(&key, "model", || ask(&model, &instruction, &payload));
                     let _ = sender.send((i, reply));
                 });
             }
@@ -353,7 +361,13 @@ fn verify_candidate(j: &Job, w: &Workspace) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Result<()> {
+pub(super) fn step(
+    t: &Team,
+    j: &mut Job,
+    w: &Workspace,
+    db: &Connection,
+    meter: analytics::Meter,
+) -> Result<()> {
     projects::revalidate(t, j, &w.policy)?;
     if j.base.is_empty() || matches!(j.stage, Publish | Merge) {
         projects::check_remote(w)?;
@@ -386,7 +400,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
         )
     };
     match j.stage {
-        Assess => maintenance::assess(t, j, w)?,
+        Assess => maintenance::assess(t, j, w, meter)?,
         Plan => {
             let inventory = w.candidates()?;
             let learned: Vec<_> = j
@@ -396,7 +410,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                 .iter()
                 .filter(|p| inventory.contains_key(*p))
                 .collect();
-            let (response, op) = timeline::measure("lead", "model", || {
+            let (response, op) = meter.measure("lead", "model", || {
                 ask_role(
                     "lead",
                     r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide staffing yourself. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
@@ -458,7 +472,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
             );
             j.stage = Develop;
         }
-        Develop => develop(t, j, w, db, &request)?,
+        Develop => develop(t, j, w, db, &request, meter)?,
         Check => {
             let base = j.base.clone();
             j.workers.insert(
@@ -480,15 +494,13 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                 let (send, recv) = std::sync::mpsc::channel::<Outcome>();
                 let s = send.clone();
                 scope.spawn(move || {
-                    let _ = s.send(Outcome::Diff(timeline::measure(
-                        "check#diff",
-                        "diff",
-                        || w.diff(&base),
-                    )));
+                    let _ = s.send(Outcome::Diff(
+                        meter.measure("check#diff", "diff", || w.diff(&base)),
+                    ));
                 });
                 let s = send.clone();
                 scope.spawn(move || {
-                    let _ = s.send(Outcome::Check(timeline::measure(
+                    let _ = s.send(Outcome::Check(meter.measure(
                         "check#project",
                         "check",
                         || w.check(),
@@ -611,7 +623,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                     .clone();
                     scope.spawn(move || {
                         let reply =
-                            timeline::measure(key, "model", || ask(&model, &instruction, &data));
+                            meter.measure(key, "model", || ask(&model, &instruction, &data));
                         let _ = sender.send((idx, reply));
                     });
                 }
@@ -695,11 +707,11 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
         Publish => {
             // Ожидаемую базу и происхождение новой истории проверяет единая
             // процедура публикации под блокировкой назначения.
-            projects::publish(t, j, w)?;
+            projects::publish(t, j, w, meter)?;
         }
         Merge => {
             projects::revalidate(t, j, &w.policy)?;
-            w.merge(j)?;
+            w.deliver(j, meter)?;
         }
         Done => bail!("Задача завершена"),
     }
@@ -847,10 +859,12 @@ fn main() {
             Path::new(w.git(&["--exec-path"], "")?.trim()),
             root.as_path()
         );
+        let job_id = j.id.clone();
+        let meter = analytics::Meter::new(&f, &job_id, Stage::Publish, None, 0);
         let refresh = |job: &mut Job, next: &str| -> Result<bool> {
             let previous = job.base.clone();
             fs::write(root.join("base"), next)?;
-            step(&t, job, &w, &db)?;
+            step(&t, job, &w, &db, meter)?;
             Ok(job.base != previous)
         };
         w.git(&["config", "--local", "user.name", "Test"], "")?;
@@ -891,12 +905,12 @@ fn main() {
         let mut missing_base: Job = serde_json::from_slice(&snapshot)?;
         missing_base.base.clear();
         let before = serde_json::to_vec(&missing_base)?;
-        assert!(step(&t, &mut missing_base, &w, &db).is_err());
+        assert!(step(&t, &mut missing_base, &w, &db, meter).is_err());
         assert_eq!(serde_json::to_vec(&missing_base)?, before);
         for rule in ["insteadOf", "pushInsteadOf"] {
             let key = format!("url.file:///unauthorized/.{rule}");
             w.git(&["config", "--local", &key, "https://github.com/"], "")?;
-            let error = step(&t, &mut j, &w, &db).unwrap_err();
+            let error = step(&t, &mut j, &w, &db, meter).unwrap_err();
             assert!(error.to_string().contains("Перенаправление"));
             assert_eq!(serde_json::to_vec(&j)?, snapshot);
             w.git(&["config", "--local", "--unset-all", &key], "")?;

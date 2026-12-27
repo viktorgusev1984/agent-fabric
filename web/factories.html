@@ -7,6 +7,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/app.css">
   <script type="module" src="/factories.js"></script>
+  <link rel="stylesheet" href="/analytics.css">
   <style>
     .wrap {width: calc(100% - 2 * clamp(12px, 2vw, 40px)); max-width: none}
     main.wrap {padding:30px 0 64px}
@@ -278,6 +279,7 @@
           <span id="jobRef"></span><h2 id="mapTask"></h2>
           <div class="attempt"><strong id="iteration"></strong><span id="state" role="status"></span></div>
         </div>
+        <div class="analytics" id="taskSummary" hidden></div>
         <div class="full">
           <div class="full-flow">
             <div class="canvas" tabindex="0" aria-label="Прокрутка схемы">
@@ -292,7 +294,7 @@
                   </div>
                 </div>
                 <div class="phase"><h3>04　Результат</h3><div class="tier"></div></div>
-                <span id="loop"></span>
+                <button id="loop" type="button" disabled></button>
               </div>
             </div>
             <div id="story">
@@ -324,6 +326,7 @@
                 </div>
               </div>
             </div>
+            <div class="analytics" id="taskBreakdown" hidden></div>
           </div>
           <div class="full-side">
             <div id="detail" hidden></div>
@@ -338,16 +341,18 @@
       </section>
       <section id="compact" class="card" hidden>
         <div class="row"><h2 class="fill" id="cTitle"></h2><strong id="cState" role="status" aria-live="polite"></strong></div>
-        <div class="row"><a class="link" id="cSourceJob" hidden></a><div class="fill"></div><button id="editBtn" aria-label="Редактировать фабрику">Изменить</button><button id="clone" aria-label="Клонировать фабрику">Клонировать</button><button id="expand" class="primary">На весь экран</button></div>
+        <div class="row"><a class="link" id="cSourceJob" hidden></a><div class="fill"></div><button id="editBtn" aria-label="Редактировать фабрику">Изменить</button><button id="clone" aria-label="Клонировать фабрику">Клонировать</button><button id="statistics">Статистика фабрики</button><button id="expand" class="primary">На весь экран</button></div>
         <div class="canvas"><div id="compactFlow" class="compact-map" aria-label="Схема задачи"></div></div>
       </section>
       <section class="card stack" id="conversation" hidden>
         <div class="row"><h2 class="fill">Задача</h2><a id="pr" class="link" target="_blank" rel="noopener noreferrer"></a><button id="stop" class="danger">Остановить</button><button id="resume">Продолжить</button></div>
         <details id="candidate" hidden><summary>Посмотреть проверенные изменения</summary><pre style="overflow:auto;max-height:450px"></pre></details>
+        <div class="analytics" id="compactStats"></div>
         <div id="badges" class="badges"></div>
         <div id="feed" role="log"></div>
         <form id="send">
           <label id="projectField" hidden>Проект <select id="destination"></select></label>
+          <label id="categoryLabel">Тип задачи<select id="category"><option value="general">Без категории</option><option value="feature">Новая функция</option><option value="fix">Исправление</option><option value="test">Тесты</option><option value="docs">Документация</option></select></label>
           <textarea id="message" rows="3" placeholder="Напишите требования или уточните задачу…" aria-label="Сообщение" required></textarea>
           <div class="row"><p id="consent" class="fill"></p><button class="primary" id="submit"></button></div>
         </form>
@@ -368,10 +373,37 @@
       <button id="current">Сейчас</button>
       <button id="replay">История</button>
     </div>
-    <button id="allTeams" aria-pressed="false">Все фабрики</button>
+    <button id="fullStats">Статистика</button><button id="allTeams" aria-pressed="false">Все фабрики</button>
     <button id="collapse" aria-label="Свернуть" title="Свернуть">×</button>
   </div>
   <div id="overview" hidden></div>
   <div id="expandedSlot"></div>
 </dialog>
+<dialog id="statsModal" class="analytics" aria-label="Статистика фабрики">
+  <div class="statsHead row">
+    <strong>Agent Fabric</strong><span id="statsName" class="fill"></span>
+    <button id="reloadStats" aria-label="Обновить статистику">↻ Обновить</button>
+    <button data-formula>ƒx Формула</button>
+    <button id="closeStats" aria-label="Закрыть статистику">×</button>
+  </div>
+<main id="factory">
+<div class="between top"><div><h1>Статистика фабрики</h1><div id="range" class="meta"></div></div>
+<div class="row filters">
+<select id="basis" aria-label="Основа выборки"><option value="closed">Завершённые задачи</option><option value="activity">По дате операции</option></select>
+<select id="kind" aria-label="Тип задачи"><option value="all">Основные задачи</option><option value="both">Включая улучшения</option><option value="feature">Новые функции</option><option value="fix">Исправления</option><option value="test">Тесты</option><option value="docs">Документация</option><option value="general">Без категории</option><option value="improvement">Улучшения в фоне</option></select>
+<select id="period" aria-label="Период"><option value="0">За всё время</option><option value="90">90 дней</option><option value="30">30 дней</option><option value="7">7 дней</option></select></div></div>
+<p id="statsNotice" role="status"></p>
+<div id="dashboard"><div id="factorySummary"></div>
+<div class="pair">
+<div class="panel trend"><div class="between"><h2 id="chartTitle">Токены по неделям</h2><select id="measure" aria-label="График"><option value="avg">На задачу</option><option value="total">Суммарно</option><option value="cum">Накопительно</option><option value="run">Проверки и CPU</option><option value="price">По формуле</option><option value="speed">Время P50 / P90</option><option value="quality">Качество</option></select></div><div id="chartLegend"></div>
+<div id="plot"></div><div id="trendFoot" class="sm"></div></div>
+<div class="panel compare"><div class="between"><h2>Что изменилось</h2><span class="sm" id="cmpWeeks"></span></div><div id="cmp"></div></div>
+</div>
+<div class="panel"><div class="between"><h2>Итог по фабрике</h2><span class="sm" id="factoryDate"></span></div><div id="factoryDetail"></div></div>
+<div class="panel"><div class="between"><h2 id="taskTitle">Задачи</h2><select id="sort" aria-label="Сортировка"><option value="date">Сначала новые</option><option value="time">Самые долгие</option><option value="tokens">Больше токенов</option><option value="rework">Больше доработок</option></select></div><div id="statsTasks"></div></div>
+</div></main>
+</dialog>
+<dialog id="interval" class="analytics" aria-label="Статистика периода"></dialog>
+<dialog id="reworkStats" class="analytics" aria-label="Доработка"></dialog>
+<dialog id="rates" class="analytics" aria-label="Формула оценки"></dialog>
 </body></html>

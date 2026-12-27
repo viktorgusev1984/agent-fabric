@@ -1,0 +1,969 @@
+import {
+  accepted,
+  category,
+  closed,
+  count,
+  day,
+  defaults,
+  elapsed,
+  estimate,
+  flat,
+  metrics,
+  projection,
+  quantities,
+  selectPeriod,
+  series,
+  sum,
+  totals,
+  units,
+  type Count,
+  type Interval,
+  type Report,
+  type Sample,
+} from './metrics.js';
+import { labels, type Job, type Summary } from './timeline.js';
+
+const el = (id: string) => document.getElementById(id)!;
+const select = (id: string) => el(id) as HTMLSelectElement;
+const dialog = (id: string) => el(id) as HTMLDialogElement;
+// Interpolated identifiers and all text from the API go through escapeHtml.
+const escapeHtml = (s: string) =>
+  s
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+const fmt = (n: number | null) => (n == null ? '—' : Math.round(n).toLocaleString('ru-RU'));
+const decimal = (n: number, d = 1) => n.toLocaleString('ru-RU', { maximumFractionDigits: d });
+const percent = (n: number | null) => (n == null ? '—' : decimal(n) + '%');
+const date = (v: number) =>
+  new Date(v).toLocaleDateString('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    year: '2-digit',
+    timeZone: 'UTC',
+  });
+const span = (start: number, end: number) => date(start) + (end - start <= day ? '' : ' – ' + date(end - 1));
+const time = (ms: number | null) => {
+  if (ms == null) return '—';
+  if (ms > 0 && ms < 1000) return decimal(ms, 1) + ' мс';
+  const s = Math.floor(ms / 1000);
+  return [...(s >= 3600 ? [Math.floor(s / 3600)] : []), Math.floor(s / 60) % 60, s % 60]
+    .map((n) => String(n).padStart(2, '0'))
+    .join(':');
+};
+const known = (v: Count, divisor = 1) =>
+  v.size && v.size === v.missing
+    ? '—'
+    : (v.missing ? '≥ ' : '') + (divisor === 1 ? fmt(v.value) : decimal(v.value / divisor, 6));
+const role = (id: string) =>
+  (
+    ({
+      github: 'GitHub',
+      lead: 'Руководитель',
+      tester: 'Тестировщик',
+      developer: 'Разработчик',
+      critic: 'Критик',
+      'check#project': 'Проверка проекта',
+      'check#diff': 'Проверка патча',
+    }) as Record<string, string>
+  )[id] ?? id.replace(/^developer#/, 'Разработчик ').replace(/^tester#/, 'Тестировщик ');
+type Area = 'task' | 'factory' | 'interval';
+const group: Record<Area, string> = { task: 'role', factory: 'role', interval: 'role' };
+let current: Report | undefined,
+  jobReport: Report | undefined,
+  all: Report[] = [],
+  visible: Report[] = [],
+  bins: Interval[] = [],
+  detail: Report[] = [];
+let team = '',
+  limit = 10,
+  activity = false,
+  pinned = false,
+  rates = defaults.slice(),
+  cash = false,
+  requestId = 0;
+let titles = new Map<string, string>(),
+  go: (id: string) => void;
+const key = (id: string) => 'fabric.formula.v1.' + id;
+function loadSettings(id: string) {
+  if (team === id) return;
+  team = id;
+  cash = false;
+  rates = defaults.slice();
+  try {
+    const obj = JSON.parse(localStorage.getItem(key(team)) ?? 'null');
+    if (
+      Array.isArray(obj?.rates) &&
+      obj.rates.length === units.length &&
+      obj.rates.every((x: unknown) => typeof x === 'number' && x >= 0 && x <= 1e6)
+    ) {
+      rates = obj.rates;
+      cash = obj.show === true;
+    }
+  } catch {
+    /* disabled browser storage */
+  }
+}
+const price = (a: Sample[], r = rates) => {
+  const cost = estimate(a, r);
+  return cost.partial
+    ? 'Неполно'
+    : (cost.kopecks / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) +
+        ' ₽';
+};
+const metric = (name: string, value: string, info: string) =>
+  '<div class="metric"><small>' +
+  name +
+  '</small><b>' +
+  value +
+  '</b><span class="sm">' +
+  info +
+  '</span></div>';
+const strip = (a: Sample[], body: string) =>
+  '<div class="stats">' + body + (cash ? metric('По формуле', price(a), 'Оценка') : '') + '</div>';
+function coverage(jobs: Report[]) {
+  const a = flat(jobs),
+    t = totals(a),
+    warnings = [];
+  if (jobs.some((j) => j.partial)) warnings.push('Есть задачи с неполной историей');
+  if (t.total.missing || t.input.missing || t.output.missing || t.cache.missing)
+    warnings.push(
+      'Покрытие вызовов модели из ' +
+        t.calls +
+        ' · всего ' +
+        (t.calls - t.total.missing) +
+        ' · вход ' +
+        (t.calls - t.input.missing) +
+        ' · выход ' +
+        (t.calls - t.output.missing) +
+        ' · кэш ' +
+        (t.calls - t.cache.missing),
+    );
+  if (a.some((o) => o.seq == null)) warnings.push('Есть результаты вне сохранённых кадров');
+  return warnings.length
+    ? '<div class="sm warn foot">' +
+        warnings.join('. ') +
+        '. Прочерк означает отсутствие данных, ≥ — известную часть.</div>'
+    : '';
+}
+const cols = (values: (string | number)[], tag = 'td') =>
+  '<tr>' + values.map((v) => '<' + tag + '>' + v + '</' + tag + '>').join('') + '</tr>';
+const table = (heads: string[], rows: string[], total?: string) =>
+  '<div class="scroll"><table><thead>' +
+  cols(heads, 'th') +
+  '</thead><tbody>' +
+  rows.join('') +
+  '</tbody>' +
+  (total ? '<tfoot>' + total + '</tfoot>' : '') +
+  '</table></div>';
+function breakdown(jobs: Report[], area: Area) {
+  const ops = flat(jobs),
+    s = totals(ops),
+    k = group[area];
+  const tabs = [
+    ['role', 'По ролям'],
+    ['phase', 'По этапам'],
+    ['worker', 'По исполнителям'],
+    ['resource', 'По ресурсам'],
+  ];
+  if (area !== 'task') tabs.push(['version', 'По версиям'], ['type', 'По типам задач']);
+  const buttons =
+    '<div class="tabs">' +
+    tabs
+      .map(
+        ([id, text]) =>
+          '<button data-area="' +
+          area +
+          '" data-tab="' +
+          id +
+          '" aria-pressed="' +
+          (k === id) +
+          '">' +
+          text +
+          '</button>',
+      )
+      .join('') +
+    '</div>';
+  const moneyCol = cash ? ['По формуле'] : [];
+  const money = (a: Sample[]) => (cash ? [price(a)] : []);
+  let body = '';
+  if (k === 'resource') {
+    const q = quantities(ops),
+      r = quantities(ops.filter((x) => x.rework));
+    body = table(
+      ['Ресурс', 'Единица', 'Всего', 'Из них на доработку', ...moneyCol],
+      units.map(([name, unit], i) =>
+        cols([
+          name,
+          unit,
+          known(q[i], 1e6),
+          known(r[i], 1e6),
+          ...(cash
+            ? [
+                price(
+                  ops,
+                  rates.map((rate, n) => (n === i ? rate : 0)),
+                ),
+              ]
+            : []),
+        ]),
+      ),
+    );
+  } else if (k === 'version' || k === 'type') {
+    const label = (r: Report) => (k === 'type' ? category(r) : (r.version ?? 'Без версии'));
+    const row = (name: string, rs: Report[]) => {
+      const m = metrics(rs);
+      return cols([
+        escapeHtml(name),
+        rs.length,
+        ...(!activity
+          ? [
+              m.ok,
+              percent(m.first),
+              time(m.median),
+              time(m.p90),
+              fmt(m.avgIn.value),
+              fmt(m.avgOut.value),
+              m.incomplete ? 'Неполно' : fmt(m.perOk),
+            ]
+          : [known(m.input), known(m.output)]),
+        known(m.total),
+        ...money(flat(rs)),
+      ]);
+    };
+    body = table(
+      [
+        k === 'type' ? 'Тип' : 'Конфигурация',
+        'Задачи',
+        ...(!activity
+          ? ['Принято', 'Сразу', 'Медиана', 'P90', 'Вход / зад.', 'Выход / зад.', 'Ток. / результат']
+          : ['Вход', 'Выход']),
+        'Токены',
+        ...moneyCol,
+      ],
+      [...new Set(jobs.map(label))].map((l) =>
+        row(
+          l,
+          jobs.filter((x) => label(x) === l),
+        ),
+      ),
+      row('Итого', jobs),
+    );
+  } else {
+    const groups = new Map<string, Sample[]>();
+    for (const o of ops) {
+      const id =
+        k === 'phase'
+          ? o.rework
+            ? 'Доработка'
+            : (labels[o.stage] ?? o.stage)
+          : k === 'role'
+            ? role(o.role.split('#')[0] === 'check' ? 'Проверки' : o.role.split('#')[0])
+            : role(o.role);
+      if (!groups.has(id)) groups.set(id, []);
+      groups.get(id)!.push(o);
+    }
+    const row = (name: string, a: Sample[], total = false) => {
+      const t = totals(a);
+      const bar = total
+        ? ''
+        : '<span class="tinyBar"><span style="width:' +
+          (100 * t.total.value) / (s.total.value || 1) +
+          '%"></span></span>';
+      return cols([
+        escapeHtml(name),
+        t.calls,
+        known(t.input),
+        known(t.cache),
+        known(t.output),
+        bar + '<b>' + known(t.total) + '</b>',
+        known(t.rework),
+        time(t.time / 1000),
+        ...money(a),
+      ]);
+    };
+    body = table(
+      [
+        k === 'phase' ? 'Этап' : k === 'role' ? 'Роль' : 'Исполнитель',
+        'Вызовы LLM',
+        'Вход',
+        'В т. ч. кэш',
+        'Выход',
+        'Всего токенов',
+        'Из них доработка',
+        'Σ времени',
+        ...moneyCol,
+      ],
+      [...groups].map(([id, a]) => row(id, a)),
+      row('Итого', ops, true),
+    );
+  }
+  return (
+    buttons +
+    body +
+    '<div class="sm foot">Кэш входит во вход. Время операций суммируется с учётом параллельных ветвей. <b class="warn">Доработка · ' +
+    known(s.rework) +
+    ' ток. · ' +
+    time(s.ciFix / 1000) +
+    ' проверок' +
+    (cash ? ' · ' + price(ops.filter((x) => x.rework)) : '') +
+    '</b></div>'
+  );
+}
+export function badge(j: Job | undefined, id: string) {
+  const ops = j?.usage?.ops.filter((o) => o.role === id) ?? [];
+  if (!ops.length) return '';
+  if (id === 'github') return 'API × ' + ops.length;
+  const m = totals(ops);
+  return m.calls ? known(m.total) + ' ток.' : time(m.time / 1000);
+}
+function taskStrip(r: Report, replay: boolean) {
+  const m = totals(r.ops),
+    ms = elapsed(r, closed(r) || replay ? undefined : Date.now());
+  return (
+    strip(
+      r.ops,
+      metric('Всего токенов', known(m.total), 'Вызовов модели · ' + m.calls) +
+        metric('Входные', known(m.input), 'из кэша ' + known(m.cache)) +
+        metric('Выходные', known(m.output), 'ошибок операций · ' + m.failed) +
+        metric('Длительность', time(ms), 'проверки · ' + time(m.ci / 1000)) +
+        metric(
+          'На доработку',
+          known(m.rework) + ' ток.',
+          'Итераций · ' + r.iterations + ' · возвратов ' + r.returns,
+        ),
+    ) + coverage([r])
+  );
+}
+export function renderTask(j: Job | undefined, id: string, compact: boolean, replay = false) {
+  loadSettings(id);
+  const r = j ? projection(j, replay) : undefined;
+  if (compact) {
+    current = r;
+    el('compactStats').innerHTML = r ? taskStrip(r, false) : '';
+    return;
+  }
+  jobReport = r;
+  pinned = replay;
+  el('taskSummary').hidden = el('taskBreakdown').hidden = !r;
+  (el('loop') as HTMLButtonElement).disabled = !r?.ops.some((o) => o.rework);
+  if (!r) return;
+  el('taskSummary').innerHTML = taskStrip(r, replay);
+  el('taskBreakdown').innerHTML =
+    '<div class="between"><h2>Разбивка по задаче</h2><button data-formula>ƒx Формула</button></div><div id="taskTable">' +
+    breakdown([r], 'task') +
+    '</div>';
+  if (r.returns && r.ops.some((o) => o.rework))
+    el('loop').textContent = '↶ Доработка · ' + known(totals(r.ops).rework) + ' ток.';
+}
+function factoryStrip(jobs: Report[]) {
+  const m = metrics(jobs);
+  const a = activity
+    ? metric('Задачи с расходом', fmt(jobs.length), 'включая активные')
+    : metric('Завершено задач', fmt(m.n), 'принято ' + m.ok + ' · ' + percent(m.success));
+  return (
+    strip(
+      flat(jobs),
+      a +
+        metric(
+          'Всего токенов',
+          known(m.total),
+          activity ? 'По дате операции' : fmt(m.avg.value) + ' на задачу',
+        ) +
+        metric('Входные', known(m.input), 'из кэша ' + known(m.cache)) +
+        metric('Выходные', known(m.output), 'вызовов модели · ' + m.calls) +
+        (activity
+          ? metric('Время операций', time(m.time / 1000), 'проверки · ' + time(m.ci / 1000))
+          : metric('Медиана времени', time(m.median), 'P90 · ' + time(m.p90) + ' · задач ' + m.timed)),
+    ) + coverage(jobs)
+  );
+}
+
+function compare(start: number, end: number) {
+  const days = Math.min(28, Math.floor((end - start) / day / 2)),
+    width = days * day;
+  const left = selectPeriod(visible, start, start + width, activity),
+    right = selectPeriod(visible, end - width, end, activity);
+  el('cmpWeeks').textContent = days ? 'По ' + days + ' дн.' : '';
+  if (!left.length || !right.length) {
+    const m = metrics(visible);
+    el('cmpWeeks').textContent = 'За период';
+    el('cmp').innerHTML =
+      table(
+        ['Показатель', 'Значение'],
+        [
+          cols(['Вызовы модели', m.calls]),
+          cols(['Время проверок', time(m.ci / 1000)]),
+          cols(['Токены на доработку', known(m.rework)]),
+          ...(activity
+            ? []
+            : [
+                cols(['С первого раза', percent(m.first)]),
+                cols(['С возвратом', percent(m.returned)]),
+                cols(['Токены на результат', m.incomplete ? 'Неполно' : fmt(m.perOk)]),
+              ]),
+        ],
+      ) + '<p class="sm foot">Для сравнения нужны данные в начале и конце периода.</p>';
+    return;
+  }
+  const a = metrics(left),
+    b = metrics(right);
+  type Pair = [string, number | null, number | null, ((n: number) => string)?, boolean?];
+  const rows: Pair[] = activity
+    ? [
+        ['Вход', a.input.missing ? null : a.input.value, b.input.missing ? null : b.input.value],
+        ['Выход', a.output.missing ? null : a.output.value, b.output.missing ? null : b.output.value],
+        ['Проверки', a.ci / 1000, b.ci / 1000, time],
+        ['Вызовы LLM', a.calls, b.calls],
+      ]
+    : [
+        ['Вход / задачу', a.avgIn.value, b.avgIn.value],
+        ['Выход / задачу', a.avgOut.value, b.avgOut.value],
+        ['Ток. / результат', a.incomplete ? null : a.perOk, b.incomplete ? null : b.perOk],
+        ['Медиана', a.median, b.median, time],
+        ['P90', a.p90, b.p90, time],
+        ['С первого раза', a.first, b.first, percent, true],
+        ['С возвратом', a.returned, b.returned, percent],
+      ];
+  el('cmp').innerHTML =
+    table(
+      ['Метрика', span(start, start + width), span(end - width, end), 'Изм.'],
+      rows.map(([name, x, y, format = fmt, higher]) => {
+        const pp = format === percent;
+        const d = x == null || y == null || (!pp && !x) ? null : pp ? y - x : (y / x - 1) * 100;
+        const css = activity || !d ? '' : (higher ? d > 0 : d < 0) ? 'good' : 'warn';
+        return cols([
+          name,
+          x == null ? '—' : format(x),
+          y == null ? '—' : format(y),
+          '<b class="' +
+            css +
+            '">' +
+            (d == null ? '—' : (d > 0 ? '+' : '') + decimal(d) + (pp ? ' п. п.' : '%')) +
+            '</b>',
+        ]);
+      }),
+    ) +
+    '<p class="sm foot">Задач в сравнении · ' +
+    left.length +
+    ' и ' +
+    right.length +
+    '. ' +
+    (activity
+      ? 'Суммы по дате измерения.'
+      : 'На результат — токены всех задач / число принятых. Средние только по полным данным. Вход · ' +
+        a.avgIn.n +
+        ' и ' +
+        b.avgIn.n +
+        ', выход · ' +
+        a.avgOut.n +
+        ' и ' +
+        b.avgOut.n +
+        '.') +
+    '</p>';
+}
+
+function graph() {
+  const mode = select('measure').value,
+    sp = mode === 'speed',
+    ql = mode === 'quality',
+    run = mode === 'run',
+    avg = mode === 'avg',
+    cum = mode === 'cum',
+    line = sp || ql || run;
+  const monetary = mode === 'price';
+  // Providers sometimes supply just total_tokens, or account for extra units.
+  // Never present a stack with missing components as a complete sum.
+  const overall =
+    !line &&
+    !monetary &&
+    visible.some((j) =>
+      j.ops.some(
+        (o) =>
+          o.name === 'model' &&
+          (o.input_tokens == null ||
+            o.output_tokens == null ||
+            (o.tokens != null && o.input_tokens + o.output_tokens !== o.tokens)),
+      ),
+    );
+  const colors = ['#375de9', line ? '#c86c1f' : '#16a58c'];
+  const labs = monetary
+    ? ['Оценка · ₽']
+    : overall
+      ? ['Всего токенов']
+      : sp
+        ? ['Медиана', 'P90']
+        : ql
+          ? ['Принято', 'С первой попытки']
+          : run
+            ? ['Проверки · с', 'CPU · ядро-с']
+            : ['Входные', 'Выходные'];
+  el('chartTitle').textContent = monetary
+    ? 'Оценка по формуле'
+    : sp
+      ? 'Длительность задач'
+      : ql
+        ? 'Приёмка задач'
+        : run
+          ? 'Вычисления'
+          : cum
+            ? 'Накопленный расход'
+            : 'Расход токенов';
+  el('chartLegend').innerHTML = labs
+    .map((v, i) => '<span style="--c:' + colors[i] + '">' + v + '</span>')
+    .join('');
+  let input = 0,
+    output = 0,
+    total = 0,
+    partial = false;
+  const data = bins.map((b) => {
+    const m = metrics(b.jobs);
+    if (monetary) {
+      const cost = estimate(flat(b.jobs), rates);
+      partial ||= cost.partial;
+      return [cost.partial ? null : cost.kopecks / 100];
+    }
+    if (overall) {
+      total += m.total.value;
+      partial ||= !!m.total.missing;
+      return [avg ? m.avg.value : cum ? total : m.total.value];
+    }
+    input += m.input.value;
+    output += m.output.value;
+    partial ||= !!(m.input.missing || m.output.missing);
+    if (sp) return [m.median, m.p90];
+    if (ql) return [m.success, m.first];
+    if (run) return [m.ci / 1e6, m.cpu.missing ? null : m.cpu.value / 1e6];
+    if (avg) return [m.avgIn.value, m.avgOut.value];
+    if (cum) return [input, output];
+    return [m.input.value, m.output.value];
+  });
+  const plot = el('plot'),
+    W = Math.max(210, plot.clientWidth),
+    H = 218,
+    L = W < 400 ? 51 : 62,
+    P = H - 30,
+    dx = (W - L - 3) / bins.length;
+  const max = data.reduce(
+    (n, [x, y]) => Math.max(n, line ? Math.max(x ?? 0, y ?? 0) : (x ?? 0) + (y ?? 0)),
+    1,
+  );
+  const unit = Math.pow(10, Math.floor(Math.log10(max))) / 2;
+  const top = ql ? 100 : Math.ceil(max / unit) * unit,
+    Y = (n: number) => P - ((P - 12) * n) / top,
+    X = (i: number) => L + (i + 0.5) * dx;
+  let html = '<svg role="group" aria-label="Динамика за период" viewBox="0 0 ' + W + ' ' + H + '">';
+  for (let k = 0; k <= 4; k++) {
+    const v = (k / 4) * top,
+      label = sp
+        ? time(v)
+        : ql
+          ? v + '%'
+          : v >= 1e6
+            ? decimal(v / 1e6) + 'М'
+            : v >= 1000
+              ? decimal(v / 1000) + 'к'
+              : decimal(v, 2);
+    html +=
+      '<path d="M' +
+      L +
+      ' ' +
+      Y(v) +
+      'H' +
+      (W - 2) +
+      '" stroke="#dbe4f3" stroke-dasharray="3 4"/><text x="' +
+      (L - 5) +
+      '" y="' +
+      (Y(v) + 4) +
+      '" text-anchor="end">' +
+      label +
+      '</text>';
+  }
+  if (line)
+    colors.forEach((c, j) => {
+      let d = '';
+      data.forEach((pair, i) => {
+        const v = pair[j];
+        if (v != null) d += (i && data[i - 1][j] != null ? 'L' : 'M') + X(i) + ' ' + Y(v);
+      });
+      if (d) html += '<path stroke="' + c + '" stroke-width="2.6" fill="none" d="' + d + '"/>';
+    });
+  data.forEach((pair, i) => {
+    const b = bins[i],
+      x = X(i),
+      width = Math.min(dx * 0.62, 78),
+      [a, h = 0] = pair.map((n) => n ?? 0);
+    const tag =
+      span(b.start, b.end) +
+      ' · ' +
+      labs
+        .map(
+          (l, k) =>
+            l +
+            ' ' +
+            (pair[k] == null
+              ? '—'
+              : sp
+                ? time(pair[k])
+                : ql
+                  ? percent(pair[k])
+                  : run || monetary
+                    ? decimal(pair[k]!, 3)
+                    : fmt(pair[k])),
+        )
+        .join(' · ');
+    html +=
+      '<g data-bin="' +
+      i +
+      '" role="button" tabindex="0" aria-label="' +
+      tag +
+      '"><title>' +
+      tag +
+      '</title>';
+    if (line)
+      pair.forEach((v, k) => {
+        if (v != null)
+          html +=
+            '<circle cx="' +
+            x +
+            '" cy="' +
+            Y(v) +
+            '" r="4" fill="' +
+            colors[k] +
+            '" stroke="white" stroke-width="1.2"/>';
+      });
+    else
+      html +=
+        '<rect x="' +
+        (x - width / 2) +
+        '" y="' +
+        Y(a + h) +
+        '" width="' +
+        width +
+        '" height="' +
+        (P - Y(a + h)) +
+        '" rx="3" fill="' +
+        colors[1] +
+        '"/><rect x="' +
+        (x - width / 2) +
+        '" y="' +
+        Y(a) +
+        '" width="' +
+        width +
+        '" height="' +
+        (P - Y(a)) +
+        '" fill="' +
+        colors[0] +
+        '"/>';
+    if (i % Math.ceil(56 / dx) === 0)
+      html +=
+        '<text x="' +
+        x +
+        '" y="' +
+        (P + 19) +
+        '" text-anchor="middle">' +
+        date(b.start).slice(0, 5) +
+        '</text>';
+    html +=
+      '<rect class="target" x="' +
+      (x - dx / 2) +
+      '" y="0" width="' +
+      dx +
+      '" height="' +
+      H +
+      '" fill="transparent"/></g>';
+  });
+  plot.innerHTML = html + '</svg>';
+  el('trendFoot').textContent =
+    'Выберите интервал для разбивки. ' +
+    (cum
+      ? 'Сумма с начала периода. '
+      : avg
+        ? 'Среднее на задачу. '
+        : run
+          ? 'CPU потока вне проверок. '
+          : sp
+            ? 'P90 — срок завершения 90% задач. '
+            : '') +
+    (overall ? 'Разбивка входа и выхода неполная. ' : '') +
+    (partial && !line ? 'По известным измерениям.' : '');
+}
+function tasks(jobs: Report[], take: number) {
+  const sort = select('sort').value;
+  const score = (r: Report) =>
+    sort === 'time'
+      ? (elapsed(r) ?? -1)
+      : sort === 'tokens'
+        ? totals(r.ops).total.value
+        : sort === 'rework'
+          ? totals(r.ops).rework.value
+          : Date.parse(r.last ?? '') || 0;
+  return table(
+    [
+      'Задача',
+      'Тип',
+      'Состояние',
+      activity ? 'Время операций' : 'Время',
+      'Вход',
+      'Выход',
+      'Токены',
+      'Доработка',
+      ...(cash ? ['По формуле'] : []),
+    ],
+    [...jobs]
+      .sort((a, b) => score(b) - score(a))
+      .slice(0, take)
+      .map((r) => {
+        const m = totals(r.ops);
+        return cols([
+          '<button class="jobLink" data-job="' +
+            escapeHtml(r.id) +
+            '">#' +
+            escapeHtml(r.id.slice(0, 6)) +
+            ' · ' +
+            escapeHtml(titles.get(r.id) ?? category(r)) +
+            '</button>',
+          escapeHtml(category(r)),
+          escapeHtml(labels[r.state] ?? r.state),
+          time(activity ? m.time / 1000 : elapsed(r)),
+          known(m.input),
+          known(m.output),
+          known(m.total),
+          known(m.rework),
+          ...(cash ? [price(r.ops)] : []),
+        ]);
+      }),
+  );
+}
+function list() {
+  el('taskTitle').textContent = 'Задачи · ' + visible.length;
+  el('statsTasks').innerHTML =
+    tasks(visible, limit) + (visible.length > limit ? '<button id="moreTasks">Показать ещё</button>' : '');
+}
+function render() {
+  activity = select('basis').value === 'activity';
+  const k = select('kind').value,
+    period = Number(select('period').value);
+  const jobs = all.filter(
+    (j) => k === 'both' || (k === 'all' ? j.category !== 'improvement' : j.category === k),
+  );
+  const end = (Math.floor(Date.now() / day) + 1) * day;
+  let start = end - day;
+  for (const j of jobs) {
+    for (const stamp of [j.started, j.last, ...j.ops.map((o) => o.time)]) {
+      if (stamp && Number.isFinite(Date.parse(stamp)))
+        start = Math.min(start, Math.floor(Date.parse(stamp) / day) * day);
+    }
+  }
+  if (period) start = end - period * day;
+  for (const opt of select('measure').options)
+    opt.hidden = opt.disabled =
+      (!cash && opt.value === 'price') || (activity && ['avg', 'speed', 'quality'].includes(opt.value));
+  if (select('measure').selectedOptions[0].disabled) select('measure').value = 'total';
+  visible = selectPeriod(jobs, start, end, activity);
+  limit = 10;
+  bins = series(jobs, start, end, activity);
+  const caption = span(start, end) + ' · UTC';
+  const days = (end - start) / day;
+  el('range').textContent =
+    caption +
+    ' · ' +
+    (days <= 21 ? 'По дням' : days <= 168 ? 'По неделям' : days <= 730 ? 'По месяцам' : 'По кварталам');
+  el('factoryDate').textContent = caption;
+  const undated = jobs.filter((j) => closed(j) && !j.last).length;
+  el('statsNotice').textContent = [
+    k === 'all' ? 'Фоновые улучшения доступны отдельно.' : '',
+    undated ? 'Без даты завершения · ' + undated + '.' : '',
+    activity
+      ? 'По времени завершения операций, включая активные задачи.'
+      : jobs.some((j) => !closed(j))
+        ? 'Активные задачи видны в режиме «По дате операции».'
+        : '',
+    !visible.length ? 'Нет измерений для выбранного периода.' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  el('dashboard').hidden = !visible.length;
+  if (!visible.length) return;
+  el('factorySummary').innerHTML = factoryStrip(visible);
+  graph();
+  compare(start, end);
+  el('factoryDetail').innerHTML = breakdown(visible, 'factory');
+  list();
+}
+function interval(index: number) {
+  const b = bins[index];
+  detail = b.jobs;
+  const d = dialog('interval');
+  d.innerHTML =
+    '<div class="between"><h2>' +
+    span(b.start, b.end) +
+    '</h2><button data-close aria-label="Закрыть">×</button></div>' +
+    (detail.length
+      ? factoryStrip(detail) +
+        '<div id="intervalTable">' +
+        breakdown(detail, 'interval') +
+        '</div><h3>Задачи за период</h3>' +
+        tasks(detail, detail.length)
+      : '<p>За этот интервал данных нет.</p>');
+  d.showModal();
+}
+function showRework() {
+  if (!jobReport) return;
+  const ops = jobReport.ops.filter((o) => o.rework);
+  const d = dialog('reworkStats');
+  d.innerHTML =
+    '<div class="between"><h2>Доработка · ' +
+    known(totals(ops).total) +
+    ' ток.</h2><button data-close aria-label="Закрыть">×</button></div><p>Исправления и повторные проверки уже включены в итог задачи.</p>' +
+    table(
+      ['Исполнитель', 'Время', 'Вход', 'Выход', 'Всего токенов', ...(cash ? ['По формуле'] : [])],
+      ops.map((o) => {
+        const m = totals([o]);
+        return cols([
+          escapeHtml(role(o.role)),
+          time(o.elapsed_us / 1000),
+          known(m.input),
+          known(m.output),
+          known(m.total),
+          ...(cash ? [price([o])] : []),
+        ]);
+      }),
+    );
+  d.showModal();
+}
+function formula() {
+  const d = dialog('rates');
+  d.innerHTML =
+    '<div class="between"><h2>Формула оценки</h2><button data-close aria-label="Закрыть">×</button></div><p>Задайте цену единицы. Ноль исключает компонент. Ставки в примере условные. GPU неизвестен без измерений.</p><form>' +
+    units
+      .map(
+        ([name, unit], i) =>
+          '<label>' +
+          name +
+          ' · ₽ / ' +
+          unit +
+          '<input type="number" step="0.000001" min="0" max="1000000" required value="' +
+          rates[i] +
+          '"></label>',
+      )
+      .join('') +
+    '<output></output><label><input type="checkbox" ' +
+    (cash ? 'checked' : '') +
+    '> Показывать оценку в итогах и разбивке</label><div class="between"><button type="button" class="bare">Пример ставок</button><button type="submit" class="primary">Применить</button></div><p>Ставки хранятся в этом браузере для выбранной фабрики. Оценка не меняет лимиты запуска.</p></form>';
+  const form = d.querySelector('form')!,
+    inputs = [...form.querySelectorAll<HTMLInputElement>('input[type=number]')];
+  const read = () => inputs.map((i) => i.valueAsNumber);
+  const preview = () => {
+    const rr = read(),
+      desc = rr
+        .map((v, i) => (v ? units[i][0] + ' × ' + decimal(v, 6) + (i < 3 ? ' / 1 млн' : '') : ''))
+        .filter(Boolean)
+        .join(' + ');
+    const a = dialog('statsModal').open ? flat(visible) : (jobReport?.ops ?? []);
+    form.querySelector('output')!.textContent = form.checkValidity()
+      ? (desc || 'Все ставки нулевые') +
+        ' = ' +
+        price(a, rr) +
+        ' · ' +
+        (dialog('statsModal').open ? 'за выбранный период' : 'по задаче')
+      : 'Проверьте значения коэффициентов';
+  };
+  form.querySelector<HTMLButtonElement>('.bare')!.onclick = () => {
+    inputs.forEach((n, i) => (n.value = String(defaults[i])));
+    preview();
+  };
+  form.oninput = preview;
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    rates = read();
+    cash = form.querySelector<HTMLInputElement>('input[type=checkbox]')!.checked;
+    try {
+      localStorage.setItem(key(team), JSON.stringify({ show: cash, rates }));
+    } catch {
+      /* in-memory preference */
+    }
+    d.close();
+    if (dialog('statsModal').open) render();
+    if (current) el('compactStats').innerHTML = taskStrip(current, false);
+    if (jobReport) {
+      el('taskSummary').innerHTML = taskStrip(jobReport, pinned);
+      el('taskTable').innerHTML = breakdown([jobReport], 'task');
+    }
+  };
+  preview();
+  d.showModal();
+}
+async function reload() {
+  const ticket = ++requestId;
+  el('dashboard').hidden = true;
+  el('statsNotice').textContent = 'Загружаем измерения…';
+  try {
+    const r = await fetch('/api/factories/' + encodeURIComponent(team) + '/analytics');
+    if (!r.ok) throw Error();
+    const data = await r.json();
+    if (ticket !== requestId || data.team !== team) return;
+    all = data.jobs;
+    render();
+  } catch {
+    if (ticket === requestId)
+      el('statsNotice').textContent = 'Не удалось загрузить статистику. Попробуйте обновить.';
+  }
+}
+export function openStats(
+  t: { id: string; title: string; jobs: Summary[]; improvements?: Summary[] },
+  navigate: (id: string) => void,
+) {
+  loadSettings(t.id);
+  go = navigate;
+  titles = new Map([...t.jobs, ...(t.improvements ?? [])].map((j) => [j.id, j.title]));
+  el('statsName').textContent = t.title;
+  all = [];
+  visible = [];
+  dialog('statsModal').showModal();
+  dialog('statsModal').scrollTop = 0;
+  void reload();
+}
+export function initAnalytics() {
+  el('loop').onclick = showRework;
+  for (const id of ['period', 'kind', 'basis']) select(id).onchange = render;
+  select('sort').onchange = list;
+  select('measure').onchange = graph;
+  el('reloadStats').onclick = reload;
+  el('closeStats').onclick = () => dialog('statsModal').close();
+  new ResizeObserver(() => {
+    if (dialog('statsModal').open && el('plot').clientWidth && bins.length) graph();
+  }).observe(el('plot'));
+  el('plot').onkeydown = (e) => {
+    if (['Enter', ' '].includes(e.key) && e.target instanceof SVGElement && e.target.dataset.bin) {
+      e.preventDefault();
+      interval(Number(e.target.dataset.bin));
+    }
+  };
+  document.addEventListener('click', (e) => {
+    if (!(e.target instanceof Element)) return;
+    const target = e.target.closest<HTMLElement | SVGElement>('.analytics button,.analytics [data-bin]');
+    if (!target) return;
+    const data = target.dataset;
+    if (data.close !== undefined) target.closest('dialog')?.close();
+    if (data.formula !== undefined) formula();
+    if (data.job) {
+      dialog('interval').close();
+      dialog('statsModal').close();
+      go(data.job);
+    }
+    if (data.bin !== undefined) interval(Number(data.bin));
+    if (target.id === 'moreTasks') {
+      limit += 15;
+      list();
+    }
+    if (data.area && data.tab) {
+      const place = data.area as Area;
+      group[place] = data.tab;
+      const jobs = place === 'task' ? [jobReport!] : place === 'factory' ? visible : detail;
+      el(place === 'factory' ? 'factoryDetail' : place + 'Table').innerHTML = breakdown(jobs, place);
+    }
+  });
+}

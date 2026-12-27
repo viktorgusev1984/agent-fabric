@@ -588,13 +588,13 @@ fn publish_at_base(
     deliver(j)
 }
 
-pub(super) fn publish(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
+pub(super) fn publish(t: &Team, j: &mut Job, w: &Workspace, meter: analytics::Meter) -> Result<()> {
     // tick удерживает блокировку фактического назначения от fetch до доставки.
     let actual = fetch(t, j, w)?;
     publish_at_base(j, w, &actual, |j| {
         revalidate(t, j, &w.policy)?;
         check_remote(w)?;
-        w.publish(j)
+        w.deliver(j, meter)
     })
 }
 
