@@ -9,9 +9,11 @@ mod delivery;
 mod maintenance;
 mod orchestration;
 mod projects;
+mod recovery_plan;
 mod task_graph;
 mod task_rework;
 mod task_scheduler;
+mod temporary_workers;
 mod timeline;
 mod workspace;
 
@@ -98,6 +100,8 @@ struct Job {
     #[serde(default)]
     profile: analytics::Profile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<recovery_plan::RecoveryPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     improvement: Option<maintenance::Signal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     patch: Option<String>,
@@ -158,6 +162,7 @@ impl Job {
         let scope = projects::scope(&t.id, project.as_deref(), &digest);
         Ok(Self {
             profile: analytics::Profile::new(t, p)?,
+            recovery: None,
             improvement: None,
             patch: None,
             setbacks_total: 0,
@@ -209,6 +214,7 @@ impl Job {
             "policy",
             "resources",
             "strong",
+            "recovery",
             "updated_base",
         ] {
             v.as_object_mut().unwrap().remove(k);
@@ -536,6 +542,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
                 )
             }
             "resume" if j.state == "paused" => {
+                j.recovery = None;
                 if let Some(signal) = &mut j.improvement {
                     signal.limit = j.iteration + 3;
                 }
@@ -547,6 +554,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
             {
                 j.workers.clear();
                 j.messages.push(message(b)?);
+                j.recovery = None;
                 j.profile.through = None;
                 j.feedback.clear();
                 j.adaptation.reset();

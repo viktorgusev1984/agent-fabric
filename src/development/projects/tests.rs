@@ -460,10 +460,21 @@ fn publication_recovers_from_moved_base_and_keeps_jobs_independent() -> Result<(
     Ok(())
 }
 
-fn local_delivery_check(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Result<()> {
+fn measured_step(f: &Factory, t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Result<()> {
+    let id = j.id.clone();
+    let meter = analytics::Meter::new(f, &id, j.stage, j.profile.through, j.iteration);
+    cycle::step(t, j, w, db, meter)
+}
+fn local_delivery_check(
+    f: &Factory,
+    t: &Team,
+    j: &mut Job,
+    w: &Workspace,
+    db: &Connection,
+) -> Result<()> {
     assert_eq!(j.stage, Stage::Check);
     let checked_tree = j.tree.clone();
-    cycle::step(t, j, w, db).context("Проверка патча и проекта перед публикацией")?;
+    measured_step(f, t, j, w, db).context("Проверка патча и проекта перед публикацией")?;
     assert_eq!(j.stage, Stage::Test);
     assert_eq!(j.workers["check"][0]["status"], "passed");
     assert_eq!(j.workers["check"][1]["status"], "passed");
@@ -471,7 +482,7 @@ fn local_delivery_check(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -
     // этап Critic создаёт коммит из проверенного дерева и его родителей.
     assert!(t.roles.is_empty());
     j.stage = Stage::Critic;
-    cycle::step(t, j, w, db).context("Создание коммита из проверенного дерева")?;
+    measured_step(f, t, j, w, db).context("Создание коммита из проверенного дерева")?;
     assert_eq!(j.stage, Stage::Publish);
     assert!(!j.updated_base);
     assert_eq!(j.tree, checked_tree);
@@ -555,7 +566,7 @@ fn run_local_publications(mode: &str) -> Result<()> {
         j.iteration = 1;
         j.tree = add_test_file(&w, &j.files[0], "fn change() {}\n")?;
         j.stage = Stage::Check;
-        local_delivery_check(&t, j, &w, &db)?;
+        local_delivery_check(&f, &t, j, &w, &db)?;
         j.tests = "Результат проверки прежней базы".into();
         if legacy {
             // Сохранённая задача прежней версии исчерпала попытки публикации.
@@ -619,7 +630,7 @@ fn run_local_publications(mode: &str) -> Result<()> {
         assert_eq!(foreign_object()?, missing);
         {
             let _guard = destination_lock(&f, &p)?;
-            assert!(cycle::step(&t, &mut j, &w, &db).is_err());
+            assert!(measured_step(&f, &t, &mut j, &w, &db).is_err());
         }
         // Отказ после fetch недостаточен: чужой объект не должен быть получен.
         assert_eq!(foreign_object()?, missing);
@@ -635,7 +646,7 @@ fn run_local_publications(mode: &str) -> Result<()> {
         {
             let _guard = destination_lock(&f, &p)?;
             revalidate(&t, &j, &p)?;
-            cycle::step(&t, &mut j, &w, &db)?;
+            measured_step(&f, &t, &mut j, &w, &db)?;
         }
         assert_eq!(j.base, rewritten);
         assert!(matches!(
@@ -661,7 +672,7 @@ fn run_local_publications(mode: &str) -> Result<()> {
             j.tree = add_test_file(&w, &j.files[0], "fn change() {}\n")?;
             j.stage = Stage::Check;
         }
-        local_delivery_check(&t, &mut j, &w, &db)?;
+        local_delivery_check(&f, &t, &mut j, &w, &db)?;
         assert_eq!(
             w.git(&["show", "-s", "--format=%P", &j.head, "--"], "")?
                 .trim(),
@@ -733,12 +744,12 @@ fn run_local_publications(mode: &str) -> Result<()> {
             // Смена базы не должна маскировать подмену публикуемого коммита.
             let mut damaged = job(&db, &pending.id)?;
             damaged.head.clone_from(&damaged.base);
-            assert!(cycle::step(&t, &mut damaged, &w, &db).is_err());
+            assert!(measured_step(&f, &t, &mut damaged, &w, &db).is_err());
             assert_eq!(damaged.stage, Stage::Publish);
             assert_eq!(damaged.base, initial);
             assert!(damaged.pr.is_none() && damaged.merged.is_empty());
             assert_eq!(job(&db, &pending.id)?.rev, j.rev);
-            cycle::step(&t, &mut j, &w, &db)?;
+            measured_step(&f, &t, &mut j, &w, &db)?;
         }
         assert_eq!(j.base, current);
         assert_eq!(j.state, "running");
@@ -793,7 +804,7 @@ fn run_local_publications(mode: &str) -> Result<()> {
             .is_empty(),
             "Перенос на независимую новую базу не должен менять проверенное содержимое файла"
         );
-        local_delivery_check(&t, &mut j, &w, &db)?;
+        local_delivery_check(&f, &t, &mut j, &w, &db)?;
         assert_ne!(j.head, pending.head);
         assert_eq!(
             w.git(&["show", "-s", "--format=%P", &j.head, "--"], "")?

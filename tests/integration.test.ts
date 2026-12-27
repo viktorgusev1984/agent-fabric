@@ -2007,3 +2007,26 @@ test('dependency snapshots and targeted review preserve the independent accepted
   assert.equal(git('show',done.merged+':extra.ts'),'final');
   assert.equal(answers.length,0);
 });
+
+test('recovery recruits a scoped developer and still checks and reviews before publishing',async t=>{
+  const {answers,request,git,until}=await developmentFixture(t);
+  const files=['index.ts'];
+  const edit=(old:string)=>({summary:'change',edits:[{path:files[0],old,new:'fixed'}]});
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fix index'],files},edit('missing'),edit('missing'),edit('missing'),
+    {strategy:'assign',assignments:[{role:'developer',slot:2,files,instructions:'apply fix',reason:'retry'}]},
+    edit('initial'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const done=await until(j.id,j=>j.state==='merged');
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
+  const usage=await request('api/factories/'+j.id+'/usage');
+  const roles=usage.ops.map((o:any)=>o.role);
+  assert.deepEqual(roles.filter((r:string)=>r==='lead'),['lead','lead']);
+  for(const role of ['tester','critic','github'])assert.ok(roles.indexOf(role)>roles.indexOf('developer#2'));
+  assert.ok(roles.includes('developer#2'));
+  assert.equal(answers.length,0);
+});

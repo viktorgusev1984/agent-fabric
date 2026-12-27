@@ -1,0 +1,481 @@
+use super::*;
+
+// Интерфейс совместим с cycle::ask, но исполнитель выбирается вызывающей стороной.
+pub(super) type Model<'a> = dyn FnMut(&V, &str, &V) -> Result<V> + 'a;
+pub(super) type Files = BTreeMap<String, String>;
+pub(super) const LIMIT: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Role {
+    Developer,
+    Tester,
+    Critic,
+    Reviewer,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Assignment {
+    pub(super) role: Role,
+    slot: u8,
+    pub(super) files: Vec<String>,
+    instructions: String,
+    reason: String,
+}
+
+pub(super) fn valid_text(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 4096
+}
+
+pub(super) fn valid_scope(files: &[String], allowed: &[String]) -> bool {
+    (1..=24).contains(&files.len())
+        && files.iter().enumerate().all(|(i, path)| {
+            workspace::valid(path) && allowed.contains(path) && !files[..i].contains(path)
+        })
+}
+
+impl Assignment {
+    fn same_slot(&self, other: &Self) -> bool {
+        self.role == other.role && self.slot == other.slot
+    }
+
+    fn validate(&self, allowed: &[String]) -> Result<()> {
+        let limit = match self.role {
+            Role::Developer | Role::Tester => 4,
+            Role::Critic | Role::Reviewer => 2,
+        };
+        ensure!((1..=limit).contains(&self.slot), "Превышен лимит роли");
+        ensure!(
+            valid_scope(&self.files, allowed),
+            "Недопустимая область назначения"
+        );
+        ensure!(
+            valid_text(&self.instructions) && valid_text(&self.reason),
+            "Нужны инструкции и причина назначения"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Edit {
+    path: String,
+    old: String,
+    new: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Proposal {
+    summary: String,
+    edits: Vec<Edit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Verdict {
+    verdicts: Vec<bool>,
+    reason: String,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FailureKind {
+    #[default]
+    Unknown,
+    Transport,
+    InvalidResponse,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum Outcome {
+    Pending,
+    Ready,
+    Proposed {
+        summary: String,
+        edits: Vec<Edit>,
+        #[serde(default)]
+        result_hash: String,
+    },
+    Passed {
+        verdicts: Vec<bool>,
+        reason: String,
+    },
+    Rejected {
+        verdicts: Vec<bool>,
+        reason: String,
+    },
+    Failed {
+        reason: String,
+        #[serde(default)]
+        kind: FailureKind,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Worker {
+    pub(super) assignment: Assignment,
+    pub(super) outcome: Outcome,
+}
+
+impl Worker {
+    // Сначала проверяется весь новый состав. Ошибка не меняет старые результаты.
+    pub(super) fn assign(
+        current: &[Self],
+        additions: Vec<Assignment>,
+        allowed: &[String],
+    ) -> Result<(Vec<Self>, Vec<usize>)> {
+        ensure!(
+            (1..=LIMIT).contains(&additions.len()),
+            "Проверьте число назначений"
+        );
+        let mut next = current.to_vec();
+        let mut selected = Vec::new();
+        for assignment in additions {
+            assignment.validate(allowed)?;
+            let index = next
+                .iter()
+                .position(|w| w.assignment.same_slot(&assignment));
+            let worker = Self {
+                assignment,
+                outcome: Outcome::Pending,
+            };
+            let i = if let Some(i) = index {
+                ensure!(!selected.contains(&i), "Повторное назначение одной роли");
+                next[i] = worker;
+                i
+            } else {
+                ensure!(next.len() < LIMIT, "Исчерпан лимит временных назначений");
+                next.push(worker);
+                next.len() - 1
+            };
+            selected.push(i);
+        }
+        Self::validate(&next, allowed)?;
+        Ok((next, selected))
+    }
+
+    pub(super) fn validate(workers: &[Self], allowed: &[String]) -> Result<()> {
+        ensure!(workers.len() <= LIMIT, "Слишком много временных назначений");
+        for (i, worker) in workers.iter().enumerate() {
+            let a = &worker.assignment;
+            a.validate(allowed)?;
+            for other in &workers[..i] {
+                let b = &other.assignment;
+                ensure!(!a.same_slot(b), "Повторное назначение одной роли");
+                if a.role == Role::Developer && b.role == Role::Developer {
+                    ensure!(
+                        !a.files.iter().any(|p| b.files.contains(p)),
+                        "Области разработчиков пересекаются"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn affected(workers: &[Self], files: &[String]) -> Result<Vec<usize>> {
+        let mut selected = Vec::new();
+        for path in files {
+            let i = workers
+                .iter()
+                .position(|w| {
+                    w.assignment.role == Role::Developer && w.assignment.files.contains(path)
+                })
+                .context("Для файла не назначен разработчик")?;
+            if !selected.contains(&i) {
+                selected.push(i);
+            }
+        }
+        Ok(selected)
+    }
+
+    pub(super) fn rejected(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Rejected { .. } | Outcome::Failed { .. }
+        )
+    }
+
+    // Текст пояснения не должен маскировать повтор того же результата.
+    pub(super) fn fingerprint(&self) -> String {
+        let effect = match &self.outcome {
+            Outcome::Pending => json!("pending"),
+            Outcome::Ready => json!("ready"),
+            Outcome::Proposed { result_hash, .. } => {
+                // Область назначения может расшириться без изменения самого патча.
+                return hash(&json!([self.assignment.role, {"result":result_hash}]));
+            }
+            Outcome::Passed { verdicts, .. } | Outcome::Rejected { verdicts, .. } => {
+                json!({"verdicts":verdicts})
+            }
+            Outcome::Failed { kind, .. } => json!({"failed":kind}),
+        };
+        let mut files = self.assignment.files.clone();
+        files.sort();
+        hash(&json!([self.assignment.role, files, effect]))
+    }
+
+    fn parse(&self, reply: V, count: usize, files: &Files) -> Result<Outcome> {
+        if self.assignment.role == Role::Developer {
+            if reply == json!({"ready":true}) {
+                return Ok(Outcome::Ready);
+            }
+            let p: Proposal = serde_json::from_value(reply)?;
+            ensure!(
+                valid_text(&p.summary) && !p.edits.is_empty(),
+                "Нужен непустой патч"
+            );
+            ensure!(p.edits.len() <= 128, "Слишком много правок");
+            // Проверяем предложения на копии снимка, не меняя индекс или рабочую область.
+            let mut proposed = files.clone();
+            for edit in &p.edits {
+                ensure!(
+                    self.assignment.files.contains(&edit.path),
+                    "Правка вне назначения"
+                );
+                let content = proposed
+                    .get_mut(&edit.path)
+                    .context("Нет файла назначения")?;
+                ensure!(edit.old != edit.new, "Пустая правка");
+                if edit.old.is_empty() {
+                    ensure!(content.is_empty(), "Пустой якорь для непустого файла");
+                } else {
+                    ensure!(
+                        content.matches(&edit.old).count() == 1,
+                        "Неоднозначный якорь"
+                    );
+                }
+                *content = content.replacen(&edit.old, &edit.new, 1);
+            }
+            // Исключаем нетронутые файлы и взаимно отменившиеся правки.
+            proposed.retain(|path, content| files[path] != *content);
+            ensure!(!proposed.is_empty(), "Патч не меняет файлы");
+            // BTreeMap задаёт стабильный порядок путей независимо от порядка правок.
+            return Ok(Outcome::Proposed {
+                summary: p.summary,
+                edits: p.edits,
+                result_hash: hash(&json!(proposed)),
+            });
+        }
+        let Verdict { verdicts, reason } = serde_json::from_value(reply)?;
+        ensure!(
+            verdicts.len() == count && valid_text(&reason),
+            "Нужен вердикт по каждому критерию"
+        );
+        Ok(if verdicts.iter().all(|v| *v) {
+            Outcome::Passed { verdicts, reason }
+        } else {
+            Outcome::Rejected { verdicts, reason }
+        })
+    }
+
+    // Отпечаток запроса сравнивается вместе с результатом отказа, но не входит
+    // в отпечаток состояния плана: новые инструкции сами по себе не прогресс.
+    pub(super) fn execute(
+        &mut self,
+        team: &Team,
+        criteria: &[String],
+        files: &Files,
+        feedback: &str,
+        model: &mut Model<'_>,
+    ) -> String {
+        let a = &self.assignment;
+        let scoped: Files = a
+            .files
+            .iter()
+            .map(|p| (p.clone(), files[p].clone()))
+            .collect();
+        let (base, rule) = match a.role {
+            Role::Developer => (
+                "developer",
+                r#"Предложи правки только назначенных файлов. Верни {"summary":"описание","edits":[{"path":"путь","old":"точный уникальный фрагмент","new":"замена"}]} или {"ready":true}. Не выполняй команд."#,
+            ),
+            Role::Tester => ("tester", REVIEW),
+            Role::Critic => ("critic", REVIEW),
+            Role::Reviewer => ("reviewer", REVIEW),
+        };
+        let data = json!({
+            "assignment":a,"brief":team.roles.get(base),"criteria":criteria,
+            "files":scoped,"feedback":feedback
+        });
+        // Ошибка одного ответа не отменяет и не подменяет вердикты остальных.
+        self.outcome = match model(&team.model, rule, &data) {
+            Ok(reply) => self
+                .parse(reply, criteria.len(), &scoped)
+                .unwrap_or_else(|_| Outcome::Failed {
+                    reason: "Некорректный ответ специалиста".into(),
+                    kind: FailureKind::InvalidResponse,
+                }),
+            Err(_) => Outcome::Failed {
+                reason: "Модель специалиста недоступна".into(),
+                kind: FailureKind::Transport,
+            },
+        };
+        hash(&V::Array(vec![team.model.clone(), rule.into(), data]))
+    }
+}
+
+const REVIEW: &str = r#"Независимо проверь назначенные файлы с учётом своей специализации. Верни {"verdicts":[true,false],"reason":"обоснование"} с одним логическим значением на каждый критерий по порядку. Не предлагай правки и не выполняй команд."#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn review_fixture() -> (Worker, Team, Files) {
+        let worker = Worker {
+            assignment: Assignment {
+                role: Role::Tester,
+                slot: 1,
+                files: vec!["a.rs".into()],
+                instructions: "Проверить первый файл".into(),
+                reason: "Нужна проверка".into(),
+            },
+            outcome: Outcome::Pending,
+        };
+        let team = Team {
+            id: "team".into(),
+            repository: "owner/repo".into(),
+            base: "main".into(),
+            model: json!({"client":"test"}),
+            prompt: String::new(),
+            source: V::Null,
+            title: "Команда".into(),
+            roles: BTreeMap::from([("tester".into(), "Проверить требования".into())]),
+        };
+        let files = Files::from([("a.rs".into(), "a".into()), ("b.rs".into(), "b".into())]);
+        (worker, team, files)
+    }
+
+    #[test]
+    fn refusal_input_tracks_only_the_actual_request() {
+        let (mut worker, mut team, mut files) = review_fixture();
+        let criteria = ["Критерий".to_string()];
+        let reject = |worker: &mut Worker, team: &Team, files: &Files, feedback: &str| {
+            let mut expected = String::new();
+            let input = worker.execute(
+                team,
+                &criteria,
+                files,
+                feedback,
+                &mut |model, rule, data| {
+                    assert!(data["files"].get("b.rs").is_none());
+                    expected = hash(&json!([model, rule, data]));
+                    Ok(json!({"verdicts":[false],"reason":"Есть замечание"}))
+                },
+            );
+            assert!(worker.rejected());
+            assert_eq!(input, expected);
+            input
+        };
+        let first = reject(&mut worker, &team, &files, "Проверить");
+        let result = worker.fingerprint();
+        files.insert("b.rs".into(), "Изменён чужой файл".into());
+        assert_eq!(reject(&mut worker, &team, &files, "Проверить"), first);
+        assert_ne!(reject(&mut worker, &team, &files, "Перепроверить"), first);
+        worker.assignment.instructions = "Проверить граничные случаи".into();
+        let revised = reject(&mut worker, &team, &files, "Проверить");
+        assert_ne!(revised, first);
+        files.insert("a.rs".into(), "Изменён назначенный файл".into());
+        let changed = reject(&mut worker, &team, &files, "Проверить");
+        assert_ne!(changed, revised);
+        team.roles
+            .insert("tester".into(), "Проверить ошибки".into());
+        assert_ne!(reject(&mut worker, &team, &files, "Проверить"), changed);
+        assert_eq!(worker.fingerprint(), result);
+    }
+
+    #[test]
+    fn failure_fingerprint_distinguishes_categories_and_supports_legacy_data() -> Result<()> {
+        let (mut worker, team, files) = review_fixture();
+        let criteria = ["Критерий".to_string()];
+        let input = worker.execute(
+            &team,
+            &criteria,
+            &files,
+            "Проверить",
+            &mut |_, _, _| bail!("Нет связи"),
+        );
+        let transport = worker.fingerprint();
+        let repeated = worker.execute(
+            &team,
+            &criteria,
+            &files,
+            "Проверить",
+            &mut |_, _, _| bail!("Истекло время ожидания"),
+        );
+        assert_eq!(input, repeated);
+        assert_eq!(worker.fingerprint(), transport);
+        let invalid = worker.execute(
+            &team,
+            &criteria,
+            &files,
+            "Проверить",
+            &mut |_, _, _| Ok(json!({"verdicts":[],"reason":"Неполный ответ"})),
+        );
+        assert_eq!(input, invalid);
+        assert_ne!(worker.fingerprint(), transport);
+        assert!(worker.rejected());
+        let restored: Worker = serde_json::from_value(json!(worker))?;
+        assert_eq!(restored.fingerprint(), worker.fingerprint());
+        worker.outcome = serde_json::from_value(json!({"status":"failed","reason":"Ошибка"}))?;
+        assert!(matches!(
+            worker.outcome,
+            Outcome::Failed {
+                kind: FailureKind::Unknown,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn proposal_fingerprint_tracks_only_effective_changes() -> Result<()> {
+        let mut worker = Worker {
+            assignment: Assignment {
+                role: Role::Developer,
+                slot: 1,
+                files: vec!["a.rs".into()],
+                instructions: "Исправить файл".into(),
+                reason: "Нужна доработка".into(),
+            },
+            outcome: Outcome::Pending,
+        };
+        let mut files = Files::from([("a.rs".into(), "a".into())]);
+        let reply = json!({"summary":"Замена","edits":[
+            {"path":"a.rs","old":"a","new":"c"}
+        ]});
+        worker.outcome = worker.parse(reply.clone(), 1, &files)?;
+        let first = worker.fingerprint();
+
+        worker.assignment.files.push("b.rs".into());
+        files.insert("b.rs".into(), "b".into());
+        worker.outcome = worker.parse(reply, 1, &files)?;
+        assert_eq!(worker.fingerprint(), first);
+
+        worker.outcome = worker.parse(
+            json!({"summary":"С отменой лишней правки","edits":[
+                {"path":"b.rs","old":"b","new":"x"},
+                {"path":"a.rs","old":"a","new":"c"},
+                {"path":"b.rs","old":"x","new":"b"}
+            ]}),
+            1,
+            &files,
+        )?;
+        assert_eq!(worker.fingerprint(), first);
+
+        worker.outcome = worker.parse(
+            json!({"summary":"Изменены оба файла","edits":[
+                {"path":"a.rs","old":"a","new":"c"},
+                {"path":"b.rs","old":"b","new":"x"}
+            ]}),
+            1,
+            &files,
+        )?;
+        assert_ne!(worker.fingerprint(), first);
+        Ok(())
+    }
+}

@@ -472,6 +472,14 @@ pub(super) fn step(
             );
             j.stage = Develop;
         }
+        Develop
+            if j.improvement.is_none()
+                && j.adaptation.setbacks >= 3
+                && j.adaptation.completed.is_empty()
+                && !j.feedback.trim().is_empty() =>
+        {
+            recovery_plan::recover(t, j, w, meter)?
+        }
         Develop => develop(t, j, w, db, &request, meter)?,
         Check => {
             let base = j.base.clone();
