@@ -48,6 +48,15 @@ export function atFrame(j:Job,f:Frame):Job {
 }
 
 export type Card = {key:string;title:string;status:string;state:string;files:string[];invited:boolean};
+export const baselineKey='tester#baseline';
+
+// Узлы планирования последовательны. Только последний связан с разработчиками.
+export function planRoute<T>(nodes:T[]){
+  return {
+    links:nodes.slice(1).map((to,i)=>({from:nodes[i],to})),
+    outgoing:nodes.slice(-1)
+  };
+}
 export function graph(roles:string[],j?:Job):Card[][] {
   const a=j?.adaptation, parts=a?.parts??[];
   const active=!j?-1:['merged','ready'].includes(j.state)?6:column(j.stage);
@@ -67,6 +76,15 @@ export function graph(roles:string[],j?:Job):Card[][] {
     }
     return {key,title,status,state,files,invited:key.startsWith('developer#')&&key!=='developer#1'};
   }
+  const baseline=j?.workers?.reproduce?.find(w=>w.key===baselineKey);
+  const baselineEvents=j?.history?.filter(e=>e.role===baselineKey)??[];
+  const assigned=!!baseline||baselineEvents.length>0;
+  const plan=[card(0,'lead','Руководитель',[],assigned?'passed':undefined)];
+  if(assigned){
+    // После очистки workers назначение и завершение остаются в журнале.
+    const status=baseline?.status??(baselineEvents.length>1||j?.stage!=='plan'?'passed':'running');
+    plan.push(card(0,baselineKey,'Входная проверка',[],status));
+  }
   const developers=parts.length?parts.map((files,i)=>{
     const n=parts.length===1?2:i+1;
     const passed=a?.completed?.includes(i)||(!a?.completed?.length&&i<(a?.current??0));
@@ -81,7 +99,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
   const reviewers=roles.filter(k=>!['lead','developer','tester'].includes(k))
     .map(k=>card(4,k,k==='critic'?'Критик':k));
   const result=j?.improvement&&!j.improvement.auto_merge?'Локальный коммит':j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR';
-  return [[card(0,'lead','Руководитель')],developers,
+  return [plan,developers,
     workers('check',[card(2,'system','Общие проверки')]),
     workers('test',[card(3,'tester','Тестировщик')]),
     workers('critic',reviewers),[card(5,'github',result)]];
