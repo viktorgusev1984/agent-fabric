@@ -37,6 +37,7 @@ impl Job {
         hired
     }
     pub(super) fn rework(&mut self, role: &str, reason: &str) {
+        self.workers.clear();
         if matches!(self.stage, Check | Test | Critic | Merge) {
             self.adaptation.rejected_tree.clone_from(&self.tree);
         }
@@ -123,6 +124,20 @@ fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -
         let files = if split { &a.parts[i] } else { &j.files };
         let role = a.role(i);
         let mut context = json!({"files":w.read(files)?,"feedback":j.feedback});
+        // A failed edit has its own diagnostic. Do not lose the reason
+        // the checked tree was rejected when retrying that edit.
+        if !a.rejected_tree.is_empty()
+            && let Some(reason) = j
+                .history
+                .iter()
+                .rev()
+                .take_while(|event| event["role"] != "owner" && event["role"] != "github")
+                .filter(|event| event["role"] != "system")
+                .find_map(|event| event["text"].as_str()?.strip_prefix("На доработку. "))
+            && !j.feedback.contains(reason)
+        {
+            context["review_feedback"] = json!(reason);
+        }
         if !a.rejected_tree.is_empty() || a.setbacks > 0 {
             let changed = w.git(&["diff", "--cached", "--name-only", &j.base, "--"], "")?;
             context["unchanged_assigned_files"] = json!(
@@ -233,8 +248,9 @@ fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -
         })?;
         if !errors.is_empty() {
             if unavailable {
-                j.feedback = errors.join("\n");
-                bail!("{}", j.feedback)
+                // The caller records transport failures separately. Keep the
+                // actionable rework feedback for the next developer attempt.
+                bail!("{}", errors.join("\n"))
             }
             j.rework("system", &errors.join("\n"));
             return Ok(());
@@ -318,6 +334,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
             w.read(&paths)?;
             let criteria = strings(&v["criteria"])?;
             j.adaptation.reset();
+            j.workers.clear();
             let reason = if !v["parts"].is_null() {
                 j.adaptation
                     .assign(&paths, serde_json::from_value(v["parts"].clone())?)?;
@@ -344,7 +361,11 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                     j.adaptation.parts.len()
                 ));
             }
-            j.feedback.clear();
+            // After a rejected patch, the replacement developer needs the
+            // original diagnostic as well as the lead's revised criteria.
+            if j.iteration == 0 {
+                j.feedback.clear();
+            }
             j.files = paths;
             j.requirements = criteria;
             j.log(
@@ -355,7 +376,65 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
         }
         Develop => develop(t, j, w, db, &request)?,
         Check => {
-            let (ok, s) = w.check()?;
+            let base = j.base.clone();
+            j.workers.insert(
+                "check".into(),
+                json!([
+                    {"key":"check#diff","title":"Проверка патча","status":"running"},
+                    {"key":"check#project","title":"Проектные проверки","status":"running"}
+                ]),
+            );
+            j.save(db)?;
+            let mut diff: Option<Result<String>> = None;
+            let mut check: Option<Result<(bool, String)>> = None;
+            std::thread::scope(|scope| -> Result<()> {
+                enum Outcome {
+                    Diff(Result<String>),
+                    Check(Result<(bool, String)>),
+                }
+                let (send, recv) = std::sync::mpsc::channel::<Outcome>();
+                let s = send.clone();
+                scope.spawn(move || {
+                    let _ = s.send(Outcome::Diff(w.diff(&base)));
+                });
+                let s = send.clone();
+                scope.spawn(move || {
+                    let _ = s.send(Outcome::Check(w.check()));
+                });
+                drop(send);
+                for outcome in recv {
+                    match outcome {
+                        Outcome::Diff(r) => {
+                            if let Some(list) = j.workers.get_mut("check") {
+                                list[0]["status"] =
+                                    json!(if r.is_ok() { "passed" } else { "failed" });
+                            }
+                            j.save(db)?;
+                            diff = Some(r);
+                        }
+                        Outcome::Check(r) => {
+                            if let Some(list) = j.workers.get_mut("check") {
+                                list[1]["status"] = json!(if matches!(&r, Ok((true, _))) {
+                                    "passed"
+                                } else {
+                                    "failed"
+                                });
+                            }
+                            j.save(db)?;
+                            check = Some(r);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            let Some(diff) = diff else {
+                bail!("Не получен результат проверки патча")
+            };
+            let Some(check) = check else {
+                bail!("Не получен результат проектных проверок")
+            };
+            diff?;
+            let (ok, s) = check?;
             if !ok {
                 j.rework("tester", &format!("Проверка завершилась ошибкой. {s}"))
             } else {
@@ -365,29 +444,110 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
             }
         }
         Test | Critic => {
-            let diff = w.diff(&j.base)?;
             let previous = j.stage;
-            let mut roles = vec!["tester"];
-            if previous == Critic {
-                roles = t
+            let diff = w.diff(&j.base)?;
+            let split = j.adaptation.parts.len() > 1 && j.requirements.len() > 1;
+            let mut reviewers: Vec<(String, String, Option<Vec<String>>)> = Vec::new();
+            if previous == Test {
+                if split {
+                    for (i, files) in j.adaptation.parts.iter().enumerate() {
+                        reviewers.push((
+                            format!("tester#{}", i + 1),
+                            format!("Тестировщик части {}", i + 1),
+                            Some(files.clone()),
+                        ));
+                    }
+                } else {
+                    reviewers.push(("tester".to_string(), "Тестировщик".to_string(), None));
+                }
+            } else {
+                let mut extra: Vec<String> = t
                     .roles
                     .keys()
-                    .map(String::as_str)
-                    .filter(|k| !matches!(*k, "tester" | "developer" | "lead"))
+                    .filter(|k| !matches!(k.as_str(), "tester" | "developer" | "lead"))
+                    .cloned()
                     .collect();
-            }
-            for role in roles {
-                let v = ask_role(
-                    role,
-                    r#"Independently review the actual patch against every criterion in order. Examine behavior, missing work, regressions and tests. Do not request scope outside the task. Return {"verdicts":[true,false],"reason":"concrete evidence or actionable defects"} with exactly one boolean per criterion, true only if satisfied."#,
-                    json!({"patch":diff,"check_exit":0,"check_output":j.tests}),
-                )?;
-                if !accepted(&v, j.requirements.len())? {
-                    j.rework(role, &rejected_reason(&v)?);
-                    return Ok(());
+                extra.sort();
+                for role in extra {
+                    let title = if role == "critic" {
+                        "Критик".to_string()
+                    } else {
+                        format!("Ревьюер «{role}»")
+                    };
+                    reviewers.push((role, title, None));
                 }
-                j.log(role, text(&v["reason"])?);
             }
+            let stage_key = if previous == Test { "test" } else { "critic" };
+            let workers: Vec<V> = reviewers
+                .iter()
+                .map(|(key, title, _)| json!({"key": key, "title": title, "status": "running"}))
+                .collect();
+            j.workers.insert(stage_key.to_string(), V::Array(workers));
+            j.save(db)?;
+            let requirement_count = j.requirements.len();
+            let mut rejections = Vec::new();
+            let mut errors = Vec::new();
+            std::thread::scope(|scope| -> Result<()> {
+                let (send, recv) = std::sync::mpsc::channel::<(usize, Result<V>)>();
+                for (idx, (key, _title, focus)) in reviewers.iter().enumerate() {
+                    let sender = send.clone();
+                    let role = if focus.is_some() {
+                        "tester"
+                    } else {
+                        key.as_str()
+                    };
+                    let mut context = json!({"patch":diff,"check_exit":0,"check_output":j.tests});
+                    if let Some(files) = focus {
+                        context["focus_files"] = json!(files);
+                    }
+                    let data = json!({
+                        "specialist":key, "brief":t.roles[role], "task":request, "context":context
+                    });
+                    let instruction = format!(
+                        r#"Independently review the actual patch against all {requirement_count} criteria in order. Examine behavior, missing work, regressions and tests. Pay special attention to focus_files if present. Do not request scope outside the task. Return {{"verdicts":[true,false],"reason":"concrete evidence or actionable defects"}} with exactly {requirement_count} booleans, true only if satisfied."#
+                    );
+                    scope.spawn(move || {
+                        let _ = sender.send((idx, ask(&t.model, &instruction, &data)));
+                    });
+                }
+                drop(send);
+                for (idx, response) in recv {
+                    let role = &reviewers[idx].0;
+                    let review = response.and_then(|v| {
+                        if accepted(&v, requirement_count)? {
+                            j.log(role, text(&v["reason"])?);
+                            Ok(true)
+                        } else {
+                            rejections.push((role, rejected_reason(&v)?));
+                            Ok(false)
+                        }
+                    });
+                    let passed = matches!(review, Ok(true));
+                    if let Err(e) = review {
+                        errors.push(format!("{role} — {e}"));
+                    }
+                    let worker = j
+                        .workers
+                        .get_mut(stage_key)
+                        .and_then(|list| list.get_mut(idx))
+                        .context("Не найден участник проверки")?;
+                    worker["status"] = json!(if passed { "passed" } else { "failed" });
+                    j.save(db)?;
+                }
+                Ok(())
+            })?;
+            if !rejections.is_empty() {
+                let reason = rejections
+                    .iter()
+                    .map(|(role, reason)| format!("{role} — {reason}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                j.rework(rejections[0].0, &reason);
+                return Ok(());
+            }
+            // Invalid or unavailable reviews must retry the same stage, never
+            // discard the patch or count as an approval.
+            ensure!(errors.is_empty(), "{}", errors.join("\n"));
             if previous == Test {
                 j.stage = Critic
             } else {

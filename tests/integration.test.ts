@@ -577,6 +577,33 @@ else if(method==='POST' && path==='pulls'){
     enable:(team:string,files=['extra.ts'])=>writeFileSync(settings.FABRIC_MAINTENANCE_FILE!,JSON.stringify({team,files}))};
 }
 
+test('parallel tests and independent reviews all have to finish before publishing',async t=>{
+  const {answers,request,until}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review',auditor:'audit'}}));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const files=['index.ts','extra.ts'];
+  answers.push(JSON.stringify({criteria:['first','second'],files,parts:files.map(x=>[x])}));
+  const edit=(d:any)=>{const first=d.specialist==='developer#1';return JSON.stringify({summary:'edit',edits:[{path:files[first?0:1],old:first?'initial':'untouched',new:'reviewed'}]})};
+  const pass=JSON.stringify({verdicts:[true,true],reason:'ok'});
+  const stops=['tester#1','critic'].map(key=>{
+    let release!:()=>void;
+    const gate=new Promise<void>(r=>{release=r});
+    t.after(release);
+    return {release,cb:async(d:any)=>{if(d.specialist===key)await gate;return pass}};
+  });
+  answers.push(edit,edit,stops[0].cb,stops[0].cb,stops[1].cb,stops[1].cb);
+  const j=await request('api/factories/start',{team:team.id,message:'local-only work'});
+  for(const [i,stage] of ['test','critic'].entries()){
+    const x=await until(j.id,j=>j.stage===stage&&j.workers?.[stage]?.some((w:any)=>w.status==='passed')&&j.workers[stage].some((w:any)=>w.status==='running'));
+    assert.equal(x.pr,null);
+    assert.deepEqual(x.workers.check.map((w:any)=>w.status),['passed','passed']);
+    assert.equal(x.workers[stage].length,2);
+    stops[i].release();
+  }
+  const done=await until(j.id,j=>j.state==='merged');
+  for(const stage of ['check','test','critic'])assert.deepEqual(done.workers[stage].map((w:any)=>w.status),['passed','passed']);
+});
+
 test('stopping an in-flight batch discards late results and cannot publish',async t=>{
   const {answers,request,git,until,calls}=await developmentFixture(t);
   answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
@@ -733,6 +760,7 @@ test('an unchanged rejected tree returns to the lead with evidence before anothe
   const done=await until(job.id,j=>j.state==='merged');
   assert.ok(JSON.stringify(calls[7]).includes('Без правок extra.ts'));
   assert.ok(JSON.stringify(calls[7]).includes('missing update'));
+  assert.ok(JSON.stringify(calls[8]).includes('missing update'));
   assert.deepEqual(done.adaptation.parts,[]);
   assert.equal(git('show',done.merged+':index.ts'),'one');
   assert.equal(git('show',done.merged+':extra.ts'),'two');
@@ -747,8 +775,8 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
     {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
     {question:'Which value?'},
     {criteria:['new value'],files:['index.ts']},
-    patch('initial','first'),pass,{verdicts:[false],reason:'wrong value'},
-    patch('first','final'),pass,pass,
+    patch('initial','first'),{verdicts:[],reason:'incomplete'},pass,{verdicts:[false],reason:'wrong value'},
+    patch('does not exist','final'),patch('first','final'),pass,pass,
   ].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
   assert.equal(mcp('factory_list',{}).structuredContent.teams[0].id,team.id);
@@ -758,13 +786,17 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
   await request('api/factories/resume',{job:job.id,rev:job.rev},409);
   await request('api/factories/message',{job:job.id,rev:paused.rev,message:'final'});
   const done=await until(job.id,j=>j.state==='merged');
-  assert.equal(done.iteration,2);
+  assert.equal(done.iteration,3);
   assert.equal(done.url,'https://github.com/example/project/pull/7');
   assert.equal(done.merged,git('rev-parse','factory/'+job.id));
   assert.equal(git('show',done.merged+':index.ts'),'final');
   assert.equal(git('show','main:index.ts'),'initial');
   assert.ok(!JSON.stringify(calls[1]).includes('build a software team'));
-  assert.ok(JSON.stringify(calls[6]).includes('wrong value'));
+  assert.deepEqual(calls.slice(4,6).map(call=>JSON.parse(call.messages[1].content).specialist),['tester','tester']);
+  assert.ok(JSON.stringify(calls[7]).includes('wrong value'));
+  const retry=JSON.parse(calls[8].messages[1].content).context;
+  assert.match(retry.review_feedback,/wrong value/);
+  assert.match(retry.feedback,/ровно один раз/);
   assert.equal(answers.length,0);
 });
 
