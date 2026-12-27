@@ -829,7 +829,10 @@ test('factory delegates after repeated failures and learns independently for the
     }
     return JSON.stringify(edit('extra.ts','untouched','second'));
   };
-  answers.push(concurrent,concurrent,...[edit('index.ts','initial','first'),pass,pass].map(x=>JSON.stringify(x)));
+  answers.push(concurrent,concurrent,...[
+    {strategy:'assign',assignments:[{role:'developer',slot:3,files:['index.ts'],instructions:'Replace initial in index.ts only',reason:'previous edit crossed scope'}]},
+    edit('index.ts','initial','first'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
   const job=mcp('factory_start',{team:team.id,message:'local-only change'}).structuredContent;
   const partial=await until(job.id,j=>j.adaptation.completed?.includes(1)&&j.adaptation.running?.includes(0));
@@ -838,6 +841,11 @@ test('factory delegates after repeated failures and learns independently for the
   release();
   const done=await until(job.id,j=>j.state==='merged');
   assert.deepEqual(done.adaptation.completed,[1,0]);
+  const replacement=calls.map(c=>JSON.parse(c.messages[1].content)).find(d=>d.assignment?.slot===3);
+  assert.deepEqual(Object.keys(replacement.files),['index.ts']);
+  assert.equal(replacement.assignment.instructions,'Replace initial in index.ts only');
+  assert.ok(done.timeline.some((e:any)=>e.kind==='retry'&&e.stage==='develop'));
+  assert.ok(done.timeline.some((e:any)=>e.kind==='handoff'&&e.workers.recovery.some((w:any)=>w.key==='developer#3'&&w.status==='running')));
   assert.equal(calls.filter(c=>JSON.parse(c.messages[1].content).specialist==='developer#2').length,1);
   assert.equal(git('show',done.merged+':index.ts'),'first');
   assert.equal(git('show',done.merged+':extra.ts'),'second');

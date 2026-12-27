@@ -2,6 +2,8 @@ use super::*;
 use std::io::Seek;
 use std::process::{Command, Stdio};
 
+pub(super) const FILE_CONTEXT_BYTES: usize = 125_000;
+
 pub struct Workspace<'a> {
     root: PathBuf,
     pub policy: &'a Policy,
@@ -166,6 +168,12 @@ impl<'a> Workspace<'a> {
     pub fn read(&self, paths: &[String]) -> Result<BTreeMap<String, String>> {
         self.read_context(paths, false)
     }
+    // The local snapshot is never a prompt. Each recovery worker receives
+    // only its own bounded assignment, even after parallel edits grow the tree.
+    pub(super) fn recovery_snapshot(&self, paths: &[String]) -> Result<BTreeMap<String, String>> {
+        ensure!(paths.len() <= 24, "Слишком много файлов для восстановления");
+        self.collect_files(paths, false)
+    }
     // Only a developer's optional request may omit protected entries. A missing
     // entry must never look like an empty new file to the editor.
     pub(super) fn requested_files(&self, paths: &[String]) -> Result<Vec<String>> {
@@ -177,6 +185,14 @@ impl<'a> Workspace<'a> {
             .collect())
     }
     fn read_context(&self, paths: &[String], optional: bool) -> Result<BTreeMap<String, String>> {
+        let data = self.collect_files(paths, optional)?;
+        ensure!(
+            serde_json::to_vec(&data)?.len() <= FILE_CONTEXT_BYTES,
+            "Выберите меньше файлов для изменения"
+        );
+        Ok(data)
+    }
+    fn collect_files(&self, paths: &[String], optional: bool) -> Result<BTreeMap<String, String>> {
         let mut data = BTreeMap::new();
         let files = self.files()?;
         for s in paths {
@@ -202,18 +218,18 @@ impl<'a> Workspace<'a> {
                 return Err(e)
                     .context("Файл контекста защищён. Используйте другие доступные файлы");
             }
+            ensure!(
+                body.len() <= FILE_CONTEXT_BYTES,
+                "Файл слишком большой для изменения"
+            );
             data.insert(s.clone(), body);
         }
-        ensure!(
-            serde_json::to_vec(&data)?.len() <= 125000,
-            "Выберите меньше файлов для изменения"
-        );
         Ok(data)
     }
     // Only the tree ID committed to SQLite is reused. Unfinished edits never
     // survive an interrupted stage or a concurrent change of instructions.
     pub fn edit(&self, files: &[String], edits: &V) -> Result<String> {
-        let mut data = self.read(files)?;
+        let mut data = self.recovery_snapshot(files)?;
         let edits = list(edits)?;
         ensure!((1..=64).contains(&edits.len()), "Нужны конкретные правки");
         let mut changed = HashSet::new();

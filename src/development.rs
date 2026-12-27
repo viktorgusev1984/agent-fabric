@@ -765,6 +765,9 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
                     e
                 ),
             );
+            if j.state == "running" {
+                j.history.last_mut().unwrap()["kind"] = json!("retry");
+            }
         }
     }
     if job(&db, &j.id)?.rev == j.rev {

@@ -119,6 +119,10 @@ impl Job {
             if self.rev == 0 { "start" } else { "snapshot" }
         } else if new_logs.iter().any(|e| e["kind"] == "rework") {
             "rework"
+        } else if new_logs.iter().any(|e| e["kind"] == "retry") {
+            "retry"
+        } else if new_logs.iter().any(|e| e["kind"] == "handoff") {
+            "handoff"
         } else if new_logs.iter().any(|e| e["kind"] == "experience") {
             "experience"
         } else if last.is_some_and(|e| e.state != self.state) {
