@@ -6,6 +6,58 @@ use super::*;
 thread_local! {
     static REPORTED:std::cell::Cell<(u64,u64,u64,u64)>=const {std::cell::Cell::new((0,0,0,0))};
 }
+#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub struct TokenBreakdown {
+    pub input_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+thread_local! {
+    static BREAKDOWN:std::cell::Cell<TokenBreakdown>=Default::default();
+}
+pub fn take_breakdown() -> TokenBreakdown {
+    BREAKDOWN.take()
+}
+
+// Input includes cache hits. Keep missing counters unknown, even when the
+// client reports a valid total. Do not mix a CLI aggregate with child records.
+pub fn provider_usage(result: &V, calls: u64) {
+    let u = &result["usage"];
+    let models = result["stats"]["models"].as_object();
+    let aggregate = |key: &str| -> Option<u64> {
+        models
+            .filter(|m| !m.is_empty())?
+            .values()
+            .try_fold(0u64, |sum, m| sum.checked_add(m["tokens"][key].as_u64()?))
+    };
+    let input = u["prompt_tokens"]
+        .as_u64()
+        .or_else(|| u["input_tokens"].as_u64())
+        .or_else(|| aggregate("prompt"));
+    let output = u["completion_tokens"]
+        .as_u64()
+        .or_else(|| u["output_tokens"].as_u64())
+        .or_else(|| aggregate("candidates"));
+    let cache = u["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .or_else(|| u["input_tokens_details"]["cached_tokens"].as_u64())
+        .or_else(|| u["cached_input_tokens"].as_u64())
+        .or_else(|| aggregate("cached"))
+        .filter(|&c| input.is_none_or(|n| c <= n));
+    let total = u["total_tokens"]
+        .as_u64()
+        .or_else(|| aggregate("total"))
+        .or_else(|| input?.checked_add(output?));
+    BREAKDOWN.set(TokenBreakdown {
+        input_tokens: input,
+        cached_tokens: cache,
+        output_tokens: output,
+    });
+    reported_batch(calls, total, u["cost_micros"].as_u64());
+}
+
+#[cfg(test)]
 pub fn reported(tokens: Option<u64>, cost: Option<u64>) {
     reported_batch(1, tokens, cost)
 }
@@ -20,13 +72,15 @@ pub fn reported_batch(calls: u64, tokens: Option<u64>, cost: Option<u64>) {
 }
 pub fn usage() -> Option<(i64, i64)> {
     REPORTED.take();
+    BREAKDOWN.take();
     let mut raw = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: getrusage initializes the complete structure on success.
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, raw.as_mut_ptr()) } != 0 {
         return None;
     }
     let r = unsafe { raw.assume_init() };
-    let micros = |t: libc::timeval| t.tv_sec * 1_000_000 + i64::from(t.tv_usec);
+    let micros =
+        |t: libc::timeval| (i128::from(t.tv_sec) * 1_000_000 + i128::from(t.tv_usec)) as i64;
     Some((micros(r.ru_utime) + micros(r.ru_stime), r.ru_maxrss))
 }
 

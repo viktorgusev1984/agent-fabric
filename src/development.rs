@@ -2,6 +2,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 mod adaptation;
+pub(crate) mod analytics;
 mod cycle;
 mod delivery;
 mod maintenance;
@@ -55,7 +56,7 @@ struct Team {
     title: String,
     roles: BTreeMap<String, String>,
 }
-#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug)]
 #[serde(rename_all = "snake_case")]
 enum Stage {
     Assess,
@@ -70,6 +71,8 @@ enum Stage {
 }
 #[derive(Serialize, Deserialize)]
 struct Job {
+    #[serde(default)]
+    profile: analytics::Profile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     improvement: Option<maintenance::Signal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +116,7 @@ struct Job {
 impl Job {
     fn new(f: &Factory, t: &Team, p: &Policy, message: String) -> Result<Self> {
         Ok(Self {
+            profile: analytics::Profile::new(t, p)?,
             improvement: None,
             patch: None,
             setbacks_total: 0,
@@ -170,6 +174,7 @@ impl Job {
         v
     }
     fn save(&mut self, db: &Connection) -> Result<()> {
+        self.profile.incomplete |= self.pending_operations.iter().any(|op| op.id.is_none());
         let old = self.rev;
         let frame = self.checkpoint();
         let changed = frame.is_some();
@@ -180,7 +185,26 @@ impl Job {
                 removed = self.timeline.pop_front();
             }
         }
-        let result = self.persist(db);
+        let result = (|| -> Result<()> {
+            let tx = if db.is_autocommit() {
+                Some(engine::transaction(db)?)
+            } else {
+                None
+            };
+            self.persist(db)?;
+            for op in &self.pending_operations {
+                if let Some(id) = &op.id {
+                    db.execute(
+                        "UPDATE dev_usage SET seq=? WHERE job=? AND id=? AND seq IS NULL",
+                        params![self.rev, self.id, id],
+                    )?;
+                }
+            }
+            if let Some(tx) = tx {
+                tx.commit()?
+            }
+            Ok(())
+        })();
         if result.is_err() {
             self.rev = old;
             if changed {
@@ -189,7 +213,7 @@ impl Job {
                     self.timeline.push_front(frame);
                 }
             }
-        } else if changed {
+        } else if changed || !self.pending_operations.is_empty() {
             self.pending_operations.clear();
             if db.is_autocommit() {
                 CHANGES.send_replace(());
@@ -361,6 +385,7 @@ fn update(f: &Factory, b: &V) -> Result<V> {
 pub fn list_all(f: &Factory) -> Result<V> {
     let db = f.db()?;
     let mut teams = vec![];
+    let mut counter = db.prepare("SELECT count(*) FROM dev_usage WHERE job=?")?;
     for id in db
         .prepare("SELECT id FROM dev_teams ORDER BY rowid DESC")?
         .query_map([], |r| r.get::<_, String>(0))?
@@ -372,7 +397,8 @@ pub fn list_all(f: &Factory) -> Result<V> {
             .query_map([&t.id], |r| r.get::<_, String>(0))?
         {
             let j = job(&db, &id?)?;
-            jobs.push(json!({"id":j.id,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
+            let measurements: i64 = counter.query_row([&j.id], |r| r.get(0))?;
+            jobs.push(json!({"id":j.id,"measurements":measurements,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
         }
         let mut improvements = vec![];
         for id in db
@@ -380,7 +406,8 @@ pub fn list_all(f: &Factory) -> Result<V> {
             .query_map([&t.id], |r| r.get::<_, String>(0))?
         {
             let j = job(&db, &id?)?;
-            improvements.push(json!({"id":j.id,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
+            let measurements: i64 = counter.query_row([&j.id], |r| r.get(0))?;
+            improvements.push(json!({"id":j.id,"measurements":measurements,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
         }
         let mut v = json!(t);
         v["improvements"] = improvements.into();
@@ -420,7 +447,15 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
                 "У фабрики есть открытая задача. Дополните её или остановите",
             ));
         }
-        Job::new(f, &t, &p, message(b)?)?
+        let mut j = Job::new(f, &t, &p, message(b)?)?;
+        if let Some(category) = b["category"].as_str() {
+            ensure!(
+                matches!(category, "general" | "feature" | "fix" | "test" | "docs"),
+                "Неизвестный тип задачи"
+            );
+            j.profile.category = category.into();
+        }
+        j
     } else {
         let mut j = job(&tx, text(&b["job"])?)?;
         if b["rev"] != j.rev
@@ -450,6 +485,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
             {
                 j.workers.clear();
                 j.messages.push(message(b)?);
+                j.profile.through = None;
                 j.feedback.clear();
                 j.adaptation.reset();
                 j.tests.clear();
@@ -548,7 +584,12 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
         }
         let w = Workspace::open(f, &p, &j.id)?;
         let stage = j.stage;
-        let result = cycle::step(&t, &mut j, &w, &db);
+        let job_id = j.id.clone();
+        let meter = analytics::Meter::new(f, &job_id, stage, j.profile.through, j.iteration);
+        let result = cycle::step(&t, &mut j, &w, &db, meter);
+        if j.profile.through.is_some_and(|gate| j.stage > gate) {
+            j.profile.through = None;
+        }
         if let Err(e) = &result {
             if stage == Stage::Plan || (stage == Stage::Develop && j.feedback.is_empty()) {
                 j.feedback = e.to_string();
@@ -568,6 +609,7 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
             }
         }
         Err(e) => {
+            j.profile.retries += 1;
             j.retries += 1;
             if j.retries >= 3 {
                 j.state = "paused".into();
@@ -643,7 +685,7 @@ pub fn tools() -> V {
             "start",
             "Start autonomous implementation of explicit owner requirements including GitHub PR and merge. Use the existing factory's team ID. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
-            "",
+            "category",
         ),
         (
             "status",

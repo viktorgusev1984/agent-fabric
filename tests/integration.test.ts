@@ -477,7 +477,7 @@ test('reject remote HTTP, embedded credentials and query parameters before sendi
   }
 });
 
-async function generationFixture(t: TestContext) {
+async function generationFixture(t: TestContext, usage?:object) {
   const dir = home(t);
   const calls: any[] = [];
   const answers: (string | number | Promise<string> | ((data:any)=>string|Promise<string>))[] = [];
@@ -491,7 +491,7 @@ async function generationFixture(t: TestContext) {
       res.writeHead(content ?? 500).end();
       return;
     }
-    res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content } }] }));
+    res.end(JSON.stringify({ usage, choices: [{ finish_reason: 'stop', message: { content } }] }));
   });
   http.listen(0, '127.0.0.1');
   await once(http, 'listening');
@@ -511,7 +511,9 @@ async function generationFixture(t: TestContext) {
 }
 
 async function developmentFixture(t:TestContext) {
-  const { answers, calls, settings } = await generationFixture(t);
+  const { answers, calls, settings } = await generationFixture(t,{
+    prompt_tokens:90, prompt_tokens_details:{cached_tokens:30}, completion_tokens:20, total_tokens:110
+  });
   const dir = home(t);
   const origin = join(dir, 'project');
   mkdirSync(origin);
@@ -597,7 +599,7 @@ test('parallel tests and independent reviews all have to finish before publishin
     return {release,cb:async(d:any)=>{if(d.specialist===key)await gate;return pass}};
   });
   answers.push(edit,edit,stops[0].cb,stops[0].cb,stops[1].cb,stops[1].cb);
-  const j=await request('api/factories/start',{team:team.id,message:'local-only work'});
+  const j=await request('api/factories/start',{team:team.id,message:'local-only work',category:'feature'});
   const notice=await reader.read();
   assert.match(new TextDecoder().decode(notice.value),/^data: ?refresh\n\n$/);
   await reader.cancel();
@@ -611,6 +613,19 @@ test('parallel tests and independent reviews all have to finish before publishin
   const done=await until(j.id,j=>j.state==='merged');
   assert.deepEqual(done.timeline[0].kind,'start');
   assert.equal(done.timeline.at(-1).state,'merged');
+  const usage=await request('api/factories/'+j.id+'/usage');
+  const report=await request('api/factories/'+team.id+'/analytics');
+  assert.deepEqual(report.jobs,[usage]);
+  assert.equal(usage.partial,false);
+  assert.ok(usage.ops.some((o:any)=>o.name==='github' && o.role==='github'));
+  assert.equal(usage.category,'feature');
+  assert.ok(usage.version && usage.started && usage.last);
+  assert.equal(usage.ops.length,done.timeline.flatMap((f:any)=>f.operations).length);
+  assert.ok(usage.ops.every((o:any)=>o.seq && !o.rework));
+  assert.ok(usage.ops.filter((o:any)=>o.name==='model').every((o:any)=>
+    o.input_tokens===90 && o.cached_tokens===30 && o.output_tokens===20 && o.tokens===110));
+  assert.doesNotMatch(JSON.stringify(report),/local-only work|index\.ts|extra\.ts|reviewed/);
+  await request('api/factories/'+team.id+'/analytics',undefined,403,{origin:'https://other.invalid'});
   assert.ok(done.timeline.every((e:any,i:number)=>!i||done.timeline[i-1].seq<e.seq));
   assert.ok(done.timeline.some((e:any)=>e.running.length===2));
   const ops=done.timeline.flatMap((e:any)=>e.operations);
@@ -646,6 +661,9 @@ test('stopping an in-flight batch discards late results and cannot publish',asyn
   assert.equal(stopped.state,'stopped');
   assert.deepEqual(stopped.adaptation.running,[]);
   assert.deepEqual(await request('api/factories/'+job.id),stopped);
+  const usage=await request('api/factories/'+job.id+'/usage');
+  assert.equal(usage.ops.filter((o:any)=>o.seq===null).length,2);
+  assert.equal(usage.ops.length,3);
   assert.equal(git('branch','--list','factory/'+job.id),'');
 });
 
@@ -809,6 +827,10 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
   const done=await until(job.id,j=>j.state==='merged');
   const rejection=done.timeline.find((e:any)=>e.kind==='rework'&&e.from==='critic');
   assert.equal(rejection.stage,'develop');
+  const usage=await request('api/factories/'+job.id+'/usage');
+  assert.ok(usage.returns>0);
+  assert.ok(usage.ops.some((o:any)=>o.role==='critic' && o.rework));
+  assert.ok(!usage.ops.some((o:any)=>o.seq<=rejection.seq && o.rework));
   assert.match(done.history[rejection.history_len-1].text,/wrong value/);
   assert.ok(done.timeline.some((e:any)=>e.state==='paused'));
   assert.equal(done.iteration,3);

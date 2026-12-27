@@ -108,3 +108,10 @@ CREATE TABLE IF NOT EXISTS dev_improvements(
   rev INTEGER NOT NULL,state TEXT NOT NULL,doc BLOB NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS dev_improving ON dev_improvements(team) WHERE state IN ('running','paused');
+
+-- One physical attempt survives owner cancellation and Replay eviction.
+-- seq is assigned by the job transaction only once the result is visible.
+CREATE TABLE IF NOT EXISTS dev_usage(
+  id TEXT PRIMARY KEY, job TEXT NOT NULL, seq INTEGER, doc BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dev_usage_job ON dev_usage(job,seq);

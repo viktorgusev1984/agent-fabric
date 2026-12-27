@@ -44,19 +44,36 @@ impl Workspace<'_> {
         );
         parse(&s)
     }
-    fn get(&self, path: &str) -> Result<V> {
-        self.api("GET", path, &V::Null)
+    pub fn deliver(&self, j: &mut Job, meter: analytics::Meter) -> Result<()> {
+        let mut operations = Vec::new();
+        let mut call = |method: &str, path: &str, data: &V| {
+            let (response, op) = meter.measure("github", "github", || self.api(method, path, data));
+            operations.push(op);
+            response
+        };
+        let outcome = if j.stage == Stage::Publish {
+            self.publish(j, &mut call)
+        } else {
+            self.merge(j, &mut call)
+        };
+        j.pending_operations.extend(operations);
+        outcome
     }
-    pub fn publish(&self, j: &mut Job) -> Result<()> {
+    fn publish(
+        &self,
+        j: &mut Job,
+        call: &mut impl FnMut(&str, &str, &V) -> Result<V>,
+    ) -> Result<()> {
         let branch = format!("factory/{}", j.id);
         let head = format!(
             "{}:{branch}",
             self.policy.repository.split('/').next().unwrap()
         );
-        let meta = self.get(&format!(
-            "pulls?state=all&head={head}&base={}",
-            self.policy.base
-        ))?;
+        let meta = call(
+            "GET",
+            &format!("pulls?state=all&head={head}&base={}", self.policy.base),
+            &V::Null,
+        )?;
         let existing = list(&meta)?.first();
         if let Some(pr) = existing {
             ensure!(
@@ -83,9 +100,13 @@ impl Workspace<'_> {
             "",
         )?;
         if j.pr.is_none() {
-            let pr=self.api("POST","pulls",&json!({"head":branch,"base":self.policy.base,
+            let pr = call(
+                "POST",
+                "pulls",
+                &json!({"head":branch,"base":self.policy.base,
                 "title":format!("Development task {}", &j.id[..8]),
-                "body":"Automated change. The configured local checks passed. Independent testing and review covered the acceptance criteria."}))?;
+                "body":"Automated change. The configured local checks passed. Independent testing and review covered the acceptance criteria."}),
+            )?;
             j.pr = Some(pr["number"].as_u64().context("Нет номера PR")?);
         }
         j.stage = Stage::Merge;
@@ -93,9 +114,9 @@ impl Workspace<'_> {
         j.log("github", "PR открыт. Проверяю ветку и результаты GitHub.");
         Ok(())
     }
-    pub fn merge(&self, j: &mut Job) -> Result<()> {
+    fn merge(&self, j: &mut Job, call: &mut impl FnMut(&str, &str, &V) -> Result<V>) -> Result<()> {
         let path = format!("pulls/{}", j.pr.context("Нет PR")?);
-        let p = self.get(&path)?;
+        let p = call("GET", &path, &V::Null)?;
         ensure!(
             p["head"]["sha"] == j.head
                 && p["head"]["repo"]["full_name"] == self.policy.repository
@@ -141,8 +162,12 @@ impl Workspace<'_> {
             );
             return Ok(());
         }
-        let checks = self.get(&format!("commits/{}/check-runs?per_page=100", j.head))?;
-        let status = self.get(&format!("commits/{}/status", j.head))?;
+        let checks = call(
+            "GET",
+            &format!("commits/{}/check-runs?per_page=100", j.head),
+            &V::Null,
+        )?;
+        let status = call("GET", &format!("commits/{}/status", j.head), &V::Null)?;
         let runs = list(&checks["check_runs"])?;
         ensure!(
             checks["total_count"] == runs.len(),
@@ -173,7 +198,7 @@ impl Workspace<'_> {
             p["mergeable"] == true && p["mergeable_state"] == "clean",
             "GitHub блокирует слияние. Проверьте ревью и требования ветки"
         );
-        let result = self.api(
+        let result = call(
             "PUT",
             &format!("{path}/merge"),
             &json!({"sha":j.head,"merge_method":"merge"}),

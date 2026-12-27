@@ -8,12 +8,42 @@ pub(super) const WINDOW: usize = 512;
 // An answered model request can still fail acceptance later.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Operation {
+    #[serde(default)]
+    pub(super) id: Option<String>,
+    #[serde(default)]
+    pub(super) time: Option<String>,
+    #[serde(default)]
+    pub(super) stage: Option<Stage>,
+    #[serde(default)]
+    pub(super) rework: bool,
+    #[serde(default)]
+    pub(super) iteration: Option<usize>,
+    #[serde(default)]
+    cpu_us: Option<u64>,
+    #[serde(flatten)]
+    breakdown: overview::TokenBreakdown,
     role: String,
     name: String,
     elapsed_us: u64,
     tokens: Option<u64>,
     cost_micros: Option<u64>,
     pub(super) ok: bool,
+}
+
+// The calling thread only. Child processes and provider GPU are not observable.
+#[cfg(target_os = "linux")]
+fn thread_cpu() -> Option<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is writable and clock_gettime retains no pointer.
+    (unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0)
+        .then(|| ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000)
+}
+#[cfg(not(target_os = "linux"))]
+fn thread_cpu() -> Option<u64> {
+    None
 }
 
 pub(super) fn measure<T>(
@@ -25,14 +55,30 @@ pub(super) fn measure<T>(
     if name == "model" {
         overview::usage();
     }
+    let cpu = thread_cpu();
     let started = std::time::Instant::now();
     let result = run();
     let elapsed_us = started.elapsed().as_micros() as u64;
+    let cpu_us = thread_cpu()
+        .zip(cpu)
+        .and_then(|(end, start)| end.checked_sub(start));
+    let breakdown = if name == "model" {
+        overview::take_breakdown()
+    } else {
+        Default::default()
+    };
     let mut stats = json!({"model_calls":1});
     if name == "model" {
         overview::measure(&mut stats, started, None);
     }
     let op = Operation {
+        id: Some(uuid::Uuid::new_v4().simple().to_string()),
+        time: Some(now()),
+        stage: None,
+        rework: false,
+        iteration: None,
+        cpu_us,
+        breakdown,
         role: role.to_owned(),
         name: name.to_owned(),
         elapsed_us,
@@ -45,13 +91,13 @@ pub(super) fn measure<T>(
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Frame {
-    seq: u64,
-    time: String,
-    from: Option<Stage>,
-    stage: Stage,
+    pub(super) seq: u64,
+    pub(super) time: String,
+    pub(super) from: Option<Stage>,
+    pub(super) stage: Stage,
     state: String,
-    iteration: usize,
-    kind: String,
+    pub(super) iteration: usize,
+    pub(super) kind: String,
     history_len: usize,
     pr: Option<u64>,
     parts: usize,
@@ -60,7 +106,7 @@ pub(super) struct Frame {
     failed: Vec<usize>,
     workers: BTreeMap<String, V>,
     #[serde(default)]
-    operations: Vec<Operation>,
+    pub(super) operations: Vec<Operation>,
 }
 
 impl Job {
@@ -87,7 +133,7 @@ impl Job {
                 || e.completed != a.completed
         }) {
             "workers"
-        } else if !self.pending_operations.is_empty()
+        } else if self.pending_operations.iter().any(|op| op.name != "github")
             || !new_logs.is_empty()
             || last.is_some_and(|e| e.iteration != self.iteration || e.pr != self.pr)
         {
