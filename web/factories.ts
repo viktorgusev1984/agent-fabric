@@ -1,6 +1,7 @@
 type Summary={id:string;state:string;stage:string;title:string;rev:number};
-type Job=Summary & {team:string;iteration:number;history:{role:string;text:string;iteration:number;time:string}[];url:string|null;pr:number;merged:string;files:string[]};
-type Team={id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string};jobs:Summary[]};
+type Experience={learned:string[];samples:number;saved:number;reviewed:number};
+type Job=Summary & {adaptation?:{current:number;parts:string[][];setbacks:number};team:string;iteration:number;history:{role:string;text:string;iteration:number;time:string}[];url:string|null;pr:number;merged:string;files:string[]};
+type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string};jobs:Summary[]};
 type Index={target:{repository:string;base:string;paths:string[]}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
@@ -24,7 +25,41 @@ function item(id:string,title:string,note:string,current:boolean){
   button.onclick=()=>{creating=false;location.hash=id;void refresh()};
   return button;
 }
+function staffing(t:Team,j?:Job){
+  const a=j?.adaptation;
+  const parts=a?.parts??[];
+  const done=a?.current??0;
+  el('work').hidden=!parts.length;
+  el('progress').textContent='Готово частей '+done+' из '+parts.length+' · Затруднений '+(a?.setbacks??0);
+  el('assignments').replaceChildren(...parts.map((files,i)=>{
+    const current=i===done;
+    const complete=i<done;
+    const active=current&&j?.state==='running';
+    const status=complete?'✓ Готово':j?.state==='stopped'?'Остановлено':active?'В работе':current?'Пауза':'Ожидает';
+    const li=node('li','',complete?'complete':active?'working':'');
+    const number=i+(parts.length===1?2:1);
+    li.append(node('strong','Разработчик '+number),node('small',status+(number>1?' · приглашён':'')));
+    for(const file of files)li.append(node('div',file));
+    return li;
+  }));
+  const e=t.experience;
+  const box=el('experience');
+  box.replaceChildren(node('strong','Фоновый анализ команды'));
+  if(!e?.reviewed){
+    box.append(node('p','Опыт появится после анализа завершённых слияний.'));
+    return;
+  }
+  box.append(node('p','Проанализировано задач после слияния — '+e.reviewed+'. '+
+    (e.learned.length?'Для похожих задач команда предложит разделение работы.':'Пока нет оснований заранее привлекать помощников.')));
+  if(e.learned.length){
+    const details=node('details','');
+    details.append(node('summary','На чём основано решение'),node('p','После повторных затруднений команда завершила задач с разделением работы — '+e.samples+
+      '. Суммарное снижение максимального числа файлов на разработчика — '+e.saved+'.'),node('p',e.learned.join(' · ')));
+    box.append(details);
+  }
+}
 function diagram(t:Team,j?:Job){
+  staffing(t,j);
   el('title').textContent=t.title;
   el('repo').textContent=[t.repository,t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
   el('state').textContent=j?label(j):'Готова к работе';
@@ -51,7 +86,7 @@ function conversation(t:Team,j?:Job){
   const end=feed.scrollHeight-feed.clientHeight-feed.scrollTop<35||job?.id!==j?.id;
   feed.replaceChildren(...(j?.history??[]).map(e=>{
     const article=node('article','',e.role==='owner'?'owner':e.role==='system'?'system':'');
-    article.append(node('small',(names[e.role]??e.role)+' · '+new Date(e.time).toLocaleTimeString('ru')),node('p',e.text));
+    article.append(node('small',(names[e.role]??e.role.replace(/^developer#(\d+)$/,'Разработчик $1'))+' · '+new Date(e.time).toLocaleTimeString('ru')),node('p',e.text));
     return article;
   }));
   if(end)feed.scrollTop=feed.scrollHeight;
@@ -153,6 +188,7 @@ async function refresh(){
       el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
       if(job!==j||team?.id!==t.id||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles)){diagram(t,j);conversation(t,j)}
+      else if(JSON.stringify(team?.experience)!==JSON.stringify(t.experience))staffing(t,j);
       team=t;job=j;
     }
     el('live').textContent='Обновлено '+new Date().toLocaleTimeString('ru');
