@@ -1,5 +1,5 @@
 use super::temporary_workers::{
-    Allocation, Assignment, Files, Model, Outcome, Role, Worker, valid_scope, valid_text,
+    Allocation, Assignment, Edit, Files, Model, Outcome, Role, Worker, valid_scope, valid_text,
 };
 use super::*;
 
@@ -40,6 +40,9 @@ pub(super) struct RecoveryPlan {
     history: Vec<V>,
     #[serde(default)]
     temporary: Vec<Worker>,
+    // Work outside the new scope survives reuse of the same developer slot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    saved_edits: Vec<Edit>,
     #[serde(default)]
     attempts: Vec<Attempt>,
     #[serde(default)]
@@ -67,6 +70,10 @@ impl RecoveryPlan {
         let Outcome::Proposed { edits, .. } = &worker.outcome else {
             return None;
         };
+        Self::edits_effect(edits, snapshot)
+    }
+
+    fn edits_effect(edits: &[Edit], snapshot: &Files) -> Option<Files> {
         let mut changed = Files::new();
         for edit in edits {
             let edit = json!(edit);
@@ -91,7 +98,7 @@ impl RecoveryPlan {
 
     fn fingerprint(&self, snapshot: &Files) -> String {
         let mut results = Vec::new();
-        let mut changed = Files::new();
+        let mut changed = Self::edits_effect(&self.saved_edits, snapshot).unwrap_or_default();
         for worker in &self.temporary {
             if let Some(effect) = Self::proposal_effect(worker, snapshot) {
                 // Области разработчиков не пересекаются, поэтому объединение однозначно.
@@ -122,13 +129,43 @@ impl RecoveryPlan {
                 && self.files.iter().all(|p| snapshot.contains_key(p)),
             "Снимок не соответствует разрешённым файлам плана"
         );
-        Worker::validate(&self.temporary, &self.files)
+        Worker::validate(&self.temporary, &self.files)?;
+        ensure!(
+            self.saved_edits.is_empty()
+                || (self
+                    .saved_edits
+                    .iter()
+                    .all(|edit| !Self::assigned(&self.temporary, &edit.path))
+                    && Self::edits_effect(&self.saved_edits, snapshot).is_some()),
+            "Сохранённые правки не соответствуют текущему назначению"
+        );
+        Ok(())
+    }
+
+    fn assigned(workers: &[Worker], path: &str) -> bool {
+        workers.iter().any(|w| {
+            w.assignment.role == Role::Developer
+                && w.assignment.files.iter().any(|file| file == path)
+        })
     }
 
     fn apply(&mut self, decision: Decision, feedback: &str) -> Result<(Allocation, String)> {
         match decision {
             Decision::Assign { assignments } => {
                 let (next, allocation) = Worker::assign(&self.temporary, assignments, &self.files)?;
+                // Explicit reassignment supersedes only that file. Keep the
+                // original edit order for multiple anchors in the same file.
+                self.saved_edits.retain(|e| !Self::assigned(&next, &e.path));
+                for worker in &self.temporary {
+                    if let Outcome::Proposed { edits, .. } = &worker.outcome {
+                        self.saved_edits.extend(
+                            edits
+                                .iter()
+                                .filter(|e| !Self::assigned(&next, &e.path))
+                                .cloned(),
+                        );
+                    }
+                }
                 self.temporary = next;
                 self.attempts.last_mut().unwrap().strategy = "assign".into();
                 Ok((allocation, feedback.into()))
@@ -176,8 +213,16 @@ impl RecoveryPlan {
                 summary["outcome"].as_object_mut().unwrap().remove("edits");
                 summary
             }).collect::<Vec<_>>(),
-            "has_patch":self.temporary.iter().any(|w| Self::proposal_effect(w,snapshot).is_some())
+            "has_patch":!self.saved_edits.is_empty() || self.temporary.iter().any(|w| Self::proposal_effect(w,snapshot).is_some())
         });
+        if !self.saved_edits.is_empty() {
+            request["saved_files"] = json!(
+                self.saved_edits
+                    .iter()
+                    .map(|e| &e.path)
+                    .collect::<std::collections::BTreeSet<_>>()
+            );
+        }
         request["guidance"] = json!(
             "Нужен непустой патч. ready означает отсутствие правок. При has_patch=false назначь разработчика с конкретными техническими инструкциями, не отправляй пустой результат на проверку. После применения автоматически пройдут сборка, тестирование и критика. При ошибке вызова сохрани готовые правки и переназначь только неудавшуюся роль. Не повторяй отклонённую правку. Для тестов копируй нужные исходники по явному списку без имён локальных каталогов. Пауза нужна при нехватке полномочий или противоречии требований."
         );
@@ -221,6 +266,9 @@ impl RecoveryPlan {
             let mut preview = None;
             if self.temporary[i].assignment.role != Role::Developer {
                 let mut files = snapshot.clone();
+                if let Some(changes) = Self::edits_effect(&self.saved_edits, snapshot) {
+                    files.extend(changes);
+                }
                 for worker in &self.temporary {
                     if let Some(changes) = Self::proposal_effect(worker, snapshot) {
                         files.extend(changes);
@@ -638,6 +686,65 @@ mod tests {
         assert_eq!(plan.temporary.len(), 2);
         assert!(!plan.temporary.iter().any(Worker::rejected));
         assert!(plan.paused.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reusing_a_successful_slot_keeps_earlier_edits_through_failure_and_review() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let patch = |p: &str, s: &str| json!({"summary":"fix","edits":[{"path":p,"old":s,"new":s.to_uppercase()}]});
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![
+                    assignment("developer", 3, "a.rs"),
+                    assignment("developer", 4, "b.rs"),
+                ]),
+                V::Null,
+                patch("b.rs", "b"),
+            ],
+        )?;
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![assign(vec![assignment("developer", 4, "a.rs")]), V::Null],
+        )?;
+        let mut plan: RecoveryPlan = serde_json::from_value(json!(plan))?;
+        assert_eq!(plan.saved_edits.len(), 1);
+        assert_eq!(plan.temporary.len(), 1);
+        assert!(plan.temporary[0].rejected());
+        let mut calls = 0;
+        plan.attempt(&team, &files, "Ошибка", &mut |_, _, data| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(data["saved_files"], json!(["b.rs"]));
+                    assert_eq!(data["has_patch"], true);
+                    let mut tester = assignment("tester", 1, "a.rs");
+                    tester["files"] = json!(["a.rs", "b.rs"]);
+                    Ok(assign(vec![assignment("developer", 1, "a.rs"), tester]))
+                }
+                2 => {
+                    assert_eq!(data["files"], json!({"a.rs":"a"}));
+                    Ok(patch("a.rs", "a"))
+                }
+                3 => {
+                    assert_eq!(data["files"], json!({"a.rs":"A","b.rs":"B"}));
+                    Ok(json!({"verdicts":[true,true],"reason":"ok"}))
+                }
+                _ => unreachable!(),
+            }
+        })?;
+        assert_eq!(calls, 3);
+        assert_eq!(plan.saved_edits.len(), 1);
+        plan.apply(
+            serde_json::from_value(assign(vec![assignment("developer", 2, "b.rs")]))?,
+            "Передача",
+        )?;
+        assert!(plan.saved_edits.is_empty());
         Ok(())
     }
 
@@ -1391,7 +1498,7 @@ pub(super) fn recover(
         {
             return Ok(None);
         }
-        let mut edits = vec![];
+        let mut edits: Vec<_> = plan.saved_edits.iter().map(|edit| json!(edit)).collect();
         for worker in &plan.temporary {
             if let Outcome::Proposed {
                 edits: proposed, ..

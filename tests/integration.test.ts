@@ -2187,6 +2187,28 @@ test('recovery transfers a failed scope once and reviews the replacement before 
   assert.equal(answers.length,0);
 });
 
+test('recovery publishes both patches when a successful developer takes over a failed assignment',async t=>{
+  const {answers,request,git,until}=await developmentFixture(t);
+  const files=['index.ts','extra.ts'];
+  const edit=(path:string,old:string)=>({summary:path,edits:[{path,old,new:'fixed'}]});
+  const invalid=edit('index.ts','missing');
+  const pass={verdicts:[true],reason:'ok'};
+  const dev=(slot:number,file:string)=>({role:'developer',slot,files:[file],instructions:'fix file',reason:'retry'});
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fix both'],files,split:false},invalid,invalid,invalid,invalid,
+    {strategy:'assign',assignments:[dev(3,files[0]),dev(4,files[1])]},
+    invalid,edit('extra.ts','untouched'),
+    {strategy:'assign',assignments:[dev(4,files[0])]},
+    edit('index.ts','initial'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'fix both'});
+  const done=await until(j.id,j=>j.state==='merged');
+  for(const file of files)assert.equal(git('show',done.merged+':'+file),'fixed');
+  assert.equal(answers.length,0);
+});
+
 test('recovery recruits a scoped developer and still checks and reviews before publishing',async t=>{
   const {answers,request,git,until}=await developmentFixture(t);
   const files=['index.ts'];
