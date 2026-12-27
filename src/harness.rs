@@ -175,9 +175,15 @@ fn answer(kind: &str, raw: &str, pinned: Option<&str>) -> Result<String> {
                 events.len() >= 3
                     && events[0]["type"] == "system"
                     && events[0]["model"] == model
-                    && events[1..events.len() - 1]
-                        .iter()
-                        .all(|e| e["type"] == "assistant" && e["message"]["model"] == model),
+                    && events[events.len() - 2]["type"] == "assistant"
+                    && events[1..events.len() - 1].iter().all(|e| {
+                        (e["type"] == "assistant" && e["message"]["model"] == model)
+                            || (e["type"] == "system"
+                                && e["subtype"] == "retry"
+                                && e.get("model").is_none_or(|m| m == model)
+                                && e.get("message")
+                                    .is_none_or(|m| m.get("model").is_none_or(|id| id == model)))
+                    }),
                 "Клиент не подтвердил выбранную модель. Укажите точное имя из событий CLI"
             );
         }
@@ -439,6 +445,18 @@ mod tests {
         let reply = json!({"type":"assistant","message":{"model":"chosen"}});
         let result = json!({"type":"result","subtype":"success","result":"ok","is_error":false,"stats":{"tools":{"totalCalls":0}}});
         assert_eq!(answer_for(json!([system, reply, result])).unwrap(), "ok");
+        let retry = json!({"type":"system","subtype":"retry"});
+        assert_eq!(
+            answer_for(json!([system, retry, reply, result])).unwrap(),
+            "ok"
+        );
+        assert!(answer_for(json!([system, retry, result])).is_err());
+        assert!(
+            answer_for(
+                json!([system,{"type":"system","subtype":"retry","model":"other"},reply,result])
+            )
+            .is_err()
+        );
         assert!(answer_for(json!([system, result])).is_err());
         assert!(answer_for(json!([system,reply,{"type":"tool"},result])).is_err());
         assert!(answer_for(json!([reply, result])).is_err());
