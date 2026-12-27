@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition} from '../dist/timeline.js';
+import {atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
 const team=['a.ts','b.ts'].map(path=>[path]);
@@ -14,6 +14,26 @@ const job={
   ],adaptation:{parts:[],current:0},merged:'sha',state:'merged',stage:'done',rev:42,pr:7,
   url:'https://example.invalid/7',files:['later.ts'],patch:'private'
 };
+
+test('retry, reassignment and review return have distinct paths in live view and replay',()=>{
+  const retry={...frame,from:'develop',kind:'retry',failed:[1],running:[]};
+  assert.equal(transition(retry),undefined);
+  assert.equal(movement({...retry,kind:'rework'}),'retry');
+  const lead={key:'lead',title:'Руководитель',status:'running'};
+  const choice={...retry,seq:3,kind:'workers',workers:{recovery:[lead]}};
+  const assign={...choice,seq:4,kind:'handoff',workers:{recovery:[{...lead,status:'passed'},
+    {key:'developer#4',title:'Разработчик 4',status:'unchanged'},
+    {key:'tester#1',title:'Тестировщик 1',status:'running',files:['b.ts']}]}};
+  const source={...job,timeline:[retry,choice,assign]};
+  assert.equal(graph(roles,atFrame(source,retry))[1][1].status,'↻ Повтор');
+  assert.equal(graph(roles,atFrame(source,choice))[0][0].state,'active');
+  const rows=graph(roles,atFrame(source,assign));
+  assert.equal(movement(assign),'handoff');
+  assert.equal(rows[1].find(c=>c.key==='developer#4')?.status,'Без правок');
+  assert.deepEqual(rows.flat().filter(c=>c.state==='active').map(c=>c.key),['tester#1']);
+  assert.equal(rows[3][0].status,'Ожидает');
+  assert.equal(movement({...retry,from:'test',kind:'rework'}),'rework');
+});
 
 test('seeking restores the original split and hides future results without mutating live state',()=>{
   const before=structuredClone(job);

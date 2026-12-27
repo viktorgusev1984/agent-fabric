@@ -1,5 +1,5 @@
 // Pure projection shared by the live view and read-only replay.
-export type Worker = {key:string;title:string;status:string};
+export type Worker = {key:string;title:string;status:string;files?:string[]};
 export type Log = {parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string};
 type Workers = Record<string,Worker[]>;
 type Batch = {completed?:number[];running?:number[];failed?:number[]};
@@ -50,6 +50,12 @@ export function atFrame(j:Job,f:Frame):Job {
 export type Card = {key:string;title:string;status:string;state:string;files:string[];invited:boolean};
 export const baselineKey='tester#baseline';
 
+// Older workers recorded even a failed development call as "rework".
+export function movement(f?:Frame){
+  if(f?.kind==='retry'||(f?.kind==='rework'&&f.from==='develop'&&f.stage==='develop'))return 'retry';
+  if(f?.kind==='handoff'||f?.kind==='rework')return f.kind;
+}
+
 // Узлы планирования последовательны. Только последний связан с разработчиками.
 export function planRoute<T>(nodes:T[]){
   return {
@@ -71,7 +77,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
     }else if(j&&i===active&&worker!=='waiting'){
       state='active';status='В работе';
     }
-    if(i===1&&(!state||state==='active')&&j?.timeline?.at(-1)?.kind==='rework'){
+    if(i===1&&(!state||state==='active')&&movement(j?.timeline?.at(-1))==='rework'){
       state='hold';status='↶ На доработку';
     }
     return {key,title,status,state,files,invited:key.startsWith('developer#')&&key!=='developer#1'};
@@ -91,6 +97,29 @@ export function graph(roles:string[],j?:Job):Card[][] {
     const status=passed?'passed':a?.failed?.includes(i)?'failed':a?.running?.includes(i)?'running':'waiting';
     return card(1,'developer#'+n,'Разработчик '+n,files,status);
   }):[card(1,'developer','Разработчик',j?.files)];
+  // Recovery takes place during development. Do not mark the later test
+  // or approval stages complete when a temporary specialist participates.
+  const recovery=j?.stage==='develop'?j.workers?.recovery:undefined;
+  for(const w of recovery??[]){
+    const item=card(1,w.key,w.title,w.files,w.status);
+    if(w.status==='failed'){item.state='failed';item.status='! Ошибка'}
+    if(w.status==='unchanged'){item.state='hold';item.status='Без правок'}
+    if(w.key==='lead'){
+      Object.assign(plan[0],item,{status:item.state==='active'?'Пересматривает план':item.status});
+      continue;
+    }
+    item.invited=true;
+    const at=developers.findIndex(c=>c.key===w.key);
+    if(at<0)developers.push(item);
+    else developers[at]=item;
+  }
+  if(recovery?.length&&!parts.length)developers.shift();
+  if(!developers.length)developers.push(card(1,'developer','Разработчик',j?.files,'waiting'));
+  if(movement(j?.timeline?.at(-1))==='retry'&&active===1){
+    for(const c of [...developers,...plan]){
+      if(c.state==='active'||(!recovery&&c.state==='failed'))c.status='↻ Повтор';
+    }
+  }
   function workers(stage:string,fallback:Card[]){
     const list=j?.workers?.[stage];
     return list?.length?list.map((w,i)=>card(column(stage),w.key,w.title,
@@ -108,7 +137,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
 export function transition(f:Frame){
   const from=column(f.from??''), to=column(f.stage);
   if(from<0||to<0||f.kind==='snapshot'||f.state!=='running')return;
-  if(f.kind==='rework'&&to===1)return {from,to,kind:'rework'};
+  if(movement(f)==='rework'&&to===1)return {from,to,kind:'rework'};
   if(to===from+1)return {from,to,kind:f.kind==='experience'?'experience':'forward'};
 }
 

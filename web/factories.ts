@@ -1,6 +1,6 @@
 import {badge,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
+import {atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,type Card,type Frame,type Job} from './timeline.js';
 import type {Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type Team={lead_model?:string;projects?:{id:string;repository:string;base:string}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
@@ -40,9 +40,12 @@ function staffing(t:Team,j?:Job){
   }
   el('taskName').textContent=j?.improvement?'В фоне · '+(j.messages[0]??'Оценка улучшения'):history.find(e=>e.role==='owner')?.text??'Состав фабрики';
   el('progress').textContent=parts.length?'Готово частей '+a!.current+' из '+parts.length+' · Приглашено '+hired:'';
-  const returning=j?.timeline?.at(-1)?.kind==='rework';
-  el('loop').classList.toggle('used',returns>0);
-  el('loop').textContent=returning?(verticalLayout.matches?'Возврат':'Вернули задачу разработчикам'):
+  const action=movement(j?.timeline?.at(-1));
+  const returning=action==='rework';
+  el('loop').hidden=!!j&&!action;
+  el('loop').classList.toggle('used',returning);
+  el('loop').textContent=action==='retry'?'↻ Повтор вызова':action==='handoff'?'Новое назначение':
+    returning?(verticalLayout.matches?'Возврат':'Вернули задачу разработчикам'):
     returns?'На доработку · '+returns:'На доработку';
   el('appointments').hidden=!events.length;
   el('hires').replaceChildren(...events.map(e=>node('p',new Date(e.time).toLocaleString('ru')+' · '+e.text+
@@ -96,7 +99,7 @@ function connect(frame?:Frame){
     return {
       start:vertical?y:x,end:vertical?y+h:x+w,
       mid:vertical?x+w/2:y+h/2,outer:vertical?x+w:y+h,
-      centerX:x+w/2,top:y,bottom:y+h,active:b.classList.contains('active')
+      centerX:x+w/2,top:y,bottom:y+h,active:b.classList.contains('active'),failed:b.classList.contains('failed')
     };
   }));
   if(rows.some(r=>!r.length))return;
@@ -170,14 +173,16 @@ function connect(frame?:Frame){
         travel(d,route.kind==='experience'?'#7546c7':'#3155e6');
     }
   }
-  const source=rows[phase(feedbackOrigin)].at(-1)!;
+  const origin=rows[phase(feedbackOrigin)];
+  const source=origin.find(p=>p.failed)??origin.at(-1)!;
   const edge=vertical?svg.clientWidth-9:svg.clientHeight-45;
   const junction=buses[0],dest=rows[0][0].mid;
   const u=(source.start+source.end)/2;
   const d='M'+point(u,source.outer)+' L'+point(u,edge)+' L'+point(junction,edge)+' L'+point(junction,dest+7);
   const used=el('loop').classList.contains('used');
   const tint=used?'#bd570e':'#acbfdc';
-  line(d,tint,used?2.3:1.6).setAttribute('stroke-dasharray','5 7');
+  const drawReturn=used||mode==='design';
+  if(drawReturn)line(d,tint,used?2.3:1.6).setAttribute('stroke-dasharray','5 7');
   if(vertical){
     const loop=el('loop');
     loop.style.top=(junction+7)+'px';
@@ -187,7 +192,7 @@ function connect(frame?:Frame){
     el('loop').style.removeProperty('top');
   }
   const tip=point(junction,dest+7);
-  line('M'+point(junction-5,dest+14)+' L'+tip+' L'+point(junction+5,dest+14),tint);
+  if(drawReturn)line('M'+point(junction-5,dest+14)+' L'+tip+' L'+point(junction+5,dest+14),tint);
   if(route?.kind==='rework')travel(d,'#c15708');
   if(!markers.length)return;
   const startTime=performance.now(),duration=mode==='replay'?1120/Number(select('speed').value):950;
@@ -334,11 +339,12 @@ function paint(animate:boolean|Frame=false){
   const j=replay&&source&&frame?atFrame(source,frame):source;
   if(j&&replay&&source?.usage)j.usage=projection({...j,usage:source.usage},true);
   const roles=j?.role_keys?.length?j.role_keys:Object.keys(t.roles);
-  const recent=events.slice(0,index+1).filter(e=>e.kind==='rework').at(-1);
+  const action=movement(frame);
+  const recent=action==='rework'?frame:undefined;
   feedbackOrigin=recent?.from&&column(recent.from)>=1?column(recent.from):4;
   const rows=handoffRows(roles,j);
   el('flow').querySelectorAll('.phase').forEach((group,i)=>{
-    group.classList.toggle('returning',frame?.kind==='rework'&&phase(feedbackOrigin)===i);
+    group.classList.toggle('returning',action==='rework'&&phase(feedbackOrigin)===i);
     group.classList.toggle('finished',i===3&&!!j&&['merged','ready'].includes(j.state));
   });
   for(const id of ['design','current','replay'])btn(id).setAttribute('aria-pressed',String(id===mode));
@@ -350,7 +356,11 @@ function paint(animate:boolean|Frame=false){
   btn('editDesign').disabled=t.jobs.some(x=>!['merged','stopped'].includes(x.state));
   el('player').hidden=!replay;
   el('repo').textContent=[j?.target?.repository??t.repository,j?.target?.base??t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
-  el('state').textContent=frame?.kind==='rework'?'На доработку':j?label(j):'Состав команды';
+  const actor=rows.flat().find(c=>c.key===j?.history.at(-1)?.role)?.title;
+  const step=action==='retry'?'↻ Повтор'+(actor?' · '+actor:''):
+    action==='handoff'?'Руководитель → '+(actor??'Специалист'):
+    action==='rework'?(actor??labels[frame?.from??'']??'Проверка')+' → Доработка':'';
+  el('state').textContent=step||(j?label(j):'Состав команды');
   el('jobRef').hidden=!j;
   el('jobRef').textContent=j?'#'+j.id.slice(0,6):'';
   el('iteration').textContent=j?.iteration?'Итерация '+String(j.iteration).padStart(2,'0'):'';
@@ -374,8 +384,7 @@ function paint(animate:boolean|Frame=false){
     info.append(node('p','Выберите роль, чтобы посмотреть её обязанности. Пунктир показывает путь возврата на доработку.'));
     if(btn('editDesign').disabled)info.append(node('small','Редактирование доступно после завершения всех открытых задач.'));
   }else if(j&&frame){
-    const title=frame.kind==='rework'?'Возврат · '+(labels[frame.from??'']??''):
-      frame.kind==='experience'?'Применён опыт команды':label(frame);
+    const title=step||(frame.kind==='experience'?'Применён опыт команды':label(frame));
     const seconds=Math.max(0,Math.floor((Date.parse(frame.time)-Date.parse(events[0].time))/1000));
     const clock=replay&&events[0].kind==='start'?
       String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0'):
@@ -413,7 +422,7 @@ function paint(animate:boolean|Frame=false){
   }
   const canvas=el('flow').parentElement!;
   if(frame&&canvas.scrollWidth>canvas.clientWidth&&(!selected||animate)){
-    const focus=frame.kind==='rework'?feedbackOrigin:frame.stage==='done'?(frame.state==='skipped'?0:5):column(frame.stage);
+    const focus=action==='rework'?feedbackOrigin:frame.stage==='done'?(frame.state==='skipped'?0:5):column(frame.stage);
     const target=el('flow').querySelectorAll('.tier')[focus];
     if(target)canvas.scrollLeft+=target.getBoundingClientRect().left-canvas.getBoundingClientRect().left-22;
   }
