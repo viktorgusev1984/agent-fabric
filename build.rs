@@ -9,6 +9,7 @@ fn main() {
         "dist/agents.js",
         "dist/graph.js",
         "dist/factories.js",
+        "dist/timeline.js",
     ]
     .iter()
     .all(|p| Path::new(p).is_file())

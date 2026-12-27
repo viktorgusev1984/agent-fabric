@@ -469,6 +469,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "futures-util",
  "libc",
  "regex",
  "reqwest",

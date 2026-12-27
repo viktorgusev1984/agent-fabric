@@ -45,6 +45,7 @@ impl Job {
         self.stage = Develop;
         self.feedback = reason.to_owned();
         self.log(role, &format!("На доработку. {reason}"));
+        self.history.last_mut().unwrap()["kind"] = json!("rework");
         if hired {
             self.adaptation.switches = 0;
         }
@@ -175,12 +176,16 @@ fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -
             let (send, recv) = std::sync::mpsc::channel();
             for (i, instruction, payload) in requests {
                 let sender = send.clone();
+                let key = j.adaptation.role(i);
                 scope.spawn(move || {
-                    let _ = sender.send((i, ask(&t.model, &instruction, &payload)));
+                    let reply =
+                        timeline::measure(&key, "model", || ask(&t.model, &instruction, &payload));
+                    let _ = sender.send((i, reply));
                 });
             }
             drop(send);
-            for (i, response) in recv {
+            for (i, (response, op)) in recv {
+                j.pending_operations.push(op);
                 let role = j.adaptation.role(i);
                 j.adaptation.running.retain(|p| *p != i);
                 unavailable |= response.is_err();
@@ -320,11 +325,15 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                 .iter()
                 .filter(|p| inventory.contains_key(*p))
                 .collect();
-            let v = ask_role(
-                "lead",
-                r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide staffing yourself. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
-                json!({"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":w.policy.paths,"previous_error":j.feedback}),
-            )?;
+            let (response, op) = timeline::measure("lead", "model", || {
+                ask_role(
+                    "lead",
+                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide staffing yourself. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
+                    json!({"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":w.policy.paths,"previous_error":j.feedback}),
+                )
+            });
+            j.pending_operations.push(op);
+            let v = response?;
             if let Some(q) = v["question"].as_str() {
                 j.state = "paused".into();
                 j.log("lead", q);
@@ -360,6 +369,9 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                     "Назначил разработчиков по частям ({reason}). Количество частей — {}.",
                     j.adaptation.parts.len()
                 ));
+                if reason == "прошлый опыт команды" {
+                    j.history.last_mut().unwrap()["kind"] = json!("experience");
+                }
             }
             // After a rejected patch, the replacement developer needs the
             // original diagnostic as well as the lead's revised criteria.
@@ -389,22 +401,31 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
             let mut check: Option<Result<(bool, String)>> = None;
             std::thread::scope(|scope| -> Result<()> {
                 enum Outcome {
-                    Diff(Result<String>),
-                    Check(Result<(bool, String)>),
+                    Diff((Result<String>, timeline::Operation)),
+                    Check((Result<(bool, String)>, timeline::Operation)),
                 }
                 let (send, recv) = std::sync::mpsc::channel::<Outcome>();
                 let s = send.clone();
                 scope.spawn(move || {
-                    let _ = s.send(Outcome::Diff(w.diff(&base)));
+                    let _ = s.send(Outcome::Diff(timeline::measure(
+                        "check#diff",
+                        "diff",
+                        || w.diff(&base),
+                    )));
                 });
                 let s = send.clone();
                 scope.spawn(move || {
-                    let _ = s.send(Outcome::Check(w.check()));
+                    let _ = s.send(Outcome::Check(timeline::measure(
+                        "check#project",
+                        "check",
+                        || w.check(),
+                    )));
                 });
                 drop(send);
                 for outcome in recv {
                     match outcome {
-                        Outcome::Diff(r) => {
+                        Outcome::Diff((r, op)) => {
+                            j.pending_operations.push(op);
                             if let Some(list) = j.workers.get_mut("check") {
                                 list[0]["status"] =
                                     json!(if r.is_ok() { "passed" } else { "failed" });
@@ -412,7 +433,9 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                             j.save(db)?;
                             diff = Some(r);
                         }
-                        Outcome::Check(r) => {
+                        Outcome::Check((r, mut op)) => {
+                            op.ok = matches!(&r, Ok((true, _)));
+                            j.pending_operations.push(op);
                             if let Some(list) = j.workers.get_mut("check") {
                                 list[1]["status"] = json!(if matches!(&r, Ok((true, _))) {
                                     "passed"
@@ -488,7 +511,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
             let mut rejections = Vec::new();
             let mut errors = Vec::new();
             std::thread::scope(|scope| -> Result<()> {
-                let (send, recv) = std::sync::mpsc::channel::<(usize, Result<V>)>();
+                let (send, recv) = std::sync::mpsc::channel();
                 for (idx, (key, _title, focus)) in reviewers.iter().enumerate() {
                     let sender = send.clone();
                     let role = if focus.is_some() {
@@ -507,11 +530,14 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                         r#"Independently review the actual patch against all {requirement_count} criteria in order. Examine behavior, missing work, regressions and tests. Pay special attention to focus_files if present. Do not request scope outside the task. Return {{"verdicts":[true,false],"reason":"concrete evidence or actionable defects"}} with exactly {requirement_count} booleans, true only if satisfied."#
                     );
                     scope.spawn(move || {
-                        let _ = sender.send((idx, ask(&t.model, &instruction, &data)));
+                        let reply =
+                            timeline::measure(key, "model", || ask(&t.model, &instruction, &data));
+                        let _ = sender.send((idx, reply));
                     });
                 }
                 drop(send);
-                for (idx, response) in recv {
+                for (idx, (response, op)) in recv {
+                    j.pending_operations.push(op);
                     let role = &reviewers[idx].0;
                     let review = response.and_then(|v| {
                         if accepted(&v, requirement_count)? {

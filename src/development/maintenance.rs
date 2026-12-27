@@ -125,11 +125,15 @@ pub(super) fn assess(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
         files.values().all(|v| !v.is_empty()),
         "Нужны существующие исходники фабрики"
     );
-    let decision = cycle::ask(
-        &t.model,
-        r#"As lead, assess the development factory's own implementation after repeated setbacks. The metrics alone do not prove a bug. Inspect the supplied source for one concrete, small reliability improvement related to those symptoms (for instance actionable diagnostics for rework, missing retry context or incorrect state tracking). Do not solve the original user's task. Preserve all safeguards, limits, approvals, and required tests. Never change permissions, commands, delivery, or credentials. If there is no supported improvement return {"improve":false,"reason":"..."}. Otherwise return {"improve":true,"reason":"evidence in code","objective":"one specific, independently testable change to existing code, include paths and constraints"}."#,
-        &json!({"specialist":"lead","metrics":signal.metrics,"factory_source":files}),
-    )?;
+    let (answer, op) = timeline::measure("lead", "model", || {
+        cycle::ask(
+            &t.model,
+            r#"As lead, assess the development factory's own implementation after repeated setbacks. The metrics alone do not prove a bug. Inspect the supplied source for one concrete, small reliability improvement related to those symptoms (for instance actionable diagnostics for rework, missing retry context or incorrect state tracking). Do not solve the original user's task. Preserve all safeguards, limits, approvals, and required tests. Never change permissions, commands, delivery, or credentials. If there is no supported improvement return {"improve":false,"reason":"..."}. Otherwise return {"improve":true,"reason":"evidence in code","objective":"one specific, independently testable change to existing code, include paths and constraints"}."#,
+            &json!({"specialist":"lead","metrics":signal.metrics,"factory_source":files}),
+        )
+    });
+    j.pending_operations.push(op);
+    let decision = answer?;
     let reason = text(&decision["reason"])?;
     ensure!(!reason.trim().is_empty(), "Нужно основание решения");
     if decision["improve"] == false {
