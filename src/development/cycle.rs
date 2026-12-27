@@ -111,6 +111,22 @@ fn rejected_reason(v: &V) -> Result<String> {
         Ok(format!("Не выполнены критерии {numbers}. {reason}"))
     }
 }
+
+// Коллективное отклонение детерминировано: роль автора доработки и текст
+// причины не зависят от порядка получения результатов проверяющих.
+// Отклонения упорядочиваются по исходному индексу idx проверяющего.
+fn collective_rejection(
+    mut rejections: Vec<(usize, String, String)>,
+) -> (String, String) {
+    rejections.sort_by_key(|(idx, _, _)| *idx);
+    let reason = rejections
+        .iter()
+        .map(|(_, role, note)| format!("{role} — {note}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let author = rejections[0].1.clone();
+    (author, reason)
+}
 // The latest review rework reason for the rejected tree, ignoring later
 // ordinary messages, system edit diagnostics and anything after an owner
 // or github boundary event.
@@ -961,7 +977,7 @@ pub(super) fn step(
                             Ok(true)
                         } else {
                             hints.push(v["affected_parts"].clone());
-                            rejections.push((role, rejected_reason(&v)?));
+                            rejections.push((idx, role.clone(), rejected_reason(&v)?));
                             Ok(false)
                         }
                     });
@@ -980,13 +996,9 @@ pub(super) fn step(
                 Ok(())
             })?;
             if !rejections.is_empty() {
-                let reason = rejections
-                    .iter()
-                    .map(|(role, reason)| format!("{role} — {reason}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let (author, reason) = collective_rejection(rejections);
                 let retained = j.adaptation.retained(&hints);
-                j.rework(rejections[0].0, &reason);
+                j.rework(&author, &reason);
                 if let Some(ids) = retained {
                     j.adaptation.current = ids.len();
                     j.adaptation.completed = ids;
@@ -1058,6 +1070,34 @@ mod tests {
         assert!(s.contains("№2") && s.contains("№4") && s.contains("missing tests"));
         let all = json!({"verdicts":[true,true],"reason":"all good"});
         assert_eq!(rejected_reason(&all).unwrap(), "all good");
+    }
+
+    #[test]
+    fn collective_rejection_is_deterministic_and_keeps_all_notes() {
+        let first = (
+            0,
+            "tester".to_string(),
+            "Не выполнены критерии №1, №3. нет тестов".to_string(),
+        );
+        let second = (
+            1,
+            "critic".to_string(),
+            "Не выполнены критерии №2. нет документации".to_string(),
+        );
+        let forward = vec![first.clone(), second.clone()];
+        let backward = vec![second, first];
+        let (author_forward, reason_forward) = collective_rejection(forward);
+        let (author_backward, reason_backward) = collective_rejection(backward);
+        assert_eq!(author_forward, author_backward);
+        assert_eq!(reason_forward, reason_backward);
+        assert_eq!(author_forward, "tester");
+        assert!(reason_forward.contains("№1"));
+        assert!(reason_forward.contains("№2"));
+        assert!(reason_forward.contains("№3"));
+        assert!(reason_forward.contains("нет тестов"));
+        assert!(reason_forward.contains("нет документации"));
+        assert!(reason_forward.contains("tester — "));
+        assert!(reason_forward.contains("critic — "));
     }
     #[test]
     fn later_ordinary_message_does_not_replace_review_feedback() {
