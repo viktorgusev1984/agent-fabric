@@ -587,7 +587,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
                 j.recovery = j
                     .recovery
                     .take()
-                    .and_then(recovery_plan::RecoveryPlan::resume_after_invalid_assignment);
+                    .and_then(recovery_plan::RecoveryPlan::resume_after_failure);
                 j.retries = 0;
                 if let Some(signal) = &mut j.improvement {
                     signal.limit = j.iteration + 3;
