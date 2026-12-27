@@ -514,7 +514,24 @@ fn develop(
         let files = if split { &a.parts[i] } else { &j.files };
         let role = a.role(i);
         let mut context = shared_context.clone();
-        context["files"] = json!(w.read(files)?);
+        let sources = w.recovery_snapshot(files)?;
+        let oversized = serde_json::to_vec(&sources)?.len() > workspace::FILE_CONTEXT_BYTES;
+        if oversized && split && files.len() > 1 && j.improvement.is_none() {
+            // A previously valid group can grow beyond the per-worker limit
+            // after review. No calls have been launched for this wave yet.
+            a.failed = vec![i];
+            a.running.clear();
+            j.recovery = Some(recovery_plan::RecoveryPlan::for_job(j, vec![])?);
+            let reason = format!(
+                "Разделите файлы части {} по исполнителям с учётом лимита контекста. {}",
+                i + 1,
+                j.feedback
+            );
+            j.rework("system", &reason);
+            return Ok(());
+        }
+        ensure!(!oversized, "Выберите меньше файлов для изменения");
+        context["files"] = json!(sources);
         if !a.rejected_tree.is_empty() || a.setbacks > 0 {
             let changed = w.git(&["diff", "--cached", "--name-only", &j.base, "--"], "")?;
             context["unchanged_assigned_files"] = json!(
@@ -537,8 +554,9 @@ fn develop(
             }
         }
         let instruction = if split {
-            context["assignment"] = json!({"part":i+1,"your_files":files,"plan":a.parts});
-            "Implement ONLY the assigned part using the provided files. Other developers handle the other parts. Do not request or edit files outside this assignment."
+            context["assignment"] = json!({"part":i+1,"your_files":files,"plan":a.parts,
+                "completed_parts":a.completed.iter().map(|n| n+1).collect::<Vec<_>>()});
+            r#"Implement ONLY the assigned part using the provided files. Other developers handle the other parts. Never edit outside your assignment. If completing it requires changing an already completed part, request a handoff with {"files":["path"]} using only paths in the plan."#
         } else if a.context_limited {
             "Some requested files are protected or outside the project. Implement using only the supplied files. Do not request more files or reconstruct protected content."
         } else {
@@ -561,6 +579,7 @@ fn develop(
         // Only model I/O runs concurrently. One coordinator owns the index and
         // persists accepted trees with compare-and-swap on the job revision.
         let mut errors = vec![];
+        let mut handoffs = vec![];
         let mut unavailable = false;
         std::thread::scope(|scope| -> Result<()> {
             let (send, recv) = std::sync::mpsc::channel();
@@ -581,6 +600,26 @@ fn develop(
                 j.adaptation.running.retain(|p| *p != i);
                 unavailable |= response.is_err();
                 let result = response.and_then(|v| -> Result<()> {
+                    if split && j.improvement.is_none() {
+                        let requested: Vec<String> = if v.get("files").is_some() {
+                            unique_paths(&v["files"])?
+                        } else {
+                            v["edits"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|edit| edit["path"].as_str().map(str::to_owned))
+                                .collect()
+                        };
+                        let outside: Vec<_> = requested
+                            .into_iter()
+                            .filter(|p| !j.adaptation.parts[i].contains(p))
+                            .collect();
+                        if !outside.is_empty() && outside.iter().all(|p| j.files.contains(p)) {
+                            handoffs.push((i, outside));
+                            bail!("Требуется передача файла между частями");
+                        }
+                    }
                     if v.get("files").is_some() {
                         ensure!(!split, "Нельзя менять границы назначенной части");
                         ensure!(
@@ -667,6 +706,20 @@ fn develop(
             Ok(())
         })?;
         if !errors.is_empty() {
+            // Only after every writer has stopped do we know which siblings
+            // were accepted. Never apply the out-of-scope proposal itself.
+            let a = &mut j.adaptation;
+            if let Some((i, requested)) = handoffs.into_iter().find(|(_, paths)| {
+                paths
+                    .iter()
+                    .all(|p| a.completed.iter().any(|&id| a.parts[id].contains(p)))
+            }) {
+                a.failed.retain(|&id| id != i);
+                a.failed.insert(0, i);
+                j.recovery = Some(recovery_plan::RecoveryPlan::for_job(j, requested)?);
+                j.rework("system", &errors.join("\n"));
+                return Ok(());
+            }
             if unavailable {
                 // The caller records transport failures separately. Keep the
                 // actionable rework feedback for the next developer attempt.
@@ -895,7 +948,7 @@ pub(super) fn step(
         }
         Develop
             if j.improvement.is_none()
-                && j.adaptation.setbacks >= 3
+                && (j.recovery.is_some() || j.adaptation.setbacks >= 3)
                 && (j.adaptation.completed.is_empty() || !j.adaptation.failed.is_empty())
                 && !j.feedback.trim().is_empty() =>
         {

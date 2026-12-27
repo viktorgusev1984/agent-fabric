@@ -3,6 +3,37 @@ use std::io::Seek;
 use std::process::{Command, Stdio};
 
 pub(super) const FILE_CONTEXT_BYTES: usize = 125_000;
+pub(super) const PATCH_BYTES: usize = 110_000;
+pub(super) const PATCH_FILE_BYTES: usize = 64_000;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct PatchSize {
+    total: usize,
+    files: BTreeMap<String, usize>,
+}
+
+impl PatchSize {
+    pub(super) fn measure(diff: &str, paths: &[String]) -> Self {
+        let files = diff
+            .split("\ndiff --git ")
+            .filter_map(|chunk| {
+                let (_, path) = chunk.lines().next()?.split_once(" b/")?;
+                paths
+                    .iter()
+                    .find(|p| p.as_str() == path)
+                    .map(|p| (p.clone(), chunk.len()))
+            })
+            .collect();
+        Self {
+            total: diff.len(),
+            files,
+        }
+    }
+
+    pub(super) fn exceeds_limit(&self) -> bool {
+        self.total > PATCH_BYTES || self.files.values().any(|&size| size > PATCH_FILE_BYTES)
+    }
+}
 
 pub struct Workspace<'a> {
     root: PathBuf,
@@ -174,8 +205,11 @@ impl<'a> Workspace<'a> {
         ensure!(paths.len() <= 24, "Слишком много файлов для восстановления");
         self.collect_files(paths, false)
     }
-    // Only a developer's optional request may omit protected entries. A missing
-    // entry must never look like an empty new file to the editor.
+    // Filter optional handoffs before the lead sees any file names.
+    pub(super) fn handoff_files(&self, paths: &[String]) -> Result<BTreeMap<String, String>> {
+        self.collect_files(paths, true)
+    }
+    // A missing entry must never look like an empty new file to the editor.
     pub(super) fn requested_files(&self, paths: &[String]) -> Result<Vec<String>> {
         let safe = self.read_context(paths, true)?;
         Ok(paths
@@ -217,6 +251,9 @@ impl<'a> Workspace<'a> {
                 }
                 return Err(e)
                     .context("Файл контекста защищён. Используйте другие доступные файлы");
+            }
+            if optional && body.len() > FILE_CONTEXT_BYTES {
+                continue;
             }
             ensure!(
                 body.len() <= FILE_CONTEXT_BYTES,
@@ -271,8 +308,8 @@ impl<'a> Workspace<'a> {
         }
         Ok(self.git(&["write-tree"], "")?.trim().to_owned())
     }
-    pub fn diff(&self, base: &str) -> Result<String> {
-        let s = self.git(
+    fn raw_diff(&self, base: &str) -> Result<String> {
+        self.git(
             &[
                 "diff",
                 "--cached",
@@ -282,11 +319,18 @@ impl<'a> Workspace<'a> {
                 "--",
             ],
             "",
-        )?;
+        )
+    }
+    pub(super) fn patch_size(&self, base: &str, paths: &[String]) -> Result<PatchSize> {
+        Ok(PatchSize::measure(&self.raw_diff(base)?, paths))
+    }
+    pub fn diff(&self, base: &str) -> Result<String> {
+        let s = self.raw_diff(base)?;
         ensure!(
             !s.is_empty()
-                && s.len() <= 110000
-                && s.split("\ndiff --git ").all(|file| file.len() <= 64000),
+                && s.len() <= PATCH_BYTES
+                && s.split("\ndiff --git ")
+                    .all(|file| file.len() <= PATCH_FILE_BYTES),
             "Нужен непустой патч до 110 КБ и до 64 КБ на один файл"
         );
         self.safe(&s)?;
@@ -330,6 +374,23 @@ impl<'a> Workspace<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn patch_budget_counts_the_entire_diff_but_only_names_eligible_files() {
+        let diff = format!(
+            "diff --git a/a b/a\n+{}\ndiff --git a/b b/b\n+{}",
+            "x".repeat(56_000),
+            "y".repeat(56_000)
+        );
+        let size = PatchSize::measure(&diff, &["b".into()]);
+        assert_eq!(size.total, diff.len());
+        assert_eq!(size.files.len(), 1);
+        assert_eq!(size.files["b"], "a/b b/b\n+".len() + 56_000);
+        assert!(size.exceeds_limit());
+        let one = format!("diff --git a/b b/b\n+{}", "я".repeat(32_000));
+        assert!(PatchSize::measure(&one, &["b".into()]).exceeds_limit());
+        assert!(!PatchSize::measure("", &[]).exceeds_limit());
+    }
+
     #[test]
     fn only_selected_public_files_enter_the_reviewed_tree() -> Result<()> {
         let dir = tempfile::tempdir()?;

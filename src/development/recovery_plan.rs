@@ -47,11 +47,95 @@ pub(super) struct RecoveryPlan {
     attempts: Vec<Attempt>,
     #[serde(default)]
     paused: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requested: Vec<String>,
+    // Rebuilt from the live scheduler and project policy on each attempt.
+    #[serde(skip)]
+    handoff: Option<V>,
+    #[serde(skip)]
+    current_size: Option<workspace::PatchSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected_size: Option<workspace::PatchSize>,
     #[serde(flatten)]
     legacy: BTreeMap<String, V>,
 }
 
 impl RecoveryPlan {
+    pub(super) fn for_job(j: &Job, requested: Vec<String>) -> Result<Self> {
+        let part = stalled_part(&j.adaptation)?;
+        let files = part.map_or(&j.files, |i| &j.adaptation.parts[i]);
+        Ok(serde_json::from_value(
+            json!({"criteria":j.requirements,"files":files,"requested":requested}),
+        )?)
+    }
+
+    pub(super) fn resume_for_job(
+        mut self,
+        a: &adaptation::Adaptation,
+        allowed: &[String],
+    ) -> Option<Self> {
+        // Older plans stopped at the boundary of a single part. Retain the
+        // proposals, but never derive permissions from a model's explanation.
+        if self.attempts.last()?.strategy == "pause"
+            && let Some(part) = stalled_part(a).ok()?
+            && self.files == a.parts[part]
+            && let Some(reason) = &self.paused
+        {
+            let names: Vec<_> = reason
+                .split(|c: char| !c.is_alphanumeric() && !matches!(c, '/' | '_' | '-' | '.'))
+                .map(|s| s.trim_end_matches('.'))
+                .collect();
+            self.requested = a
+                .completed
+                .iter()
+                .flat_map(|&i| &a.parts[i])
+                .filter(|p| allowed.contains(p) && names.contains(&p.as_str()))
+                .cloned()
+                .collect();
+            if !self.requested.is_empty() {
+                self.paused = None;
+                self.attempts.clear();
+                return Some(self);
+            }
+        }
+        if (self.rejected_size.is_some() || !self.requested.is_empty())
+            && matches!(self.attempts.last()?.strategy.as_str(), "assign" | "rework")
+        {
+            self.paused = None;
+            self.attempts.clear();
+            return Some(self);
+        }
+        self.resume_after_failure()
+    }
+
+    fn allow_handoff(&mut self, primary: &[String], snapshot: &Files) -> Result<()> {
+        ensure!(
+            primary.iter().all(|p| self.files.contains(p))
+                && self.files.iter().all(|p| snapshot.contains_key(p)),
+            "Изменились границы плана"
+        );
+        let previous = self
+            .files
+            .iter()
+            .map(|p| (p.clone(), snapshot[p].clone()))
+            .collect();
+        self.validate(&previous)?;
+        let available: Vec<_> = snapshot
+            .keys()
+            .filter(|p| !primary.contains(p))
+            .cloned()
+            .collect();
+        if !available.is_empty() {
+            self.requested.retain(|p| available.contains(p));
+            self.handoff = Some(json!({
+                "stalled_files":primary,"available_from_completed":available,"requested":self.requested,
+                "instructions":"Файлы принятых частей доступны в пределах задачи. Если нужна смежная правка, назначь через assign только нужные файлы разработчику, в первую очередь из requested. Можно использовать свободный номер или заменить назначение. Сохрани готовые правки. Изменённые зависимости будут перепроверены автоматически."
+            }));
+            self.files = primary.iter().chain(&available).cloned().collect();
+        }
+        Ok(())
+    }
+
     // A client outage or an invalid assignment does not invalidate other
     // proposals. Only an explicit resume renews the attempt budget.
     pub(super) fn resume_after_failure(mut self) -> Option<Self> {
@@ -224,6 +308,16 @@ impl RecoveryPlan {
             }).collect::<Vec<_>>(),
             "has_patch":!self.saved_edits.is_empty() || self.temporary.iter().any(|w| Self::proposal_effect(w,snapshot).is_some())
         });
+        if let Some(handoff) = &self.handoff {
+            request["handoff"] = handoff.clone();
+        }
+        if let Some(size) = &self.current_size {
+            request["patch_bytes"] = json!({
+                "current":size,"rejected":self.rejected_size,
+                "limit":workspace::PATCH_BYTES,"per_file":workspace::PATCH_FILE_BYTES,
+                "instructions":"Лимиты действуют на весь патч задачи. Если rejected превышает лимит, переназначь крупные файлы для компактной реализации без дублирования. Укажи бюджет в инструкциях. При переназначении подготовь правки файла заново от текущего снимка, сохрани все критерии и тесты."
+            });
+        }
         if !self.saved_edits.is_empty() {
             request["saved_files"] = json!(
                 self.saved_edits
@@ -530,6 +624,81 @@ mod tests {
         )?;
         assert_eq!(events, ["pending", "proposed", "pending", "passed"]);
         assert_eq!(files["a.rs"], "a");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_boundary_pause_preserves_proposals_and_limits_the_new_assignment() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let mut a = adaptation::Adaptation {
+            parts: vec![
+                vec!["a.rs".into()],
+                vec!["b.rs".into()],
+                vec!["pending.rs".into()],
+            ],
+            completed: vec![1],
+            failed: vec![0],
+            ..Default::default()
+        };
+        let allowed: Vec<_> = a.parts.iter().flatten().cloned().collect();
+        plan.files = a.parts[0].clone();
+        let primary = Files::from([("a.rs".into(), "a".into())]);
+        run(
+            &mut plan,
+            &team,
+            &primary,
+            vec![
+                assign(vec![assignment("developer", 1, "a.rs")]),
+                json!({"summary":"first","edits":[{"path":"a.rs","old":"a","new":"first"}]}),
+            ],
+        )?;
+        run(
+            &mut plan,
+            &team,
+            &primary,
+            vec![json!({"strategy":"pause","reason":"Need b.rs, pending.rs and external.rs."})],
+        )?;
+        assert!(plan.clone().resume_for_job(&a, &a.parts[0]).is_none());
+        let mut plan = plan.resume_for_job(&a, &allowed).unwrap();
+        assert!(plan.paused.is_none() && plan.attempts.is_empty());
+        assert_eq!(handoff_candidates(&a, &allowed)?, a.parts[1]);
+        assert!(handoff_candidates(&a, &a.parts[0]).is_err());
+        plan.allow_handoff(&a.parts[0], &files)?;
+        assert_eq!(plan.handoff.as_ref().unwrap()["requested"], json!(["b.rs"]));
+        assert!(!valid_scope(&a.parts[2], &plan.files));
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![assignment("developer", 1, "b.rs")]),
+                json!({"summary":"second","edits":[{"path":"b.rs","old":"b","new":"second"}]}),
+            ],
+        )?;
+        assert_eq!(plan.saved_edits.len(), 1);
+        assert_eq!(plan.saved_edits[0].path, "a.rs");
+        a.running.push(2);
+        assert!(stalled_part(&a).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_changed_handoffs_reopen_transitive_consumers() -> Result<()> {
+        let a = adaptation::Adaptation {
+            parts: ["root", "child", "grandchild", "independent", "failed"]
+                .map(|p| vec![p.to_owned()])
+                .into(),
+            depends_on: vec![vec![], vec![1], vec![2], vec![], vec![]],
+            completed: vec![0, 1, 2, 3],
+            failed: vec![4],
+            ..Default::default()
+        };
+        let mut changed = Files::from([("failed".into(), "fix".into())]);
+        assert_eq!(completion(&a, 4, &changed)?, (vec![0, 1, 2, 3, 4], vec![]));
+        changed.insert("root".into(), "updated".into());
+        assert_eq!(completion(&a, 4, &changed)?, (vec![0, 3, 4], vec![1]));
+        changed.remove("failed");
+        assert_eq!(completion(&a, 4, &changed)?, (vec![0, 3], vec![1]));
         Ok(())
     }
 
@@ -1377,6 +1546,10 @@ mod tests {
 }
 
 fn stalled_part(a: &adaptation::Adaptation) -> Result<Option<usize>> {
+    ensure!(
+        a.running.is_empty(),
+        "Дождитесь завершения активных назначений"
+    );
     if a.completed.is_empty() {
         return Ok(None);
     }
@@ -1389,6 +1562,60 @@ fn stalled_part(a: &adaptation::Adaptation) -> Result<Option<usize>> {
         .find(|&i| i < a.parts.len() && ready.iter().any(|node| node.id == (i + 1).to_string()))
         .context("Нет доступной части для восстановления")?;
     Ok(Some(part))
+}
+
+fn handoff_candidates(a: &adaptation::Adaptation, allowed: &[String]) -> Result<Vec<String>> {
+    let paths: Vec<_> = a
+        .completed
+        .iter()
+        .flat_map(|&i| &a.parts[i])
+        .cloned()
+        .collect();
+    ensure!(
+        paths.is_empty() || valid_scope(&paths, allowed),
+        "Неверная область принятых частей"
+    );
+    Ok(paths)
+}
+
+// Indices in the scheduler are zero-based, dependency IDs are one-based.
+// Only net changes invalidate consumers of a previously accepted snapshot.
+fn completion(
+    a: &adaptation::Adaptation,
+    part: usize,
+    changed: &Files,
+) -> Result<(Vec<usize>, Vec<usize>)> {
+    let touched = |i: usize| a.parts[i].iter().any(|p| changed.contains_key(p));
+    let transferred: Vec<_> = a
+        .completed
+        .iter()
+        .filter(|&&i| touched(i))
+        .map(|&i| i + 1)
+        .collect();
+    let consumers: Vec<_> = a
+        .depends_on
+        .iter()
+        .enumerate()
+        .filter(|(_, parents)| parents.iter().any(|p| transferred.contains(p)))
+        .map(|(i, _)| i + 1)
+        .collect();
+    let mut completed = if consumers.is_empty() {
+        a.completed.clone()
+    } else {
+        a.retained(&[json!(consumers)])
+            .context("Не удалось пересмотреть зависимости")?
+    };
+    if touched(part)
+        && !consumers.contains(&(part + 1))
+        && a.depends_on
+            .get(part)
+            .into_iter()
+            .flatten()
+            .all(|id| completed.contains(&(id - 1)))
+    {
+        completed.push(part);
+    }
+    Ok((completed, transferred))
 }
 
 fn report(j: &mut Job, w: &Workspace, db: &Connection, worker: &Worker) -> Result<()> {
@@ -1448,16 +1675,20 @@ pub(super) fn recover(
     meter: analytics::Meter,
 ) -> Result<()> {
     let part = stalled_part(&j.adaptation)?;
-    let paths = part.map_or(&j.files, |i| &j.adaptation.parts[i]).clone();
-    ensure!(
-        paths.iter().all(|p| j.files.contains(p)),
-        "Неверная область доработки"
-    );
-    let snapshot = w.recovery_snapshot(&paths)?;
+    let primary = part.map_or(&j.files, |i| &j.adaptation.parts[i]);
+    ensure!(valid_scope(primary, &j.files), "Неверная область доработки");
+    let mut snapshot = w.recovery_snapshot(primary)?;
     let mut plan: RecoveryPlan = match &j.recovery {
         Some(plan) => plan.clone(),
-        None => serde_json::from_value(json!({"criteria":j.requirements,"files":paths}))?,
+        None => RecoveryPlan::for_job(j, vec![])?,
     };
+    ensure!(plan.criteria == j.requirements, "Изменились критерии плана");
+    if part.is_some() {
+        let candidates = handoff_candidates(&j.adaptation, &j.files)?;
+        snapshot.extend(w.handoff_files(&candidates)?);
+        plan.allow_handoff(primary, &snapshot)?;
+    }
+    plan.current_size = Some(w.patch_size(&j.base, &plan.files)?);
     let feedback: String = j.feedback.chars().take(1024).collect();
     let mut operations = vec![];
     j.iteration += 1;
@@ -1529,6 +1760,7 @@ pub(super) fn recover(
             .join(", ");
         j.log("lead", &format!("Конфликт назначений разрешён автоматически. Распределение общих файлов по исполнителям — {owners}."));
     }
+    let mut progress = None;
     let apply = result.and_then(|_| -> Result<Option<String>> {
         if plan.temporary.iter().any(Worker::rejected)
             || plan
@@ -1555,12 +1787,32 @@ pub(super) fn recover(
             return Ok(None);
         }
         projects::revalidate(t, j, &w.policy)?;
-        let tree = w.edit(&paths, &V::Array(edits))?;
+        projects::check_paths(
+            &w.policy.path_rules(),
+            edits.iter().filter_map(|e| e["path"].as_str()),
+        )?;
+        let tree = w.edit(&plan.files, &V::Array(edits))?;
         ensure!(
             tree != j.tree && tree != j.adaptation.rejected_tree,
             "Повтор отклонённого результата"
         );
-        w.diff(&j.base)?;
+        if let Err(e) = w.diff(&j.base) {
+            let size = w.patch_size(&j.base, &plan.files)?;
+            if size.exceeds_limit() {
+                plan.rejected_size = Some(size);
+                j.log(
+                    "lead",
+                    "Общий патч превышает лимит. Передаю размеры файлов для перераспределения.",
+                );
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        if let Some(i) = part {
+            let mut changed = w.recovery_snapshot(&plan.files)?;
+            changed.retain(|p, body| snapshot.get(p) != Some(body));
+            progress = Some((i, completion(&j.adaptation, i, &changed)?));
+        }
         Ok(Some(tree))
     });
     j.log(
@@ -1576,8 +1828,15 @@ pub(super) fn recover(
         j.stage = Stage::Check;
         j.tests.clear();
         j.workers.clear();
-        if let Some(i) = part {
-            j.adaptation.completed.push(i);
+        if let Some((i, (completed, transferred))) = progress {
+            if !transferred.is_empty() {
+                j.log("lead", &format!("Переданы файлы из принятых частей {transferred:?} для доработки части {}. Зависимости пересмотрены.", i+1));
+                let event = j.history.last_mut().unwrap();
+                event["kind"] = json!("handoff");
+                event["from_parts"] = json!(transferred);
+                event["to_part"] = json!(i + 1);
+            }
+            j.adaptation.completed = completed;
             j.adaptation.current = j.adaptation.completed.len();
             j.adaptation.failed.retain(|&failed| failed != i);
             if j.adaptation.current < j.adaptation.parts.len() {
