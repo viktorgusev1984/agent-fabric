@@ -449,6 +449,44 @@ fn replanning_feedback(
     message
 }
 
+/// Подтверждение отсутствия правок принимается только при ready=true с
+/// отсутствующим полем edits или пустым массивом. Явное поле edits любого
+/// не-массивного типа, включая null, отклоняется, чтобы не спутать его с
+/// подтверждением и не потерять правки. Ошибка не добавляет часть в completed.
+fn development_edits(v: &V) -> Result<Option<&V>> {
+    if v["ready"] == true
+        && v.get("edits").is_none_or(|edits| edits.as_array().is_some_and(Vec::is_empty))
+    {
+        return Ok(None);
+    }
+    let edits = v
+        .get("edits")
+        .context("Поле edits отсутствует, а ready не подтверждает отсутствие правок")?;
+    ensure!(
+        edits.is_array(),
+        "Поле edits должно быть массивом правок, получено: {}",
+        value_type_name(edits)
+    );
+    Ok(Some(edits))
+}
+
+/// Человекочитаемое имя типа JSON-значения для диагностики о неверном типе.
+fn value_type_name(v: &V) -> &'static str {
+    if v.is_null() {
+        "null"
+    } else if v.is_boolean() {
+        "boolean"
+    } else if v.is_number() {
+        "number"
+    } else if v.is_string() {
+        "string"
+    } else if v.is_array() {
+        "array"
+    } else {
+        "object"
+    }
+}
+
 fn develop(
     t: &Team,
     j: &mut Job,
@@ -592,20 +630,19 @@ fn develop(
                     } else {
                         &j.files
                     };
-                    let summary =
-                        if v["ready"] == true && v["edits"].as_array().is_none_or(Vec::is_empty) {
-                            "Часть проверена, правки не нужны."
-                        } else {
-                            let summary = text(&v["summary"])?;
-                            // A model call may outlive the assignment that authorized it.
-                            projects::revalidate(t, j, &w.policy)?;
-                            projects::check_paths(
-                                &w.policy.path_rules(),
-                                files.iter().map(String::as_str),
-                            )?;
-                            j.tree = w.edit(files, &v["edits"])?;
-                            summary
-                        };
+                    let summary = if let Some(edits) = development_edits(&v)? {
+                        let summary = text(&v["summary"])?;
+                        // A model call may outlive the assignment that authorized it.
+                        projects::revalidate(t, j, &w.policy)?;
+                        projects::check_paths(
+                            &w.policy.path_rules(),
+                            files.iter().map(String::as_str),
+                        )?;
+                        j.tree = w.edit(files, edits)?;
+                        summary
+                    } else {
+                        "Часть проверена, правки не нужны."
+                    };
                     j.adaptation.switches = 0;
                     j.adaptation.context_limited = false;
                     j.log(&role, summary);
@@ -1113,6 +1150,31 @@ mod tests {
             assert!(accepted(&json!({"verdicts":values,"reason":"checked"}), 2).is_err());
         }
         assert!(!accepted(&json!({"verdicts":[true,false],"reason":"missing"}), 2).unwrap());
+    }
+    #[test]
+    fn development_edits_accepts_only_array_or_confirmed_absence() -> Result<()> {
+        // ready=true без поля edits — подтверждение отсутствия правок.
+        assert!(development_edits(&json!({"ready":true}))?.is_none());
+        // ready=true с пустым массивом edits — подтверждение отсутствия правок.
+        assert!(development_edits(&json!({"ready":true,"edits":[]}))?.is_none());
+        // Явное поле edits не-массивного типа, включая null, строку и объект,
+        // отклоняется с диагностикой о неверном типе; часть не будет добавлена
+        // в completed, так как развитие прерывается ошибкой.
+        for invalid in [
+            json!({"ready":true,"edits":null}),
+            json!({"ready":true,"edits":"patch"}),
+            json!({"ready":true,"edits":{"path":"a.rs"}}),
+            json!({"ready":true,"edits":42}),
+            json!({"ready":true,"edits":false}),
+        ] {
+            let error = development_edits(&invalid).unwrap_err();
+            assert!(error.to_string().contains("массивом"), "{invalid}");
+        }
+        // Непустой массив обрабатывается по пути применения правок,
+        // в том числе при ready=true.
+        let response = json!({"ready":true,"edits":[{"path":"a.rs","old":"old","new":"new"}]});
+        assert_eq!(development_edits(&response)?, Some(&response["edits"]));
+        Ok(())
     }
     #[test]
     fn rework_reason_names_failed_criteria() {
