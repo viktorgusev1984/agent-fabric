@@ -784,6 +784,7 @@ pub(super) fn step(
         }
         Plan => {
             let inventory = w.candidates()?;
+            let allowed = w.planning_paths(&inventory)?;
             let learned: Vec<_> = j
                 .adaptation
                 .experience
@@ -795,7 +796,7 @@ pub(super) fn step(
                 ask_role(
                     "lead",
                     r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Decide staffing yourself. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
-                    json!({"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":w.policy.paths,"previous_error":j.feedback}),
+                    json!({"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":allowed,"previous_error":j.feedback}),
                 )
             });
             j.pending_operations.push(op);

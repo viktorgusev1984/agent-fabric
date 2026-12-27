@@ -2,6 +2,21 @@ use super::*;
 
 // Never include an untrusted path, matching line or rejected value in an error.
 impl Workspace<'_> {
+    // A policy may list individual files. Do not reintroduce a rejected
+    // indexed path via the list of allowed destinations sent to the lead.
+    pub(super) fn planning_paths(&self, inventory: &BTreeMap<String, usize>) -> Result<Vec<&str>> {
+        let indexed = self.files()?;
+        Ok(self
+            .policy
+            .paths
+            .iter()
+            .filter(|p| {
+                self.safe(p).is_ok() && (!indexed.contains(p) || inventory.contains_key(*p))
+            })
+            .map(String::as_str)
+            .collect())
+    }
+
     pub(super) fn candidates(&self) -> Result<BTreeMap<String, usize>> {
         let mut inventory = self.inventory()?;
         inventory.retain(|_, n| *n <= 110000);
