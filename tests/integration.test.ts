@@ -512,7 +512,7 @@ async function generationFixture(t: TestContext, usage?:object) {
   return { calls, answers, settings, cli, args, send, http };
 }
 
-async function developmentFixture(t:TestContext) {
+async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts']) {
   const { answers, calls, settings } = await generationFixture(t,{
     prompt_tokens:90, prompt_tokens_details:{cached_tokens:30}, completion_tokens:20, total_tokens:110
   });
@@ -553,7 +553,7 @@ exec git "$service" "$HOME/project"
   git('add','index.ts','extra.ts');
   git('commit','-qm','Initial');
   writeFileSync(settings.FABRIC_DEVELOPMENT_FILE!, JSON.stringify({
-    repository:'example/project',base:'main',paths:['index.ts','extra.ts'],check:['/bin/cat','index.ts']
+    repository:'example/project',base:'main',paths:['index.ts','extra.ts'],check
   }));
   writeFileSync(join(dir,'gh'), `#!/usr/bin/env node
 const fs=require('node:fs'), {execFileSync}=require('node:child_process');
@@ -595,6 +595,38 @@ else if(method==='POST' && path==='pulls'){
   return {answers,calls,request,mcp,git,until,db,url,
     enable:(team:string,files=['extra.ts'])=>writeFileSync(settings.FABRIC_MAINTENANCE_FILE!,JSON.stringify({team,files}))};
 }
+
+test('baseline failure on the original tree never replaces post-change testing',async t=>{
+  const evidence='FAIL add(2,3): expected 5, got -1';
+  const {answers,calls,request,until,git}=await developmentFixture(t,[process.execPath,'-e',`
+    const text=require("node:fs").readFileSync("index.ts","utf8");
+    if(text==="initial"){
+      console.log("${evidence}");
+      process.exit(1);
+    }
+    console.log("checked "+text);
+  `]);
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fixed'],files:['index.ts'],reproduce:true},
+    {reproduced:true,related:true,evidence},
+    {summary:'edit',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},
+    pass,pass
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix add(2,3) returning -1'});
+  const done=await until(job.id,j=>j.state==='merged');
+  const steps=calls.slice(1).map(call=>JSON.parse(call.messages[1].content));
+  assert.deepEqual(steps.map(step=>step.specialist),['lead','tester#baseline','developer','tester','critic']);
+  assert.equal(steps[1].context.check_exit,1);
+  assert.equal(steps[1].context.check_output.trim(),evidence);
+  assert.match(steps[2].context.baseline,/дефект воспроизведён/);
+  assert.ok(!JSON.stringify([steps[2],done.history]).includes(evidence));
+  assert.equal(steps[3].context.check_exit,0);
+  assert.equal(steps[3].context.check_output.trim(),'checked fixed');
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
+});
 
 test('parallel tests and independent reviews all have to finish before publishing',async t=>{
   const {answers,request,until,url}=await developmentFixture(t);

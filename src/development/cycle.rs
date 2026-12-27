@@ -157,6 +157,50 @@ fn baseline_test_name(subject: &str) -> bool {
     subject.strip_prefix("test_").is_some_and(identifier)
 }
 
+// Для libtest связываем вызов assert! с конкретным упавшим тестом.
+fn rust_test_failure(output: &str, evidence: &str) -> bool {
+    let Some(expr) = evidence.strip_prefix("assertion failed: ") else {
+        return false;
+    };
+    if expr.trim().is_empty() || expr.contains("...") || expr.contains('…') {
+        return false;
+    }
+    let output = output.replace("\r\n", "\n");
+    let Some((details, summary)) = output.rsplit_once("\nfailures:\n") else {
+        return false;
+    };
+    let Some((failed, _)) = summary.split_once("\ntest result: FAILED.") else {
+        return false;
+    };
+    let mut lines = details.lines().peekable();
+    while let Some(line) = lines.next() {
+        if lines.peek() != Some(&evidence) {
+            continue;
+        }
+        let Some((name, location)) = line
+            .strip_prefix("thread '")
+            .and_then(|line| line.split_once("' panicked at "))
+        else {
+            continue;
+        };
+        let mut path = location.rsplitn(4, ':');
+        if path.next() == Some("")
+            && (0..2).all(|_| {
+                path.next()
+                    .is_some_and(|s| matches!(s.parse::<u32>(), Ok(1..)))
+            })
+            && path.next().is_some_and(|s| s.ends_with(".rs"))
+            && !name.is_empty()
+            && failed
+                .lines()
+                .any(|entry| entry.strip_prefix("    ") == Some(name))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn specific_baseline_evidence(output: &str, evidence: &str) -> bool {
     // Цитата должна совпадать с отдельной полной строкой реального вывода.
     if evidence.len() > 500 || !output.lines().any(|line| line == evidence) {
@@ -166,7 +210,7 @@ fn specific_baseline_evidence(output: &str, evidence: &str) -> bool {
         .strip_prefix("FAIL ")
         .and_then(|line| line.split_once(": expected "))
     else {
-        return false;
+        return rust_test_failure(output, evidence);
     };
     let Some((expected, actual)) = values.split_once(", got ") else {
         return false;
@@ -210,10 +254,7 @@ fn pending_baseline(j: &Job) -> bool {
     })
 }
 
-fn finish_baseline(
-    j: &mut Job,
-    run: impl FnOnce(&mut Job) -> Result<&'static str>,
-) -> Result<()> {
+fn finish_baseline(j: &mut Job, run: impl FnOnce(&mut Job) -> Result<&'static str>) -> Result<()> {
     ensure!(
         pending_baseline(j) && original_baseline_tree(j),
         "Входную проверку можно завершить только на исходной базе до разработки"
@@ -266,7 +307,9 @@ fn baseline_once(
     let event = &j.history[assignment];
     ensure!(
         original_baseline_tree(j)
-            && event["baseline_base"].as_str().is_none_or(|base| base == j.base),
+            && event["baseline_base"]
+                .as_str()
+                .is_none_or(|base| base == j.base),
         "Исходная база входной проверки изменилась"
     );
     match event["baseline_phase"].as_str() {
@@ -276,7 +319,9 @@ fn baseline_once(
             // Сбой между передачей команды и сохранением результата нельзя
             // отличить от продолжающегося запуска. Не повторяем команду и
             // не выдаём неподтверждённое завершение за пройденную проверку.
-            bail!("Запуск входной проверки прерван без сохранённого результата; требуется проверка состояния")
+            bail!(
+                "Запуск входной проверки прерван без сохранённого результата; требуется проверка состояния"
+            )
         }
         Some(_) => bail!("Неизвестное состояние входной проверки"),
         None => {}
@@ -335,13 +380,7 @@ fn run_baseline(
     )
 }
 
-fn assess_baseline(
-    t: &Team,
-    j: &mut Job,
-    meter: analytics::Meter,
-    ok: bool,
-    output: &str,
-) -> V {
+fn assess_baseline(t: &Team, j: &mut Job, meter: analytics::Meter, ok: bool, output: &str) -> V {
     let data = json!({
         "specialist":BASELINE_ROLE,
         "brief":t.roles["tester"],
@@ -351,7 +390,7 @@ fn assess_baseline(
     let (review, op) = meter.measure(BASELINE_ROLE, "model", || {
         ask(
             &t.model,
-            r#"Assess the actual baseline project check against the original defect described in owner_messages. Return {"reproduced":false,"related":null,"evidence":""}. Set related to true only for a failure directly demonstrating the reported defect, false for an unrelated failure, null for insufficient information. Successful checks, infrastructure failures and generic failure markers never prove reproduction. Set reproduced to true only for a failed check with a directly related, specific diagnostic. In that case evidence must be exactly one complete line copied verbatim from check_output, without its line ending, at most 500 ASCII characters. The only supported format is "FAIL add(2,3): expected 5, got -1". The subject must be an explicit test_name or a function call name() or name(1,-2), using ASCII identifiers beginning with a letter. Arguments and both values must be canonical decimal signed 64-bit integers without leading zeros or plus signs. Expected and observed values must differ. Never construct or normalize evidence. Bare comparisons, assertions, exceptions, counts, summaries, exit codes, environment errors, truncated lines and all other formats are insufficient. Do not propose or execute commands."#,
+            r#"Assess the actual baseline project check against the original defect described in owner_messages. Return {"reproduced":false,"related":null,"evidence":""}. Set related to true only for a failure directly demonstrating the reported defect, false for an unrelated failure, null for insufficient information. Successful checks, infrastructure failures and generic failure markers never prove reproduction. Set reproduced to true only for a failed check with a directly related, specific diagnostic. In that case evidence must be exactly one complete line copied verbatim from check_output, without its line ending, at most 500 ASCII characters. Two formats are supported. First, "FAIL add(2,3): expected 5, got -1". The subject must be an explicit test_name or a function call name() or name(1,-2), using ASCII identifiers beginning with a letter. Arguments and both values must be canonical decimal signed 64-bit integers without leading zeros or plus signs. Expected and observed values must differ. Second, for Rust libtest copy the exact "assertion failed: expression" line immediately after a named test panic at a Rust source location. The same test must appear in the failures list with a FAILED test result. Never construct or normalize evidence. Bare comparisons, standalone assertions, exceptions, counts, summaries, exit codes, environment errors, truncated lines and all other formats are insufficient. Do not propose or execute commands."#,
             &data,
         )
     });
@@ -1383,7 +1422,11 @@ fn main() {
 
     #[test]
     fn baseline_requires_explicit_assignment_on_original_base() -> Result<()> {
-        for plan in [json!({}), json!({"reproduce":false}), json!({"reproduce":"true"})] {
+        for plan in [
+            json!({}),
+            json!({"reproduce":false}),
+            json!({"reproduce":"true"}),
+        ] {
             let mut job = baseline_job();
             let before = job.history.len();
             plan_baseline(&mut job, &plan, |_| panic!("Проверка не назначена"))?;
@@ -1401,7 +1444,9 @@ fn main() {
         plan_baseline(&mut started, &plan, |_| panic!("Разработка уже началась"))?;
         let mut developing = baseline_job();
         developing.stage = Develop;
-        plan_baseline(&mut developing, &plan, |_| panic!("Этап планирования завершён"))?;
+        plan_baseline(&mut developing, &plan, |_| {
+            panic!("Этап планирования завершён")
+        })?;
         Ok(())
     }
 
@@ -1419,7 +1464,9 @@ fn main() {
             assert_eq!(job.iteration, 0);
             assert_eq!(
                 job.workers.get("reproduce"),
-                Some(&json!([{"key":"tester#baseline","title":"Входная проверка","status":"running"}]))
+                Some(
+                    &json!([{"key":"tester#baseline","title":"Входная проверка","status":"running"}])
+                )
             );
             assert_eq!(job.history.len(), before + 1);
             assert_eq!(job.history.last().unwrap()["role"], BASELINE_ROLE);
@@ -1448,7 +1495,9 @@ fn main() {
         assert_eq!(baseline_summary(&restored), Some(verdict));
         restored.base = "b".repeat(40);
         restored.tree = restored.base.clone();
-        plan_baseline(&mut restored, &plan, |_| panic!("Повторный запуск на новой базе"))?;
+        plan_baseline(&mut restored, &plan, |_| {
+            panic!("Повторный запуск на новой базе")
+        })?;
         assert_eq!(developer_context(&restored)["baseline"], verdict);
         Ok(())
     }
@@ -1510,8 +1559,15 @@ fn main() {
         assert_eq!(calls, 1);
         assert_eq!(snapshots.len(), 3);
         assert_eq!(restored.history.len(), before + 2);
-        assert_eq!(restored.workers.get("reproduce").unwrap()[0]["status"], "passed");
-        assert!(baseline_summary(&restored).unwrap().contains("дефект воспроизведён"));
+        assert_eq!(
+            restored.workers.get("reproduce").unwrap()[0]["status"],
+            "passed"
+        );
+        assert!(
+            baseline_summary(&restored)
+                .unwrap()
+                .contains("дефект воспроизведён")
+        );
         let context = developer_context(&restored);
         assert_eq!(context["baseline"].as_str(), baseline_summary(&restored));
         assert!(!context.to_string().contains("checkout"));
@@ -1538,7 +1594,10 @@ fn main() {
         finish_baseline(&mut checked, resume_without_retry)?;
         assert_eq!(baseline_summary(&checked), Some(BASELINE_INCONCLUSIVE));
         assert_eq!(checked.history.len(), before + 2);
-        assert_eq!(checked.workers.get("reproduce").unwrap()[0]["status"], "passed");
+        assert_eq!(
+            checked.workers.get("reproduce").unwrap()[0]["status"],
+            "passed"
+        );
         assert_eq!(calls, 1);
         Ok(())
     }
@@ -1600,7 +1659,10 @@ fn main() {
             )
         })?;
         assert_eq!(baseline_summary(&restored), baseline_summary(&job));
-        assert_eq!(restored.workers.get("reproduce").unwrap()[0]["status"], "passed");
+        assert_eq!(
+            restored.workers.get("reproduce").unwrap()[0]["status"],
+            "passed"
+        );
         Ok(())
     }
 
@@ -1615,7 +1677,10 @@ fn main() {
             "FAIL test_precision: expected 9007199254740992, got 9007199254740993",
         ] {
             let review = json!({"reproduced":true,"related":true,"evidence":evidence});
-            for output in [evidence.to_owned(), format!("running tests\r\n{evidence}\r\nFAILED")] {
+            for output in [
+                evidence.to_owned(),
+                format!("running tests\r\n{evidence}\r\nFAILED"),
+            ] {
                 let verdict = baseline_verdict(false, &output, &review);
                 assert!(verdict.contains("дефект воспроизведён"), "{evidence}");
                 assert!(!verdict.contains(evidence));
@@ -1688,13 +1753,25 @@ fn main() {
         let line = "FAIL add(2,3): expected 5, got -1";
         for (output, evidence) in [
             ("exit code:\nexpected 0, got 1", "expected 0, got 1"),
-            ("process return code:\r\nexpected 0, got 1", "expected 0, got 1"),
-            ("EXIT STATUS:\nExpected: 0\nReceived: 1", "Expected: 0\nReceived: 1"),
-            ("Код выхода:\nожидалось 0, получено 1", "ожидалось 0, получено 1"),
+            (
+                "process return code:\r\nexpected 0, got 1",
+                "expected 0, got 1",
+            ),
+            (
+                "EXIT STATUS:\nExpected: 0\nReceived: 1",
+                "Expected: 0\nReceived: 1",
+            ),
+            (
+                "Код выхода:\nожидалось 0, получено 1",
+                "ожидалось 0, получено 1",
+            ),
             ("FAIL add(2,3): expected 5, got -12", line),
             ("FAIL add(2,3): expected 5, got -1.0", line),
             ("FAIL add(2,3): expected 5, got -1...", line),
-            ("infrastructure error: FAIL add(2,3): expected 5, got -1", line),
+            (
+                "infrastructure error: FAIL add(2,3): expected 5, got -1",
+                line,
+            ),
             ("prefix FAIL add(2,3): expected 5, got -1", line),
             (line, "expected 5, got -1"),
             (line, " FAIL add(2,3): expected 5, got -1"),
@@ -1711,7 +1788,10 @@ fn main() {
         let oversized = format!("FAIL test_{}: expected 1, got 2", "a".repeat(500));
         assert!(!specific_baseline_evidence(&oversized, &oversized));
         // Первое частичное совпадение не отменяет последующее полное.
-        assert!(specific_baseline_evidence(&format!("{line}2\n{line}"), line));
+        assert!(specific_baseline_evidence(
+            &format!("{line}2\n{line}"),
+            line
+        ));
     }
 
     #[test]
@@ -1742,11 +1822,46 @@ fn main() {
     }
 
     #[test]
-    fn baseline_finishes_without_confirmation_and_keeps_regular_review_separate() -> Result<()> {
+    fn baseline_matches_rust_assertion_to_the_failed_test() {
+        let evidence = "assertion failed: tick(&f).unwrap()";
+        let failure = format!("thread 'tests::restore' panicked at src/tests.rs:12:9:\n{evidence}");
+        let summary = "\n\nfailures:\n    tests::restore\n\ntest result: FAILED. 1 failed";
+        let log = format!("{failure}{summary}");
+        let review = json!({"reproduced":true,"related":true,"evidence":evidence});
+        let verdict = baseline_verdict(false, &log, &review);
+        assert!(verdict.contains("дефект воспроизведён"));
+        assert!(!verdict.contains(evidence));
+        for invalid in [
+            failure,
+            format!("{evidence}{summary}"),
+            log.replacen("restore", "other", 1),
+            log.replace("FAILED.", "ok."),
+            log.replace("12:9:", "unknown"),
+            log.replace("unwrap()", "unwrap..."),
+        ] {
+            assert_eq!(
+                baseline_verdict(false, &invalid, &review),
+                BASELINE_INCONCLUSIVE
+            );
+        }
+        assert!(!specific_baseline_evidence(
+            &log,
+            "assertion failed: tick(&f)"
+        ));
+    }
+
+    #[test]
+    fn baseline_finishes_without_confirmation_and_forwards_only_verdict() -> Result<()> {
         let evidence = "FAIL add(2,3): expected 5, got -1";
         for (ok, review) in [
-            (true, json!({"reproduced":true,"related":true,"evidence":evidence})),
-            (false, json!({"reproduced":true,"related":false,"evidence":evidence})),
+            (
+                true,
+                json!({"reproduced":true,"related":true,"evidence":evidence}),
+            ),
+            (
+                false,
+                json!({"reproduced":true,"related":false,"evidence":evidence}),
+            ),
             (false, V::Null),
         ] {
             let mut job = baseline_job();
@@ -1769,12 +1884,6 @@ fn main() {
             assert_eq!(job.workers["reproduce"][0]["status"], "passed");
             assert_eq!(developer_context(&job)["baseline"], verdict);
             assert!(job.tests.is_empty());
-            job.stage = Check;
-            job.log("tester", "Автоматические проверки пройдены.");
-            job.stage = Test;
-            job.log("tester", "Проверка исправления завершена.");
-            assert_eq!(job.history.last().unwrap()["role"], "tester");
-            assert_eq!(baseline_summary(&job), Some(verdict.as_str()));
         }
         Ok(())
     }
