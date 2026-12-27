@@ -1,0 +1,92 @@
+use super::*;
+
+// Never include an untrusted path, matching line or rejected value in an error.
+impl Workspace<'_> {
+    pub(super) fn candidates(&self) -> Result<BTreeMap<String, usize>> {
+        let mut inventory = self.inventory()?;
+        inventory.retain(|_, n| *n <= 110000);
+        // Test the actual indexed contents before offering paths to the planner.
+        // Each read/edit/diff is independently checked again.
+        let mut allowed = BTreeMap::new();
+        for (path, size) in inventory {
+            let body = self.git(&["show", &format!(":{path}")], "")?;
+            if self.safe(&body).is_ok() {
+                allowed.insert(path, size);
+            }
+        }
+        Ok(allowed)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn protected_source_is_never_sent_or_overwritten() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let f = Factory::open(d.path().into())?;
+        let p = Policy {
+            repository: "a/b".into(),
+            base: "main".into(),
+            paths: vec!["src/".into()],
+            check: vec!["/usr/bin/true".into()],
+            git_auth: false,
+            exclude: vec!["excluded-value".into()],
+        };
+        let w = Workspace::open(&f, &p, "context")?;
+        let blocked = "src/parser.rs";
+        let public = "src/ok.rs";
+        let sample = r#"s.strip_prefix("password=")"#;
+        let secret = "password=example";
+        ensure!(
+            provider::check(&json!(sample)).is_err(),
+            "reproduction failed"
+        );
+        for (path, body) in [
+            (blocked, sample),
+            (public, "pub fn ok() {}"),
+            ("src/fixture.rs", secret),
+            ("src/private.rs", "excluded-value"),
+            ("src/schema.rs", "let password_field = value;"),
+        ] {
+            let blob = w.git(&["hash-object", "-w", "--stdin"], body)?;
+            w.git(
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{},{path}", blob.trim()),
+                ],
+                "",
+            )?;
+        }
+        assert_eq!(w.candidates()?.keys().collect::<Vec<_>>(), [public]);
+        let paths = vec![public.into(), "src/new.rs".into()];
+        let safe = w.read(&paths)?;
+        assert!(!json!(safe).to_string().contains("password"));
+        assert!(w.read(&[blocked.into()]).is_err());
+        assert!(
+            w.edit(
+                &[blocked.into()],
+                &json!([{"path":blocked,"old":sample,"new":"oops"}])
+            )
+            .is_err()
+        );
+        let base = w.git(&["write-tree"], "")?;
+        for forbidden in [
+            secret,
+            "excluded-value",
+            "Bearer syntheticonly",
+            "authorization: synthetic",
+        ] {
+            let err = w
+                .edit(&paths, &json!([{"path":public,"old":"ok","new":forbidden}]))
+                .unwrap_err();
+            assert!(!err.to_string().contains(forbidden));
+            assert_eq!(base, w.git(&["write-tree"], "")?);
+        }
+        w.edit(&paths, &json!([{"path":public,"old":"ok","new":"ready"}]))?;
+        assert!(w.diff(base.trim())?.contains("ready"));
+        assert_eq!(w.git(&["show", &format!(":{blocked}")], "")?, sample);
+        Ok(())
+    }
+}

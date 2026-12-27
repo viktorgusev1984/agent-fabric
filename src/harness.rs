@@ -233,6 +233,7 @@ pub fn report_usage(result: &V, calls: u64) {
 pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) -> Result<String> {
     let start = std::time::Instant::now();
     let dir = tempfile::tempdir()?;
+    outbound::messages(messages)?;
     let (mut cmd, c) = command(config, dir.path())?;
     let format = if object {
         "Return only JSON without markdown."
@@ -296,7 +297,8 @@ pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) 
         input.stream_position()? <= 192 * 1024,
         "Запрос LLM слишком велик"
     );
-    let raw = execute(cmd, input, start, timeout.min(Duration::from_secs(120)))?;
+    outbound::final_input(&mut input)?;
+    let raw = execute(cmd, input, start, timeout.min(Duration::from_secs(360)))?;
     answer(
         &c.kind,
         &raw,
@@ -361,6 +363,7 @@ pub fn project_run(
     .args(args);
     let mut input = tempfile::tempfile()?;
     writeln!(input, "{payload}")?;
+    outbound::final_input(&mut input)?;
     execute(cmd, input, start, limit)
 }
 
@@ -394,7 +397,10 @@ fn execute(
             }
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Превышено время или размер ответа клиента")
+            if output.metadata()?.len() > MAX {
+                bail!("Ответ клиента превысил 2 МиБ")
+            }
+            bail!("Истекло время ответа клиента ({} с)", limit.as_secs())
         }
         std::thread::sleep(Duration::from_millis(50));
     }

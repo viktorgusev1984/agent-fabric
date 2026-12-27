@@ -11,7 +11,7 @@ pub fn ask(model: &V, rule: &str, data: &V) -> Result<V> {
             .trim_end_matches("\x60\x60\x60")
             .trim(),
     )?;
-    provider::check(&v)?;
+    outbound::check(&v)?;
     Ok(v)
 }
 impl Job {
@@ -368,7 +368,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
     match j.stage {
         Assess => maintenance::assess(t, j, w)?,
         Plan => {
-            let inventory = w.inventory()?;
+            let inventory = w.candidates()?;
             let learned: Vec<_> = j
                 .adaptation
                 .experience

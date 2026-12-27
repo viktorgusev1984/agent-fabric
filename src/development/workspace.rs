@@ -119,7 +119,7 @@ impl<'a> Workspace<'a> {
                 .any(|word| s.to_lowercase().contains(&word.to_lowercase())),
             "Запрещённые данные в изменениях"
         );
-        provider::check(&json!(s))
+        outbound::check(&json!(s))
     }
     pub fn files(&self) -> Result<Vec<String>> {
         let index = self.git(&["ls-files", "-s"], "")?;
@@ -145,7 +145,9 @@ impl<'a> Workspace<'a> {
             if let Some((info, path)) = row.split_once('\t')
                 && files.iter().any(|f| f == path)
             {
-                self.safe(path)?;
+                if self.safe(path).is_err() {
+                    continue;
+                }
                 let bytes = info
                     .split_whitespace()
                     .last()
@@ -166,7 +168,9 @@ impl<'a> Workspace<'a> {
             } else {
                 String::new()
             };
-            self.safe(&body)?;
+            self.safe(s)?;
+            self.safe(&body)
+                .context("Файл контекста защищён. Используйте другие доступные файлы")?;
             data.insert(s.clone(), body);
         }
         ensure!(
@@ -233,8 +237,10 @@ impl<'a> Workspace<'a> {
             "",
         )?;
         ensure!(
-            !s.is_empty() && s.len() <= 64000,
-            "Нужен непустой патч до 64 КБ"
+            !s.is_empty()
+                && s.len() <= 110000
+                && s.split("\ndiff --git ").all(|file| file.len() <= 64000),
+            "Нужен непустой патч до 110 КБ и до 64 КБ на один файл"
         );
         self.safe(&s)?;
         Ok(s)
@@ -263,7 +269,13 @@ impl<'a> Workspace<'a> {
             .rev()
             .collect::<String>()
             .replace(&dir.path().display().to_string(), ".");
-        self.safe(&summary)?;
+        if self.safe(&summary).is_err() {
+            return Ok((
+                ok,
+                "Вывод тестов скрыт локальным фильтром. Ориентируйтесь на статус выполнения."
+                    .into(),
+            ));
+        }
         Ok((ok, summary))
     }
 }
