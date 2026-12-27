@@ -1359,7 +1359,8 @@ console.log(JSON.stringify([{type:'result',subtype:'success',is_error:false,
   result:${JSON.stringify(JSON.stringify(team))},stats:{tools:{totalCalls:0}}}]));
 `);
   for(const name of ['','other','other,work']){
-    const result=JSON.parse(execFileSync(bin,['--home',dir,'mcp','--development'],{
+    // Each approval profile creates its own factory for the same project.
+    const result=JSON.parse(execFileSync(bin,['--home',home(t),'mcp','--development'],{
       env:{...settings,FABRIC_DEVELOPMENT_FILE:policy,FABRIC_DEVELOPMENT_AUTO_EDIT:name},
       encoding:'utf8',input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',
         params:{name:'factory_create',arguments:{message:'Build software',client:'work'}}})+'\n'
