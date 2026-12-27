@@ -133,34 +133,9 @@ impl Workspace<'_> {
         }
         ensure!(p["state"] == "open", "PR закрыт");
         if p["base"]["sha"] != j.base {
-            let base = self.fetch()?;
+            let base = self.fetch_depth(64)?;
             ensure!(p["base"]["sha"] == base, "Базовая ветка обновляется");
-            // Rebuild on the new base. Keep the existing PR branch as the
-            // other parent to avoid force pushes and stale review results.
-            // A small maintenance patch can guide the next plan. It is
-            // never applied directly or treated as an approval on the new base.
-            let previous = if j.improvement.is_some() && self.policy.paths.len() == 1 {
-                Some(self.diff(&j.base)?).filter(|diff| diff.len() <= 8192)
-            } else {
-                None
-            };
-            j.tree = base.clone();
-            j.base = base;
-            j.updated_base = true;
-            j.workers.clear();
-            j.adaptation.reset();
-            j.tests.clear();
-            j.requirements.clear();
-            j.files.clear();
-            j.stage = Stage::Plan;
-            j.feedback = previous.map(|diff| format!(
-                "Базовая ветка обновилась. Адаптируй предыдущие изменения к текущему коду и проверь заново. Предыдущий патч для справки\n{diff}"
-            )).unwrap_or_default();
-            j.log(
-                "github",
-                "Базовая ветка изменилась. Повторяю разработку и проверки на новой версии.",
-            );
-            return Ok(());
+            return projects::refresh_base(j, self, &base);
         }
         let checks = call(
             "GET",

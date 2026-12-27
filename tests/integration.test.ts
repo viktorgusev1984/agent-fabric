@@ -17,6 +17,8 @@ const read = (path: string) => readFileSync(path, 'utf8');
 const checks = () => ({ suite: JSON.parse(read(sample('checks'))) });
 const env: NodeJS.ProcessEnv = { ...process.env, FABRIC_LLM_MODEL: '', FABRIC_LLM_API_KEY: '', FABRIC_LLM_BASE_URL: '' };
 delete env.FABRIC_DEVELOPMENT_FILE;
+delete env.FABRIC_PROJECTS_FILE;
+delete env.FABRIC_STRONG_CLIENT;
 delete env.FABRIC_MAINTENANCE_FILE;
 delete env.FABRIC_GENERATION_PROFILE;
 delete env.FABRIC_CLIENTS_FILE;
@@ -520,16 +522,31 @@ async function developmentFixture(t:TestContext) {
   const git = (...args: string[]) => execFileSync('git', args, {cwd:origin,encoding:'utf8',env:settings}).trim();
   Object.assign(settings, {
     HOME:dir, PATH:dir+':'+process.env.PATH, GIT_CONFIG_NOSYSTEM:'1',
-    GIT_CONFIG_GLOBAL:join(dir,'gitconfig'), GIT_ALLOW_PROTOCOL:'file',
+    GIT_CONFIG_GLOBAL:join(dir,'gitconfig'), GIT_ALLOW_PROTOCOL:'file:https', GIT_EXEC_PATH:dir,
     FABRIC_MAINTENANCE_FILE:join(dir,'maintenance.json'),
     FABRIC_DEVELOPMENT_FILE:join(dir,'policy.json')
   });
   writeFileSync(settings.GIT_CONFIG_GLOBAL!, `[user]
   name = Test
   email = test@example.invalid
-[url "file://${origin}"]
-  insteadOf = https://github.com/example/project.git
 `);
+  // Exercise the configured URL without a Git rewrite or network access.
+  writeFileSync(join(dir,'git-remote-https'), `#!/bin/sh
+set -eu
+[ "$2" = https://github.com/example/project.git ] || exit 1
+read -r request
+[ "$request" = capabilities ] || exit 1
+printf 'connect\\n\\n'
+read -r request
+case "$request" in
+  'connect git-upload-pack') service=upload-pack ;;
+  'connect git-receive-pack') service=receive-pack ;;
+  *) exit 1 ;;
+esac
+printf '\\n'
+unset GIT_DIR GIT_WORK_TREE
+exec git "$service" "$HOME/project"
+`,{mode:0o755});
   git('init','-q','-b','main');
   writeFileSync(join(origin,'index.ts'),'initial');
   writeFileSync(join(origin,'extra.ts'),'untouched');
@@ -1964,4 +1981,52 @@ test('native creation supports an empty project and keeps manual projects opt-in
   assert.equal(existsSync(join(dir,'projects')),false);
   const ids=[...read('web/agents.html').matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);
   assert.equal(new Set(ids).size,ids.length);
+});
+
+test('dependency snapshots and targeted review preserve the independent accepted part',async t=>{
+  const {answers,calls,request,git,until}=await developmentFixture(t);
+  const files=['index.ts','extra.ts'];
+  const edit=(path:string,old:string,value:string)=>({summary:path,edits:[{path,old,new:value}]});
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['both updated'],files,parts:files.map(f=>[f]),depends_on:[[],[1]]},
+    edit('index.ts','initial','first'),edit('extra.ts','untouched','second'),
+    {verdicts:[false],reason:'revise second',affected_parts:[2]},
+    edit('extra.ts','second','final'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'update both'});
+  const done=await until(job.id,j=>j.state==='merged');
+  const work=calls.map(c=>JSON.parse(c.messages[1].content)).filter(c=>c.specialist?.startsWith('developer'));
+  assert.deepEqual(work.map(w=>w.specialist),['developer#1','developer#2','developer#2']);
+  for(const w of work.slice(1)){
+    assert.deepEqual(w.context.read_only_dependencies,{'index.ts':'first'});
+    assert.deepEqual(Object.keys(w.context.files),['extra.ts']);
+  }
+  assert.equal(git('show',done.merged+':extra.ts'),'final');
+  assert.equal(answers.length,0);
+});
+
+test('recovery recruits a scoped developer and still checks and reviews before publishing',async t=>{
+  const {answers,request,git,until}=await developmentFixture(t);
+  const files=['index.ts'];
+  const edit=(old:string)=>({summary:'change',edits:[{path:files[0],old,new:'fixed'}]});
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fix index'],files},edit('missing'),edit('missing'),edit('missing'),
+    {strategy:'assign',assignments:[{role:'developer',slot:2,files,instructions:'apply fix',reason:'retry'}]},
+    edit('initial'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const done=await until(j.id,j=>j.state==='merged');
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
+  const usage=await request('api/factories/'+j.id+'/usage');
+  const roles=usage.ops.map((o:any)=>o.role);
+  assert.deepEqual(roles.filter((r:string)=>r==='lead'),['lead','lead']);
+  for(const role of ['tester','critic','github'])assert.ok(roles.indexOf(role)>roles.indexOf('developer#2'));
+  assert.ok(roles.includes('developer#2'));
+  assert.equal(answers.length,0);
 });

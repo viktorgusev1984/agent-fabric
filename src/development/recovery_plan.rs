@@ -1,0 +1,1015 @@
+use super::temporary_workers::{
+    Assignment, Files, Model, Outcome, Worker, valid_scope, valid_text,
+};
+use super::*;
+
+const MAX_ATTEMPTS: usize = 3;
+const LEAD: &str = r#"Пересмотри стратегию после затруднения. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
+
+#[derive(Deserialize)]
+#[serde(tag = "strategy", rename_all = "snake_case", deny_unknown_fields)]
+enum Decision {
+    Assign { assignments: Vec<Assignment> },
+    Rework { files: Vec<String>, reason: String },
+    Pause { reason: String },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Attempt {
+    // Полный снимок нужен для сравнения прогресса всего плана.
+    input: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    worker_inputs: Vec<String>,
+    before: String,
+    after: Option<String>,
+    strategy: String,
+    refusals: Vec<String>,
+    repeated_refusal: bool,
+    no_progress: bool,
+}
+
+// Снимок сохраняется между попытками на одном и том же дереве.
+// Старые поля плана сохраняются при чтении и повторной сериализации.
+#[derive(Serialize, Deserialize)]
+pub(super) struct RecoveryPlan {
+    criteria: Vec<String>,
+    files: Vec<String>,
+    #[serde(default)]
+    history: Vec<V>,
+    #[serde(default)]
+    temporary: Vec<Worker>,
+    #[serde(default)]
+    attempts: Vec<Attempt>,
+    #[serde(default)]
+    paused: Option<String>,
+    #[serde(flatten)]
+    legacy: BTreeMap<String, V>,
+}
+
+impl RecoveryPlan {
+    // Учитываем итог проверенных правок, а не состав назначения или порядок замен.
+    fn proposal_effect(worker: &Worker, snapshot: &Files) -> Option<Files> {
+        let Outcome::Proposed { edits, .. } = &worker.outcome else {
+            return None;
+        };
+        let mut changed = Files::new();
+        for edit in edits {
+            let edit = json!(edit);
+            let path = edit["path"].as_str()?;
+            let old = edit["old"].as_str()?;
+            let new = edit["new"].as_str()?;
+            let source = snapshot.get(path)?;
+            let content = changed
+                .entry(path.to_owned())
+                .or_insert_with(|| source.clone());
+            // Сохранённое предложение могло относиться к другому снимку.
+            if old.is_empty() && !content.is_empty()
+                || !old.is_empty() && content.matches(old).count() != 1
+            {
+                return None;
+            }
+            *content = content.replacen(old, new, 1);
+        }
+        changed.retain(|path, content| snapshot.get(path) != Some(&*content));
+        (!changed.is_empty()).then_some(changed)
+    }
+
+    fn fingerprint(&self, snapshot: &Files) -> String {
+        let mut results = Vec::new();
+        let mut changed = Files::new();
+        for worker in &self.temporary {
+            if let Some(effect) = Self::proposal_effect(worker, snapshot) {
+                // Области разработчиков не пересекаются, поэтому объединение однозначно.
+                changed.extend(effect);
+            } else {
+                results.push(worker.fingerprint());
+            }
+        }
+        if !changed.is_empty() {
+            results.push(hash(&json!({"proposed":changed})));
+        }
+        results.sort();
+        hash(&json!(results))
+    }
+
+    fn validate(&self, snapshot: &Files) -> Result<()> {
+        ensure!(
+            (1..=24).contains(&self.criteria.len())
+                && self
+                    .criteria
+                    .iter()
+                    .all(|s| valid_text(s) && s.len() <= 1024),
+            "Проверьте критерии плана"
+        );
+        ensure!(
+            valid_scope(&self.files, &self.files)
+                && self.files.len() == snapshot.len()
+                && self.files.iter().all(|p| snapshot.contains_key(p)),
+            "Снимок не соответствует разрешённым файлам плана"
+        );
+        Worker::validate(&self.temporary, &self.files)
+    }
+
+    fn apply(&mut self, decision: Decision, feedback: &str) -> Result<(Vec<usize>, String)> {
+        match decision {
+            Decision::Assign { assignments } => {
+                let (next, selected) = Worker::assign(&self.temporary, assignments, &self.files)?;
+                self.temporary = next;
+                self.attempts.last_mut().unwrap().strategy = "assign".into();
+                Ok((selected, feedback.into()))
+            }
+            Decision::Rework { files, reason } => {
+                ensure!(
+                    valid_text(&reason) && valid_scope(&files, &self.files),
+                    "Недопустимая доработка"
+                );
+                let selected = Worker::affected(&self.temporary, &files)?;
+                for &i in &selected {
+                    self.temporary[i].outcome = Outcome::Pending;
+                }
+                self.attempts.last_mut().unwrap().strategy = "rework".into();
+                Ok((selected, format!("{feedback}\n{reason}")))
+            }
+            Decision::Pause { reason } => {
+                ensure!(valid_text(&reason), "Укажите причину паузы");
+                self.attempts.last_mut().unwrap().strategy = "pause".into();
+                self.paused = Some(reason);
+                Ok((vec![], String::new()))
+            }
+        }
+    }
+
+    fn run(
+        &mut self,
+        team: &Team,
+        snapshot: &Files,
+        feedback: &str,
+        model: &mut Model<'_>,
+    ) -> Result<()> {
+        let index = self.attempts.len() - 1;
+        let mut request = json!({
+            "brief":team.roles.get("lead"),"criteria":self.criteria,"files":self.files,
+            "feedback":feedback,"temporary":self.temporary
+        });
+        // История попыток и остаток бюджета меняются даже при повторе той же задачи.
+        let lead_input = hash(&json!([team.model, LEAD, request]));
+        request["attempts"] = json!(&self.attempts[..index]);
+        request["remaining"] = json!(MAX_ATTEMPTS - self.attempts.len());
+        let failure = |kind: &str| format!("lead:{kind}:{lead_input}");
+        let reply = model(&team.model, LEAD, &request).inspect_err(|_| {
+            self.attempts[index].refusals.push(failure("transport"));
+        })?;
+        let decision: Decision = serde_json::from_value(reply).inspect_err(|_| {
+            self.attempts[index]
+                .refusals
+                .push(failure("invalid_response"));
+        })?;
+        let (selected, diagnostic) = self.apply(decision, feedback).inspect_err(|_| {
+            self.attempts[index]
+                .refusals
+                .push(failure("invalid_decision"));
+        })?;
+        let attempt = &mut self.attempts[index];
+        for i in selected {
+            let worker = &mut self.temporary[i];
+            // Хешируем именно переданный модели запрос, включая инструкции,
+            // обратную связь и содержимое только назначенных файлов.
+            let mut input = String::new();
+            let mut failure = "invalid_response";
+            worker.execute(
+                team,
+                &self.criteria,
+                snapshot,
+                &diagnostic,
+                &mut |profile, rule, data| {
+                    input = hash(&json!([profile, rule, data]));
+                    model(profile, rule, data).inspect_err(|_| failure = "transport")
+                },
+            );
+            if worker.rejected() {
+                let kind = match &worker.outcome {
+                    Outcome::Failed { .. } => failure,
+                    _ => "rejected",
+                };
+                attempt
+                    .refusals
+                    .push(format!("worker:{kind}:{input}:{}", worker.fingerprint()));
+            }
+            attempt.worker_inputs.push(input);
+        }
+        Ok(())
+    }
+
+    fn pause_exhausted(&mut self) {
+        let detail = match self.attempts.last() {
+            Some(a) if a.repeated_refusal => "повторяется отказ по тем же входным данным",
+            Some(a) if a.no_progress => "результат не изменился",
+            _ if self.temporary.iter().any(Worker::rejected) => {
+                "остались неустранённые отказы специалистов"
+            }
+            _ => "устранение затруднения не подтверждено",
+        };
+        self.paused = Some(format!(
+            "Исчерпаны {MAX_ATTEMPTS} попытки восстановления: {detail}."
+        ));
+    }
+
+    pub(super) fn attempt(
+        &mut self,
+        team: &Team,
+        snapshot: &Files,
+        feedback: &str,
+        model: &mut Model<'_>,
+    ) -> Result<()> {
+        ensure!(self.paused.is_none(), "План приостановлен");
+        if self.attempts.len() >= MAX_ATTEMPTS {
+            self.pause_exhausted();
+            bail!("Исчерпаны попытки восстановления");
+        }
+        self.validate(snapshot)?;
+        ensure!(valid_text(feedback), "Нужно описание затруднения");
+        let input = hash(&json!([self.criteria, snapshot]));
+        let before = self.fingerprint(snapshot);
+        let index = self.attempts.len();
+        self.history.push(json!({
+            "event":"recovery_before","attempt":index + 1,"input":input,
+            "results":before,"feedback":hash(&json!(feedback))
+        }));
+        self.attempts.push(Attempt {
+            input: input.clone(),
+            worker_inputs: vec![],
+            before: before.clone(),
+            after: None,
+            strategy: "invalid".into(),
+            refusals: vec![],
+            repeated_refusal: false,
+            no_progress: false,
+        });
+
+        // Завершаем свидетельство и при ошибке транспорта или решения руководителя.
+        let result = self.run(team, snapshot, feedback, model);
+        let after = self.fingerprint(snapshot);
+        let refusals = &self.attempts[index].refusals;
+        let previous = &self.attempts[..index];
+        // Каждый отказ уже связан со своим входом, а не со всем снимком плана.
+        let repeated_refusal = previous
+            .iter()
+            .any(|a| refusals.iter().any(|r| a.refusals.contains(r)));
+        // Результат до попытки мог быть получен на другом снимке.
+        let no_progress = previous
+            .iter()
+            .any(|a| a.input == input && a.after.as_ref() == Some(&after));
+        let attempt = &mut self.attempts[index];
+        attempt.after = Some(after);
+        attempt.repeated_refusal = repeated_refusal;
+        attempt.no_progress = no_progress;
+        self.history.push(json!({
+            "event":"recovery_after","attempt":index + 1,"evidence":attempt
+        }));
+        // Новое предложение само по себе не подтверждает устранение затруднения.
+        // Сохранённый отказ учитывается при паузе, но не считается новым вердиктом.
+        if self.paused.is_none() && self.attempts.len() == MAX_ATTEMPTS {
+            self.pause_exhausted();
+        }
+        if let Some(reason) = &self.paused {
+            self.history
+                .push(json!({"event":"recovery_paused","reason":reason}));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (RecoveryPlan, Team, Files) {
+        let plan = serde_json::from_value(json!({
+            "criteria":["Первый критерий","Второй критерий"],
+            "files":["a.rs","b.rs"],"parts":[["a.rs"],["b.rs"]],
+            "history":[{"event":"original"}]
+        }))
+        .unwrap();
+        let team = Team {
+            id: "team".into(),
+            repository: "owner/repo".into(),
+            base: "main".into(),
+            model: json!({"client":"test"}),
+            prompt: String::new(),
+            source: V::Null,
+            title: "Команда".into(),
+            roles: ["lead", "developer", "tester", "critic"]
+                .into_iter()
+                .map(|role| (role.to_string(), role.to_string()))
+                .collect(),
+        };
+        let files = Files::from([("a.rs".into(), "a".into()), ("b.rs".into(), "b".into())]);
+        (plan, team, files)
+    }
+
+    fn assignment(role: &str, slot: u8, file: &str) -> V {
+        json!({"role":role,"slot":slot,"files":[file],
+            "instructions":format!("Проверь {file}"),"reason":"Нужна помощь"})
+    }
+
+    fn assign(items: Vec<V>) -> V {
+        json!({"strategy":"assign","assignments":items})
+    }
+
+    fn run(plan: &mut RecoveryPlan, team: &Team, files: &Files, replies: Vec<V>) -> Result<()> {
+        let mut replies = replies.into_iter();
+        let result = plan.attempt(
+            team,
+            files,
+            "Замечание",
+            &mut |model, rule, data| {
+                assert_eq!(model, &team.model);
+                assert!(!rule.is_empty());
+                assert_eq!(data["criteria"].as_array().unwrap().len(), 2);
+                if let Some(a) = data.get("assignment") {
+                    let scope = a["files"].as_array().unwrap();
+                    assert_eq!(data["files"].as_object().unwrap().len(), scope.len());
+                    for path in scope {
+                        let path = path.as_str().unwrap();
+                        assert_eq!(data["files"][path], json!(files[path]));
+                    }
+                    assert!(!a["instructions"].as_str().unwrap().is_empty());
+                }
+                Ok(replies.next().expect("Лишний запрос модели"))
+            },
+        );
+        assert!(replies.next().is_none(), "Не все запросы исполнены");
+        result
+    }
+
+    #[test]
+    fn changes_strategy_and_reworks_only_affected_assignments() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let permanent = json!(team);
+        let criteria = plan.criteria.clone();
+        let ready = json!({"ready":true});
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![
+                    assignment("developer", 1, "a.rs"),
+                    assignment("developer", 2, "b.rs"),
+                ]),
+                ready.clone(),
+                ready,
+            ],
+        )?;
+        let retained = json!(plan.temporary[1]);
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                json!({"strategy":"rework","files":["a.rs"],"reason":"Исправить первый файл"}),
+                json!({"summary":"Исправлено","edits":[{"path":"a.rs","old":"a","new":"c"}]}),
+            ],
+        )?;
+        assert!(matches!(
+            plan.temporary[0].outcome,
+            Outcome::Proposed { .. }
+        ));
+        assert_eq!(json!(plan.temporary[1]), retained);
+        assert_eq!(plan.attempts[0].strategy, "assign");
+        assert_eq!(plan.attempts[1].strategy, "rework");
+        assert!(!plan.attempts[1].no_progress);
+        assert_eq!(plan.criteria, criteria);
+        assert_eq!(plan.history[0], json!({"event":"original"}));
+        assert_eq!(plan.history.len(), 5);
+        assert_eq!(json!(team), permanent);
+        assert_eq!(files["a.rs"], "a");
+        Ok(())
+    }
+
+    #[test]
+    fn verdicts_are_independent_and_never_grant_edit_permissions() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let permanent = json!(team);
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![
+                    assignment("tester", 1, "a.rs"),
+                    assignment("critic", 1, "b.rs"),
+                    assignment("reviewer", 1, "a.rs"),
+                    assignment("reviewer", 2, "b.rs"),
+                    assignment("developer", 1, "a.rs"),
+                ]),
+                json!({"verdicts":[true],"reason":"Неполный ответ"}),
+                json!({"verdicts":[true,false],"reason":"Нет проверки"}),
+                json!({"verdicts":[true,true],"reason":"Проверено"}),
+                json!({"verdicts":[true,true],"reason":"Проверено","edits":[]}),
+                json!({"summary":"Чужой файл","edits":[{"path":"b.rs","old":"b","new":"c"}]}),
+            ],
+        )?;
+        assert!(matches!(plan.temporary[0].outcome, Outcome::Failed { .. }));
+        assert!(matches!(
+            plan.temporary[1].outcome,
+            Outcome::Rejected { .. }
+        ));
+        assert!(matches!(plan.temporary[2].outcome, Outcome::Passed { .. }));
+        assert!(matches!(plan.temporary[3].outcome, Outcome::Failed { .. }));
+        assert!(matches!(plan.temporary[4].outcome, Outcome::Failed { .. }));
+        assert_eq!(json!(team), permanent);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_decisions_do_not_execute_or_change_assignments() -> Result<()> {
+        let mut blank = assignment("tester", 1, "a.rs");
+        blank["instructions"] = json!(" ");
+        let mut excessive = Vec::new();
+        for (role, count) in [
+            ("tester", 4),
+            ("critic", 2),
+            ("reviewer", 2),
+            ("developer", 3),
+        ] {
+            for slot in 1..=count {
+                excessive.push(assignment(role, slot, "a.rs"));
+            }
+        }
+        for invalid in [
+            assign(vec![]),
+            assign(excessive),
+            assign(vec![blank]),
+            assign(vec![assignment("lead", 1, "a.rs")]),
+            assign(vec![assignment("developer", 5, "a.rs")]),
+            assign(vec![assignment("tester", 0, "a.rs")]),
+            assign(vec![assignment("critic", 3, "a.rs")]),
+            assign(vec![assignment("reviewer", 3, "a.rs")]),
+            assign(vec![assignment("tester", 1, "outside.rs")]),
+            assign(vec![
+                assignment("tester", 1, "a.rs"),
+                assignment("tester", 1, "b.rs"),
+            ]),
+            assign(vec![
+                assignment("developer", 1, "a.rs"),
+                assignment("developer", 2, "a.rs"),
+            ]),
+            json!({"strategy":"rework","files":["a.rs"],"reason":"Нет исполнителя"}),
+            json!({"strategy":"pause","reason":" "}),
+            json!({"strategy":"pause","reason":"Пауза","publish":true}),
+        ] {
+            let (mut plan, team, files) = fixture();
+            assert!(run(&mut plan, &team, &files, vec![invalid]).is_err());
+            assert!(plan.temporary.is_empty());
+            assert!(plan.paused.is_none());
+            assert!(plan.attempts[0].after.is_some());
+            assert_eq!(plan.history[1]["event"], "recovery_before");
+            assert_eq!(plan.history[2]["event"], "recovery_after");
+        }
+        let (mut plan, team, files) = fixture();
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![assignment("developer", 1, "a.rs")]),
+                json!({"ready":true}),
+            ],
+        )?;
+        let saved = json!(plan.temporary);
+        assert!(
+            run(
+                &mut plan,
+                &team,
+                &files,
+                vec![assign(vec![
+                    assignment("developer", 1, "b.rs"),
+                    assignment("tester", 5, "a.rs"),
+                ])]
+            )
+            .is_err()
+        );
+        assert_eq!(json!(plan.temporary), saved);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_detects_repeated_refusal_and_pauses_with_evidence() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let decision = assign(vec![assignment("tester", 1, "a.rs")]);
+        for i in 0..MAX_ATTEMPTS {
+            let reply = json!({"verdicts":[false,true],"reason":format!("Отказ {i}")});
+            let saved = serde_json::to_vec(&plan)?;
+            let mut replay: RecoveryPlan = serde_json::from_slice(&saved)?;
+            run(
+                &mut plan,
+                &team,
+                &files,
+                vec![decision.clone(), reply.clone()],
+            )?;
+            run(&mut replay, &team, &files, vec![decision.clone(), reply])?;
+            assert_eq!(json!(plan), json!(replay));
+            let evidence = &plan.attempts[i];
+            assert!(!evidence.before.is_empty() && evidence.after.is_some());
+            assert_eq!(evidence.repeated_refusal, i > 0);
+            assert_eq!(evidence.no_progress, i > 0);
+        }
+        assert!(
+            plan.paused
+                .as_deref()
+                .unwrap()
+                .contains("повторяется отказ")
+        );
+        assert_eq!(plan.history.last().unwrap()["event"], "recovery_paused");
+        assert!(run(&mut plan, &team, &files, vec![]).is_err());
+        assert_eq!(plan.attempts.len(), MAX_ATTEMPTS);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_results_require_matching_inputs() -> Result<()> {
+        for (role, reply, rejected) in [
+            ("developer", json!({"ready":true}), false),
+            (
+                "tester",
+                json!({"verdicts":[true,true],"reason":"Проверено"}),
+                false,
+            ),
+            (
+                "critic",
+                json!({"verdicts":[false,true],"reason":"Есть замечание"}),
+                true,
+            ),
+        ] {
+            let (mut plan, team, mut files) = fixture();
+            let decision = assign(vec![assignment(role, 1, "a.rs")]);
+            for (i, content) in ["a", "изменено", "a"].into_iter().enumerate() {
+                files.insert("a.rs".into(), content.into());
+                run(
+                    &mut plan,
+                    &team,
+                    &files,
+                    vec![decision.clone(), reply.clone()],
+                )?;
+                let attempt = &plan.attempts[i];
+                assert_eq!(attempt.no_progress, i == 2, "{role}, попытка {i}");
+                assert_eq!(attempt.repeated_refusal, rejected && i == 2);
+            }
+            assert_ne!(plan.attempts[0].input, plan.attempts[1].input);
+            assert_eq!(plan.attempts[0].input, plan.attempts[2].input);
+            assert_eq!(
+                plan.attempts[1].after.as_ref(),
+                Some(&plan.attempts[1].before)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_file_change_preserves_worker_refusal() -> Result<()> {
+        let (mut plan, team, mut files) = fixture();
+        let decision = assign(vec![assignment("tester", 1, "a.rs")]);
+        let reply = json!({"verdicts":[false,true],"reason":"Есть замечание"});
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![decision.clone(), reply.clone()],
+        )?;
+        let mut plan: RecoveryPlan = serde_json::from_value(json!(plan))?;
+        files.insert("b.rs".into(), "Изменён другой файл".into());
+        run(&mut plan, &team, &files, vec![decision, reply])?;
+        let first = &plan.attempts[0];
+        let second = &plan.attempts[1];
+        assert_ne!(first.input, second.input);
+        assert_eq!(first.worker_inputs.len(), 1);
+        assert_eq!(first.worker_inputs, second.worker_inputs);
+        assert_eq!(first.refusals, second.refusals);
+        assert!(second.repeated_refusal);
+        assert!(!second.no_progress);
+        Ok(())
+    }
+
+    #[test]
+    fn instructions_and_feedback_change_worker_input_but_not_plan_result() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let mut item = assignment("critic", 1, "a.rs");
+        let reply = json!({"verdicts":[false,true],"reason":"Есть замечание"});
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![assign(vec![item.clone()]), reply.clone()],
+        )?;
+        item["instructions"] = json!("Проверь первый критерий отдельно");
+        let decision = assign(vec![item]);
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![decision.clone(), reply.clone()],
+        )?;
+        plan.attempt(
+            &team,
+            &files,
+            "Уточнённое замечание",
+            &mut |_, _, data| {
+                Ok(if data.get("assignment").is_some() {
+                    reply.clone()
+                } else {
+                    decision.clone()
+                })
+            },
+        )?;
+        for pair in plan.attempts.windows(2) {
+            assert_eq!(pair[0].input, pair[1].input);
+            assert_ne!(pair[0].worker_inputs, pair[1].worker_inputs);
+            assert_ne!(pair[0].refusals, pair[1].refusals);
+            assert!(!pair[1].repeated_refusal);
+            assert!(pair[1].no_progress);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lead_error_categories_have_distinct_evidence() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        assert!(
+            plan.attempt(&team, &files, "Замечание", &mut |_, _, _| {
+                bail!("Нет связи")
+            })
+            .is_err()
+        );
+        assert!(run(&mut plan, &team, &files, vec![json!({})]).is_err());
+        assert!(run(&mut plan, &team, &files, vec![assign(vec![])]).is_err());
+        for (i, attempt) in plan.attempts.iter().enumerate() {
+            assert_eq!(attempt.refusals.len(), 1);
+            assert!(attempt.worker_inputs.is_empty());
+            assert!(!attempt.repeated_refusal);
+            assert_eq!(attempt.no_progress, i > 0);
+            assert_eq!(attempt.after.as_ref(), Some(&attempt.before));
+            for previous in &plan.attempts[..i] {
+                assert_ne!(previous.refusals, attempt.refusals);
+            }
+        }
+        assert!(plan.paused.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_lead_failure_requires_matching_task() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        for (i, feedback) in ["Замечание", "Уточнение", "Замечание"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                plan.attempt(&team, &files, feedback, &mut |_, _, _| {
+                    bail!("Нет связи")
+                })
+                .is_err()
+            );
+            assert_eq!(plan.attempts[i].repeated_refusal, i == 2);
+        }
+        assert_eq!(plan.attempts[0].refusals, plan.attempts[2].refusals);
+        assert!(
+            plan.paused
+                .as_deref()
+                .unwrap()
+                .contains("повторяется отказ")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_transport_and_invalid_reply_are_distinct_failures() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let decision = assign(vec![assignment("tester", 1, "a.rs")]);
+        for i in 0..MAX_ATTEMPTS {
+            plan.attempt(&team, &files, "Замечание", &mut |_, _, data| {
+                if data.get("assignment").is_none() {
+                    return Ok(decision.clone());
+                }
+                if i == 1 {
+                    return Ok(json!({}));
+                }
+                bail!("Нет связи")
+            })?;
+            assert!(matches!(plan.temporary[0].outcome, Outcome::Failed { .. }));
+            assert_eq!(plan.attempts[i].repeated_refusal, i == 2);
+        }
+        assert_eq!(
+            plan.attempts[0].worker_inputs,
+            plan.attempts[1].worker_inputs
+        );
+        assert_ne!(plan.attempts[0].refusals, plan.attempts[1].refusals);
+        assert_eq!(plan.attempts[0].refusals, plan.attempts[2].refusals);
+        Ok(())
+    }
+
+    #[test]
+    fn wider_assignment_with_same_edit_is_not_progress() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let mut developer = assignment("developer", 1, "a.rs");
+        let proposal = json!({"summary":"Исправлен первый файл","edits":[
+            {"path":"a.rs","old":"a","new":"c"}
+        ]});
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![assign(vec![developer.clone()]), proposal.clone()],
+        )?;
+        let first = plan.attempts[0].after.clone();
+        let mut plan: RecoveryPlan = serde_json::from_value(json!(plan))?;
+        developer["files"] = json!(["a.rs", "b.rs"]);
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![assign(vec![developer.clone()]), proposal],
+        )?;
+        assert!(matches!(
+            plan.temporary[0].outcome,
+            Outcome::Proposed { .. }
+        ));
+        assert_eq!(plan.temporary[0].assignment.files.len(), 2);
+        assert_eq!(plan.attempts[1].after, first);
+        assert!(plan.attempts[1].no_progress);
+        assert!(!plan.attempts[1].repeated_refusal);
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![developer]),
+                json!({"summary":"Исправлены оба файла","edits":[
+                    {"path":"a.rs","old":"a","new":"c"},
+                    {"path":"b.rs","old":"b","new":"d"}
+                ]}),
+            ],
+        )?;
+        assert_ne!(plan.attempts[2].after, first);
+        assert!(!plan.attempts[2].no_progress);
+        assert_eq!(files["a.rs"], "a");
+        assert_eq!(files["b.rs"], "b");
+        Ok(())
+    }
+
+    #[test]
+    fn equivalent_edits_do_not_count_as_progress() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let decision = assign(vec![assignment("developer", 1, "a.rs")]);
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                decision.clone(),
+                json!({"summary":"Прямая замена","edits":[
+                    {"path":"a.rs","old":"a","new":"c"}
+                ]}),
+            ],
+        )?;
+        let first = plan.attempts[0].after.clone();
+        let mut plan: RecoveryPlan = serde_json::from_value(json!(plan))?;
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                decision.clone(),
+                json!({"summary":"Последовательные замены","edits":[
+                    {"path":"a.rs","old":"a","new":"b"},
+                    {"path":"a.rs","old":"b","new":"c"}
+                ]}),
+            ],
+        )?;
+        assert!(matches!(
+            plan.temporary[0].outcome,
+            Outcome::Proposed { .. }
+        ));
+        assert_eq!(plan.attempts[1].after, first);
+        assert_eq!(
+            plan.attempts[1].after.as_ref(),
+            Some(&plan.attempts[1].before)
+        );
+        assert!(plan.attempts[1].no_progress);
+        assert!(!plan.attempts[1].repeated_refusal);
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                decision,
+                json!({"summary":"Другой результат","edits":[
+                    {"path":"a.rs","old":"a","new":"d"}
+                ]}),
+            ],
+        )?;
+        assert_ne!(plan.attempts[2].after, first);
+        assert!(!plan.attempts[2].no_progress);
+        assert!(plan.paused.as_deref().unwrap().contains("не подтверждено"));
+        assert_eq!(files["a.rs"], "a");
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_budget_pauses_with_retained_critic_refusal() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![assignment("critic", 1, "a.rs")]),
+                json!({"verdicts":[false,true],"reason":"Первый критерий не выполнен"}),
+            ],
+        )?;
+        let retained = json!(plan.temporary[0]);
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![assignment("tester", 1, "b.rs")]),
+                json!({"verdicts":[true,true],"reason":"Проверено"}),
+            ],
+        )?;
+        assert!(plan.paused.is_none());
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![assignment("developer", 1, "a.rs")]),
+                json!({"summary":"Предложено исправление","edits":[
+                    {"path":"a.rs","old":"a","new":"c"}
+                ]}),
+            ],
+        )?;
+        assert_eq!(plan.attempts.len(), MAX_ATTEMPTS);
+        assert_eq!(json!(plan.temporary[0]), retained);
+        assert!(plan.temporary[0].rejected());
+        assert!(matches!(
+            plan.temporary[2].outcome,
+            Outcome::Proposed { .. }
+        ));
+        let last = plan.attempts.last().unwrap();
+        assert!(last.refusals.is_empty());
+        assert!(!last.no_progress && !last.repeated_refusal);
+        let reason = plan.paused.as_deref().unwrap();
+        assert!(reason.contains("Исчерпаны") && reason.contains("отказы"));
+        let event = plan.history.last().unwrap();
+        assert_eq!(event["event"], "recovery_paused");
+        assert_eq!(event["reason"], reason);
+        assert!(run(&mut plan, &team, &files, vec![]).is_err());
+        assert_eq!(plan.attempts.len(), MAX_ATTEMPTS);
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_results_and_transport_errors_are_recorded() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        for _ in 0..MAX_ATTEMPTS {
+            run(
+                &mut plan,
+                &team,
+                &files,
+                vec![
+                    assign(vec![assignment("developer", 1, "a.rs")]),
+                    json!({"ready":true}),
+                ],
+            )?;
+        }
+        assert!(plan.attempts[1].no_progress);
+        assert!(!plan.attempts[1].repeated_refusal);
+        assert!(plan.paused.unwrap().contains("результат не изменился"));
+        let (mut plan, team, files) = fixture();
+        assert!(
+            plan.attempt(&team, &files, "Ошибка", &mut |_, _, _| {
+                bail!("Нет связи")
+            })
+            .is_err()
+        );
+        assert_eq!(
+            plan.attempts[0].after.as_ref(),
+            Some(&plan.attempts[0].before)
+        );
+        assert_eq!(plan.history.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_plans_and_explicit_pause_preserve_original_fields() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        assert!(plan.temporary.is_empty() && plan.attempts.is_empty());
+        let legacy = json!(plan);
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![json!({"strategy":"pause","reason":"Нужно уточнение владельца"})],
+        )?;
+        assert_eq!(plan.paused.as_deref(), Some("Нужно уточнение владельца"));
+        let restored: RecoveryPlan = serde_json::from_value(json!(plan))?;
+        for field in ["criteria", "files", "parts"] {
+            assert_eq!(json!(restored)[field], legacy[field]);
+        }
+        assert_eq!(restored.history[0], legacy["history"][0]);
+        let minimal: RecoveryPlan = serde_json::from_value(json!({
+            "criteria":["Критерий"],"files":["a.rs"],"split":false
+        }))?;
+        assert!(minimal.history.is_empty() && minimal.paused.is_none());
+        assert_eq!(json!(minimal)["split"], false);
+        Ok(())
+    }
+}
+
+// A recovery round may change the proposed tree only. All normal checks,
+// including independent reviewers, still run against the resulting tree.
+pub(super) fn recover(t: &Team, j: &mut Job, w: &Workspace, meter: analytics::Meter) -> Result<()> {
+    let snapshot = w.read(&j.files)?;
+    let mut plan = match j.recovery.take() {
+        Some(plan) => plan,
+        None => serde_json::from_value(json!({"criteria":j.requirements,"files":j.files}))?,
+    };
+    let feedback: String = j.feedback.chars().take(1024).collect();
+    let mut operations = vec![];
+    j.iteration += 1;
+    let result = plan.attempt(t, &snapshot, &feedback, &mut |_, rule, data| {
+        let assignment = &data["assignment"];
+        let role = assignment["role"].as_str().unwrap_or("lead");
+        let key = match assignment["slot"].as_u64() {
+            Some(slot) => format!("{role}#{slot}"),
+            None => role.to_owned(),
+        };
+        let model = if matches!(role, "lead" | "critic") {
+            j.lead_model(t)
+        } else {
+            &t.model
+        };
+        let (response, op) = meter.measure(&key, "model", || cycle::ask(model, rule, data));
+        operations.push(op);
+        response
+    });
+    j.pending_operations.extend(operations);
+    let attempt = plan.attempts.len();
+    let apply = result.and_then(|_| -> Result<Option<String>> {
+        if plan.temporary.iter().any(Worker::rejected)
+            || plan
+                .attempts
+                .last()
+                .is_none_or(|a| a.strategy == "pause" || a.no_progress)
+        {
+            return Ok(None);
+        }
+        let mut edits = vec![];
+        for worker in &plan.temporary {
+            if let Outcome::Proposed {
+                edits: proposed, ..
+            } = &worker.outcome
+            {
+                ensure!(
+                    RecoveryPlan::proposal_effect(worker, &snapshot).is_some(),
+                    "Предложение не изменяет текущий снимок"
+                );
+                edits.extend(proposed.iter().map(|e| json!(e)));
+            }
+        }
+        if edits.is_empty() {
+            return Ok(None);
+        }
+        projects::revalidate(t, j, &w.policy)?;
+        let tree = w.edit(&j.files, &V::Array(edits))?;
+        ensure!(
+            tree != j.tree && tree != j.adaptation.rejected_tree,
+            "Повтор отклонённого результата"
+        );
+        w.diff(&j.base)?;
+        Ok(Some(tree))
+    });
+    j.log(
+        "lead",
+        &format!(
+            "Восстановление — попытка {attempt}, временных специалистов — {}.",
+            plan.temporary.len()
+        ),
+    );
+    if let Ok(Some(tree)) = apply {
+        j.tree = tree;
+        j.stage = Stage::Check;
+        j.tests.clear();
+        j.workers.clear();
+        j.adaptation.restart();
+        j.adaptation.setbacks = 0;
+        return Ok(());
+    }
+    if let Some(reason) = &plan.paused {
+        j.state = "paused".into();
+        j.log("lead", reason);
+    }
+    j.recovery = Some(plan);
+    apply.map(|_| ())
+}

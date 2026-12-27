@@ -11,7 +11,7 @@ pub fn ask(model: &V, rule: &str, data: &V) -> Result<V> {
             .trim_end_matches("\x60\x60\x60")
             .trim(),
     )?;
-    provider::check(&v)?;
+    outbound::check(&v)?;
     Ok(v)
 }
 impl Job {
@@ -125,9 +125,13 @@ fn develop(
         a.completed.extend(0..a.current);
     }
     let split = !a.parts.is_empty();
+    let scheduler = a.schedule()?;
     let mut requests = vec![];
     for i in 0..a.parts.len().max(1) {
-        if a.completed.contains(&i) {
+        if scheduler
+            .as_ref()
+            .is_some_and(|s| !s.ready().iter().any(|node| node.id == (i + 1).to_string()))
+        {
             continue;
         }
         let files = if split { &a.parts[i] } else { &j.files };
@@ -155,6 +159,18 @@ fn develop(
                     .filter(|file| !changed.lines().any(|line| line == *file))
                     .collect::<Vec<_>>()
             );
+        }
+        if let Some(s) = &scheduler {
+            let inputs = s
+                .graph
+                .nodes()
+                .iter()
+                .filter(|n| s.graph.precedes(&n.id, &(i + 1).to_string()))
+                .flat_map(|n| n.writes.iter().cloned())
+                .collect::<Vec<_>>();
+            if !inputs.is_empty() {
+                context["read_only_dependencies"] = json!(w.read(&inputs)?);
+            }
         }
         let instruction = if split {
             context["assignment"] = json!({"part":i+1,"your_files":files,"plan":a.parts});
@@ -185,9 +201,10 @@ fn develop(
             for (i, instruction, payload) in requests {
                 let sender = send.clone();
                 let key = j.adaptation.role(i);
+                let model = j.developer_model(t, i).clone();
                 scope.spawn(move || {
                     let reply =
-                        meter.measure(&key, "model", || ask(&t.model, &instruction, &payload));
+                        meter.measure(&key, "model", || ask(&model, &instruction, &payload));
                     let _ = sender.send((i, reply));
                 });
             }
@@ -235,6 +252,12 @@ fn develop(
                             "Часть проверена, правки не нужны."
                         } else {
                             let summary = text(&v["summary"])?;
+                            // A model call may outlive the assignment that authorized it.
+                            projects::revalidate(t, j, &w.policy)?;
+                            projects::check_paths(
+                                &w.policy.path_rules(),
+                                files.iter().map(String::as_str),
+                            )?;
                             j.tree = w.edit(files, &v["edits"])?;
                             summary
                         };
@@ -272,6 +295,9 @@ fn develop(
             return Ok(());
         }
     }
+    if j.adaptation.current < j.adaptation.parts.len() {
+        return Ok(());
+    }
     if let Err(e) = w.diff(&j.base) {
         j.adaptation.restart();
         return Err(e);
@@ -304,6 +330,37 @@ fn develop(
     Ok(())
 }
 
+fn verify_candidate(j: &Job, w: &Workspace) -> Result<()> {
+    ensure!(
+        matches!(j.base.len(), 40 | 64) && j.base.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Не указана проверенная база публикуемого коммита"
+    );
+    ensure!(
+        !j.updated_base,
+        "После обновления базы нужны повторная проверка и новый коммит"
+    );
+    ensure!(
+        matches!(j.head.len(), 40 | 64) && j.head.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Не указан полный идентификатор публикуемого коммита"
+    );
+    let actual = w.git(
+        &[
+            "--no-replace-objects",
+            "show",
+            "-s",
+            "--format=%H %T",
+            &j.head,
+            "--",
+        ],
+        "",
+    )?;
+    ensure!(
+        actual.trim() == format!("{} {}", j.head, j.tree),
+        "Дерево публикуемого коммита не совпадает с проверенным деревом"
+    );
+    Ok(())
+}
+
 pub(super) fn step(
     t: &Team,
     j: &mut Job,
@@ -311,11 +368,25 @@ pub(super) fn step(
     db: &Connection,
     meter: analytics::Meter,
 ) -> Result<()> {
+    projects::revalidate(t, j, &w.policy)?;
+    if j.base.is_empty() || matches!(j.stage, Publish | Merge) {
+        projects::check_remote(w)?;
+    }
+    // На этапе доставки нельзя подменять утраченную проверенную базу
+    // текущим состоянием удалённой ветки или менять индекс до проверки.
+    if matches!(j.stage, Publish | Merge) {
+        verify_candidate(j, w)?;
+    }
     if j.base.is_empty() {
         j.base = w.fetch()?;
         j.tree = j.base.clone();
+        projects::revalidate(t, j, &w.policy)?;
     }
     w.git(&["read-tree", &j.tree], "")?;
+    if matches!(j.stage, Develop | Check | Test | Critic | Publish | Merge) {
+        projects::check_paths(&w.policy.path_rules(), j.files.iter().map(String::as_str))?;
+        projects::check_tree(j, w)?;
+    }
     // The factory creation conversation is not a feature request.
     let mut request = json!({"owner_messages":j.messages});
     if j.stage != Plan {
@@ -323,7 +394,7 @@ pub(super) fn step(
     }
     let ask_role = |role: &str, instruction: &str, context: V| {
         ask(
-            &t.model,
+            j.lead_model(t),
             instruction,
             &json!({"specialist":role,"brief":t.roles[role],"task":request,"context":context}),
         )
@@ -331,7 +402,7 @@ pub(super) fn step(
     match j.stage {
         Assess => maintenance::assess(t, j, w, meter)?,
         Plan => {
-            let inventory = w.inventory()?;
+            let inventory = w.candidates()?;
             let learned: Vec<_> = j
                 .adaptation
                 .experience
@@ -342,8 +413,8 @@ pub(super) fn step(
             let (response, op) = meter.measure("lead", "model", || {
                 ask_role(
                     "lead",
-                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide staffing yourself. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
-                    json!({"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":w.policy.paths,"previous_error":j.feedback}),
+                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide staffing yourself. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
+                    json!({"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":w.policy.paths,"previous_error":j.feedback}),
                 )
             });
             j.pending_operations.push(op);
@@ -378,6 +449,7 @@ pub(super) fn step(
             } else {
                 None
             };
+            j.adaptation.configure(&v, j.strong.is_some())?;
             if let Some(reason) = reason {
                 j.appointment(&format!(
                     "Назначил разработчиков по частям ({reason}). Количество частей — {}.",
@@ -400,6 +472,14 @@ pub(super) fn step(
             );
             j.stage = Develop;
         }
+        Develop
+            if j.improvement.is_none()
+                && j.adaptation.setbacks >= 3
+                && j.adaptation.completed.is_empty()
+                && !j.feedback.trim().is_empty() =>
+        {
+            recovery_plan::recover(t, j, w, meter)?
+        }
         Develop => develop(t, j, w, db, &request, meter)?,
         Check => {
             let base = j.base.clone();
@@ -411,6 +491,7 @@ pub(super) fn step(
                 ]),
             );
             j.save(db)?;
+            projects::revalidate(t, j, &w.policy)?;
             let mut diff: Option<Result<String>> = None;
             let mut check: Option<Result<(bool, String)>> = None;
             std::thread::scope(|scope| -> Result<()> {
@@ -521,6 +602,7 @@ pub(super) fn step(
             j.save(db)?;
             let requirement_count = j.requirements.len();
             let mut rejections = Vec::new();
+            let mut hints = vec![];
             let mut errors = Vec::new();
             std::thread::scope(|scope| -> Result<()> {
                 let (send, recv) = std::sync::mpsc::channel();
@@ -531,7 +613,7 @@ pub(super) fn step(
                     } else {
                         key.as_str()
                     };
-                    let mut context = json!({"patch":diff,"check_exit":0,"check_output":j.tests});
+                    let mut context = json!({"parts":j.adaptation.parts,"patch":diff,"check_exit":0,"check_output":j.tests});
                     if let Some(files) = focus {
                         context["focus_files"] = json!(files);
                     }
@@ -539,11 +621,17 @@ pub(super) fn step(
                         "specialist":key, "brief":t.roles[role], "task":request, "context":context
                     });
                     let instruction = format!(
-                        r#"Independently review the actual patch against all {requirement_count} criteria in order. Examine behavior, missing work, regressions and tests. Pay special attention to focus_files if present. Do not request scope outside the task. Return {{"verdicts":[true,false],"reason":"concrete evidence or actionable defects"}} with exactly {requirement_count} booleans, true only if satisfied."#
+                        r#"Independently review the actual patch against all {requirement_count} criteria in order. Examine behavior, missing work, regressions and tests. Pay special attention to focus_files if present. Do not request scope outside the task. Return {{"verdicts":[true,false],"reason":"concrete evidence or actionable defects"}} with exactly {requirement_count} booleans, true only if satisfied. When rejecting specific parts, add "affected_parts":[1,2] using the 1-based part numbers. Omit for a general rejection."#
                     );
+                    let model = if role == "critic" {
+                        j.lead_model(t)
+                    } else {
+                        &t.model
+                    }
+                    .clone();
                     scope.spawn(move || {
                         let reply =
-                            meter.measure(key, "model", || ask(&t.model, &instruction, &data));
+                            meter.measure(key, "model", || ask(&model, &instruction, &data));
                         let _ = sender.send((idx, reply));
                     });
                 }
@@ -556,6 +644,7 @@ pub(super) fn step(
                             j.log(role, text(&v["reason"])?);
                             Ok(true)
                         } else {
+                            hints.push(v["affected_parts"].clone());
                             rejections.push((role, rejected_reason(&v)?));
                             Ok(false)
                         }
@@ -580,7 +669,12 @@ pub(super) fn step(
                     .map(|(role, reason)| format!("{role} — {reason}"))
                     .collect::<Vec<_>>()
                     .join("\n");
+                let retained = j.adaptation.retained(&hints);
                 j.rework(rejections[0].0, &reason);
+                if let Some(ids) = retained {
+                    j.adaptation.current = ids.len();
+                    j.adaptation.completed = ids;
+                }
                 return Ok(());
             }
             // Invalid or unavailable reviews must retry the same stage, never
@@ -591,10 +685,15 @@ pub(super) fn step(
             } else {
                 let parent = if j.head.is_empty() { &j.base } else { &j.head };
                 let mut args = vec!["commit-tree", &j.tree, "-p", parent];
-                if j.updated_base {
+                if j.updated_base && parent != &j.base {
                     args.extend(["-p", &j.base]);
                 }
-                args.extend(["-m", "Implement reviewed development task"]);
+                let commit_message = format!(
+                    "Implement reviewed development task\n\nChange: {}",
+                    hash(&json!([j.team, j.project, j.id]))
+                );
+                args.extend(["-m", &commit_message]);
+                projects::revalidate(t, j, &w.policy)?;
                 j.head = w.git(&args, "")?.trim().into();
                 j.updated_base = false;
                 if j.improvement.as_ref().is_some_and(|s| !s.auto_merge) {
@@ -604,6 +703,7 @@ pub(super) fn step(
             }
         }
         Publish if j.improvement.as_ref().is_some_and(|s| !s.auto_merge) => {
+            projects::revalidate(t, j, &w.policy)?;
             w.git(&["update-ref", "refs/heads/improvement", &j.head], "")?;
             j.stage = Done;
             j.state = "ready".into();
@@ -612,7 +712,15 @@ pub(super) fn step(
                 "Проверенный коммит сохранён в локальной ветке improvement.",
             );
         }
-        Publish | Merge => w.deliver(j, meter)?,
+        Publish => {
+            // Ожидаемую базу и происхождение новой истории проверяет единая
+            // процедура публикации под блокировкой назначения.
+            projects::publish(t, j, w, meter)?;
+        }
+        Merge => {
+            projects::revalidate(t, j, &w.policy)?;
+            w.deliver(j, meter)?;
+        }
         Done => bail!("Задача завершена"),
     }
     Ok(())
@@ -635,9 +743,8 @@ mod tests {
         let all = json!({"verdicts":[true,true],"reason":"all good"});
         assert_eq!(rejected_reason(&all).unwrap(), "all good");
     }
-    #[test]
-    fn setback_plans_only_when_can_hire() {
-        let mut job: Job = serde_json::from_value(json!({
+    fn sample_job() -> Job {
+        serde_json::from_value(json!({
             "id": "test",
             "team": "team",
             "state": "active",
@@ -665,7 +772,248 @@ mod tests {
             "history": [{"role": "user", "content": "build the factory"}],
             "pr": null
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    // Изолированный процесс позволяет подменить только транспорт Git, не
+    // меняя адрес репозитория и окружение параллельно выполняемых тестов.
+    fn run_publication_test(p: &Policy) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let helper = root.join(format!("git-remote-https{}", std::env::consts::EXE_SUFFIX));
+        let source = root.join("transport.rs");
+        fs::write(
+            &source,
+            r#"
+use std::io::{self, BufRead, Write};
+fn main() {
+    let path = std::env::current_exe().unwrap().with_file_name("base");
+    let base = std::fs::read_to_string(path).unwrap();
+    for line in io::stdin().lock().lines() {
+        match line.unwrap().as_str() {
+            "capabilities" => println!("fetch\noption\n"),
+            "list" => println!("{base} refs/heads/main\n@refs/heads/main HEAD\n"),
+            command if command.starts_with("option ") => println!("ok"),
+            command if command.starts_with("fetch ") => {
+                assert_eq!(command.split_whitespace().nth(1), Some(base.as_str()));
+                println!();
+            }
+            "" => break,
+            _ => panic!("Недопустимая операция транспорта"),
+        }
+        io::stdout().flush().unwrap();
+    }
+}
+"#,
+        )?;
+        let compiled = std::process::Command::new("rustc")
+            .arg("--edition=2021")
+            .arg(&source)
+            .arg("-o")
+            .arg(&helper)
+            .status()?;
+        ensure!(compiled.success(), "Не собран тестовый транспорт Git");
+        let policy_file = root.join("policy.json");
+        fs::write(&policy_file, serde_json::to_vec(p)?)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("cycle::tests::candidate_must_match_reviewed_tree_and_recheck_new_base")
+            .arg("--nocapture")
+            .env("FABRIC_CYCLE_TEST_ROOT", &root)
+            .env("FABRIC_DEVELOPMENT_FILE", &policy_file)
+            .env_remove("FABRIC_PROJECTS_FILE")
+            .env("GIT_EXEC_PATH", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("empty.gitconfig"))
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .status()?;
+        ensure!(
+            status.success() && root.join("passed").is_file(),
+            "Не пройдена проверка публикации"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_must_match_reviewed_tree_and_recheck_new_base() -> Result<()> {
+        let p = Policy {
+            repository: "owner/repo".into(),
+            base: "main".into(),
+            paths: vec!["first.rs".into(), "second.rs".into()],
+            check: vec!["/bin/true".into()],
+            git_auth: false,
+            exclude: vec![],
+        };
+        let Some(root) = std::env::var_os("FABRIC_CYCLE_TEST_ROOT") else {
+            return run_publication_test(&p);
+        };
+        let root = PathBuf::from(root);
+        let dir = tempfile::tempdir()?;
+        let f = Factory::open(dir.path().into())?;
+        let db = f.db()?;
+        let t = Team {
+            id: "team".into(),
+            repository: p.repository.clone(),
+            base: p.base.clone(),
+            model: V::Null,
+            prompt: String::new(),
+            source: V::Null,
+            title: "Тест".into(),
+            roles: BTreeMap::new(),
+        };
+        let mut j = Job::new(&f, &t, &p, "Проверка публикации".into())?;
+        let w = Workspace::open(&f, &p, &projects::workspace_id(&j))?;
+        assert_eq!(
+            Path::new(w.git(&["--exec-path"], "")?.trim()),
+            root.as_path()
+        );
+        let job_id = j.id.clone();
+        let meter = analytics::Meter::new(&f, &job_id, Stage::Publish, None, 0);
+        let refresh = |job: &mut Job, next: &str| -> Result<bool> {
+            let previous = job.base.clone();
+            fs::write(root.join("base"), next)?;
+            step(&t, job, &w, &db, meter)?;
+            Ok(job.base != previous)
+        };
+        w.git(&["config", "--local", "user.name", "Test"], "")?;
+        w.git(
+            &["config", "--local", "user.email", "test@example.invalid"],
+            "",
+        )?;
+        let empty = w.git(&["mktree"], "")?.trim().to_owned();
+        let base = w
+            .git(&["commit-tree", &empty, "-m", "base"], "")?
+            .trim()
+            .to_owned();
+        let make_change = |path: &str, content: &str| -> Result<(String, String)> {
+            let blob = w.git(&["hash-object", "-w", "--stdin"], content)?;
+            let entry = format!("100644 blob {}\t{path}\n", blob.trim());
+            let tree = w.git(&["mktree"], &entry)?.trim().to_owned();
+            let head = w.git(&["commit-tree", &tree, "-p", &base, "-m", "change"], "")?;
+            Ok((tree, head.trim().to_owned()))
+        };
+        let (tree, head) = make_change("first.rs", "first\n")?;
+        let (_, other) = make_change("second.rs", "second\n")?;
+        let (_, conflict) = make_change("first.rs", "different\n")?;
+        j.stage = Publish;
+        j.state = "running".into();
+        j.base = base.clone();
+        j.tree = tree.clone();
+        j.head = other.clone();
+        j.files = vec!["first.rs".into()];
+        j.requirements = vec!["Добавить согласованное содержимое first.rs".into()];
+        j.tests = "old".into();
+        j.workers.insert("critic".into(), json!([]));
+        w.git(&["read-tree", &j.tree], "")?;
+        assert!(verify_candidate(&j, &w).is_err());
+        j.head = head.clone();
+        verify_candidate(&j, &w)?;
+        let snapshot = serde_json::to_vec(&j)?;
+        fs::write(root.join("base"), &base)?;
+        let mut missing_base: Job = serde_json::from_slice(&snapshot)?;
+        missing_base.base.clear();
+        let before = serde_json::to_vec(&missing_base)?;
+        assert!(step(&t, &mut missing_base, &w, &db, meter).is_err());
+        assert_eq!(serde_json::to_vec(&missing_base)?, before);
+        for rule in ["insteadOf", "pushInsteadOf"] {
+            let key = format!("url.file:///unauthorized/.{rule}");
+            w.git(&["config", "--local", &key, "https://github.com/"], "")?;
+            let error = step(&t, &mut j, &w, &db, meter).unwrap_err();
+            assert!(error.to_string().contains("Перенаправление"));
+            assert_eq!(serde_json::to_vec(&j)?, snapshot);
+            w.git(&["config", "--local", "--unset-all", &key], "")?;
+        }
+        assert!(refresh(&mut j, &other)?);
+        assert_eq!(j.stage, Check);
+        assert_eq!(j.state, "running");
+        assert_eq!(j.base, other);
+        assert_eq!(j.head, head);
+        assert_eq!(j.files, ["first.rs"]);
+        assert_eq!(
+            j.requirements,
+            ["Добавить согласованное содержимое first.rs"]
+        );
+        assert!(j.updated_base && j.tests.is_empty() && j.workers.is_empty());
+        assert_ne!(j.tree, tree);
+        assert!(verify_candidate(&j, &w).is_err());
+        assert_eq!(
+            w.git(&["ls-files"], "")?.lines().collect::<Vec<_>>(),
+            ["first.rs", "second.rs"]
+        );
+        assert_eq!(
+            w.git(&["diff", "--cached", "--name-only", &j.base, "--"], "")?
+                .trim(),
+            "first.rs"
+        );
+        let restored: Job = serde_json::from_slice(&serde_json::to_vec(&j)?)?;
+        assert_eq!(restored.stage, Check);
+        assert_eq!(restored.base, j.base);
+        assert_eq!(restored.tree, j.tree);
+        assert!(restored.updated_base);
+
+        // Новый коммит базы может не менять дерево. Совпадение дерева
+        // не разрешает повторную доставку прежнего коммита задачи.
+        let next_base = w
+            .git(&["commit-tree", &empty, "-p", &base, "-m", "advance"], "")?
+            .trim()
+            .to_owned();
+        let mut unchanged: Job = serde_json::from_slice(&snapshot)?;
+        assert!(refresh(&mut unchanged, &next_base)?);
+        assert_eq!(unchanged.stage, Check);
+        assert_eq!(unchanged.base, next_base);
+        assert_eq!(unchanged.tree, tree);
+        assert_eq!(unchanged.head, head);
+        assert!(unchanged.updated_base);
+        assert!(unchanged.tests.is_empty() && unchanged.workers.is_empty());
+        assert!(verify_candidate(&unchanged, &w).is_err());
+
+        let mut conflicting: Job = serde_json::from_slice(&snapshot)?;
+        assert!(refresh(&mut conflicting, &conflict)?);
+        assert_eq!(conflicting.stage, Develop);
+        assert_eq!(conflicting.base, conflict);
+        assert_eq!(
+            conflicting.tree,
+            w.git(&["rev-parse", &format!("{}^{{tree}}", conflict)], "")?
+                .trim()
+        );
+        assert!(conflicting.tests.is_empty());
+        assert!(!conflicting.feedback.is_empty());
+        assert!(w.git(&["ls-files", "--unmerged"], "")?.trim().is_empty());
+
+        let mut identical: Job = serde_json::from_slice(&snapshot)?;
+        assert!(refresh(&mut identical, &head)?);
+        assert_eq!(identical.stage, Develop);
+        assert_eq!(identical.state, "running");
+        assert!(identical.merged.is_empty());
+        assert!(!identical.updated_base);
+
+        // Независимый корневой коммит с тем же деревом не является
+        // продолжением прежней базы. Старый родитель должен быть отброшен.
+        let rewritten_base = w
+            .git(&["commit-tree", &empty, "-m", "rewritten history"], "")?
+            .trim()
+            .to_owned();
+        assert_ne!(rewritten_base, base);
+        let mut rewritten: Job = serde_json::from_slice(&snapshot)?;
+        assert!(refresh(&mut rewritten, &rewritten_base)?);
+        assert_eq!(rewritten.base, rewritten_base);
+        assert!(rewritten.head.is_empty());
+        assert!(!rewritten.updated_base);
+        assert!(rewritten.tests.is_empty() && rewritten.workers.is_empty());
+        assert!(matches!(rewritten.stage, Plan | Develop | Check));
+        assert_eq!(rewritten.state, "running");
+        assert!(rewritten.merged.is_empty());
+        assert!(verify_candidate(&rewritten, &w).is_err());
+        let restored: Job = serde_json::from_slice(&serde_json::to_vec(&rewritten)?)?;
+        assert!(restored.head.is_empty() && !restored.updated_base);
+        assert_eq!(restored.base, rewritten_base);
+        fs::write(root.join("passed"), b"ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn setback_plans_only_when_can_hire() {
+        let mut job = sample_job();
         assert!(!job.setback());
         assert!(job.adaptation.parts.is_empty());
         assert!(job.setback());

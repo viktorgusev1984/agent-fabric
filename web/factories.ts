@@ -1,15 +1,15 @@
 import {badge,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {atFrame,column,phase,handoffRows,graph,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
+import {atFrame,column,phase,handoffRows,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
 import type {Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
-type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
+type Team={lead_model?:string;projects?:{id:string;repository:string;base:string}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
 type Index={target:{repository:string;base:string;paths:string[]}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
 const names:Record<string,string>={lead:'Руководитель',tester:'Тестировщик',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
-let job:Job|undefined,team:Team|undefined,creating=false,busy=false,epoch=0,expanded=false,diagramAnchor:ChildNode|null=null,lastFocus:HTMLElement|null=null,lastScrollY=0;
+let job:Job|undefined,team:Team|undefined,creating=false,busy=false,epoch=0;
 function node(tag:string,text:string,cls=''){
   const n=document.createElement(tag); n.textContent=text; n.className=cls; return n;
 }
@@ -22,7 +22,7 @@ async function request<T>(path:string,body?:object):Promise<T>{
 function item(id:string,title:string,note:string,current:boolean){
   const button=node('button','');button.append(node('span',title,'title'),node('small',note));
   button.setAttribute('aria-current',String(current));
-  button.onclick=()=>{creating=false;location.hash=id;void refresh()};
+  button.onclick=()=>navigate(id);
   return button;
 }
 function staffing(t:Team,j?:Job){
@@ -213,54 +213,38 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   const title=i===5&&!local?'GitHub':c.title;
   const sub=i===0?(j?.stage==='assess'?'Оценка улучшения':'План и критерии'):
     i===5?(local?'Ветка improvement':j?.pr?'PR #'+j.pr:'Pull request'):
-    c.files.length?c.files[0]+(c.files.length>1?' +'+(c.files.length-1):''):
-    c.invited?'Приглашён':'Работа с кодом';
+    c.invited?'Приглашён':'В команде';
   const status=c.state==='passed'?(i===0?'План готов':i===5&&j?label(j):'Готово'):c.status.replace(/^↶ /,'');
   button.replaceChildren(node('strong',title),node('span',sub,'sub'),node('small',status));
   if(i===1)button.prepend(signal);
-  if(c.invited){
-    button.setAttribute('aria-label',[title,'Приглашён',sub,status].join(' · '));
-  }
-  button.title=[title,c.invited?'Приглашён':'',...c.files,status].filter(Boolean).join(' · ');
+  button.title=[title,sub,status].join(' · ');
 }
-function draw(rows:Card[][],compact:boolean,j?:Job){
-  const root=el(compact?'compactFlow':'flow');
+function draw(rows:Card[][],j?:Job){
+  const tiers=el('flow').querySelectorAll<HTMLElement>('.tier');
   rows.forEach((row,i)=>{
-    const cls=compact?'cstage':'tier';
-    let group=root.querySelectorAll<HTMLElement>('.'+cls)[i];
-    if(!group){
-      group=node('div','',cls);
-
-      root.append(group);
-    }
+    const group=tiers[i];
     const existing=new Map([...group.querySelectorAll('button')].map(b=>[b.dataset.id,b]));
     for(const [k,c] of row.entries()){
       const id=i+'/'+c.key;
       const button=existing.get(id)??document.createElement('button');
       existing.delete(id);
       button.dataset.id=id;
-      button.className=(compact?'cexec ':'')+c.state;
-      button.setAttribute('aria-pressed',String(!compact&&selected===id));
-      const usage=compact?'':badge(j,c.key);
+      button.className=c.state;
+      button.setAttribute('aria-pressed',String(selected===id));
+      const usage=badge(j,c.key);
       const key=JSON.stringify([usage,c,i===5?j?.state:i===0?j?.stage:null]);
       if(button.dataset.view!==key){
         button.dataset.view=key;
-        if(compact){
-          button.replaceChildren(node('span',c.title));
-          if(c.invited)button.append(node('em','Приглашён'));
-          button.append(node('small',c.status));
-        }else {
-          contents(button,c,i,j);
-          if(usage){
-            (button.querySelector('small')??button).append(node('b',usage,'nodeUsage'));
-            button.setAttribute('aria-label',[c.title,c.status,usage].join(' · '));
-          }
+        button.removeAttribute('aria-label');
+        contents(button,c,i,j);
+        if(usage){
+          (button.querySelector('small')??button).append(node('b',usage,'nodeUsage'));
+          button.setAttribute('aria-label',[c.title,c.invited?'Приглашён':'',c.status,usage].filter(Boolean).join(' · '));
         }
       }
       button.onclick=()=>{
-        selected=compact||selected!==id?id:'';
-        if(compact)openFullscreen();
-        else paint();
+        selected=selected!==id?id:'';
+        paint();
         if(selected)el('detail').scrollIntoView({block:'nearest'});
       };
       const target=group.children[k];
@@ -285,7 +269,10 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   box.dataset.key=key;
   box.replaceChildren(node('strong',c.title+' · '+c.status));
   if(!['system','github','check'].includes(role)){
-    box.append(node('p',[t.model.client,t.model.model].filter(Boolean).join(' · ')));
+    const lead=j?j.lead_model:t.lead_model;
+    const strong=role==='lead'||role==='critic'||(role==='developer'&&j?.adaptation?.strong_parts?.includes(Number(c.key.split('#')[1]??1)));
+    if(mode==='replay'&&lead&&role==='developer')box.append(node('p','Модель исполнителя не записана в истории'));
+    else box.append(node('p',strong&&lead?lead:[t.model.client,t.model.model].filter(Boolean).join(' · ')));
     if(mode!=='replay'&&t.roles[role])box.append(node('p','Текущая роль · '+t.roles[role]));
   }
   if(c.files.length)box.append(node('p',c.files.join('\n')));
@@ -313,17 +300,8 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   }
   box.append(operations);
 }
-function compact(t:Team,j?:Job){
-  renderTask(j,t.id,true);
-  el('cTitle').textContent=t.title;
-  el('cState').textContent=j?label(j):'Готова к работе';
-  const source=el('cSourceJob') as HTMLAnchorElement;
-  source.hidden=!j?.improvement;
-  if(j?.improvement){source.href='#'+j.improvement.source;source.textContent='← Исходная задача'}
-  draw(graph(j?.role_keys?.length?j.role_keys:Object.keys(t.roles),j),true);
-}
 function paint(animate:boolean|Frame=false){
-  if(!team||!expanded)return;
+  if(!team||creating||el('diagram').hidden)return;
   const replay=mode==='replay',design=mode==='design';
   const t=team, source=replay?recording:design?undefined:job;
   const events=source?.timeline??[],index=replay?cursor:events.length-1;
@@ -341,11 +319,12 @@ function paint(animate:boolean|Frame=false){
   for(const id of ['design','current','replay'])btn(id).setAttribute('aria-pressed',String(id===mode));
   btn('current').disabled=!job;
   btn('replay').disabled=!job?.timeline?.length;
+  btn('replay').title=btn('replay').disabled?'Нет записанных событий':'Воспроизвести события задачи';
+  el('chatTitle').textContent=replay?'Чат задачи · текущие данные':'Чат задачи';
   btn('editDesign').hidden=!design;
   btn('editDesign').disabled=t.jobs.some(x=>!['merged','stopped'].includes(x.state));
   el('player').hidden=!replay;
-  el('title').textContent=t.title;
-  el('repo').textContent=[t.repository,t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
+  el('repo').textContent=[j?.target?.repository??t.repository,j?.target?.base??t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
   el('state').textContent=frame?.kind==='rework'?'На доработку':j?label(j):'Состав команды';
   el('jobRef').hidden=!j;
   el('jobRef').textContent=j?'#'+j.id.slice(0,6):'';
@@ -354,14 +333,14 @@ function paint(animate:boolean|Frame=false){
   el('taskDetails').hidden=design;
   el('mapTask').textContent=design?'Маршрут задачи':j?.messages[0]?.slice(0,100)??'Фоновая задача';
   staffing(t,j);
-  renderTask(j,t.id,false,replay);
+  renderTask(j,t.id,replay);
   const used=j?.history.some(e=>e.kind==='experience');
   el('applied').hidden=!used;
-  el('experience').hidden=replay;
+  el('learning').hidden=replay;
   el('briefs').parentElement!.hidden=replay;
   el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
   el('flow').classList.toggle('frozen',replay&&!timer);
-  draw(rows,false,j);
+  draw(rows,j);
   inspect(t,j,rows);
   const info=el('eventLine');
   info.className=frame?.kind??'';
@@ -386,7 +365,8 @@ function paint(animate:boolean|Frame=false){
     const failed=rows.flat().filter(c=>c.state==='failed').map(c=>c.title);
     const status=failed.length?'Ошибка · '+failed.join(', '):active.length?'В работе · '+active.join(', '):label(j);
     const description=note?.kind==='rework'?note.text.replace(/^На доработку[.]\s*/,''):note?.text;
-    info.append(node('p',description||status));
+    const noteText=description||status;
+    if(noteText!==title)info.append(node('p',noteText));
     if(replay&&events[0].kind!=='start')info.append(node('small','Показана только доступная часть истории.'));
     if(replay){
       seek.max=String(events.length-1);seek.value=String(index);
@@ -405,7 +385,7 @@ function paint(animate:boolean|Frame=false){
       btn('play').disabled=events.length<2;
       btn('play').textContent=timer?'Пауза':index===events.length-1?'Сначала':'Пуск';
     }
-  }else info.append(node('p','Сохранённых событий нет. Доступно текущее состояние.'));
+  }
   const canvas=el('flow').parentElement!;
   if(frame&&canvas.scrollWidth>canvas.clientWidth&&(!selected||animate)){
     const focus=frame.kind==='rework'?feedbackOrigin:frame.stage==='done'?(frame.state==='skipped'?0:5):column(frame.stage);
@@ -445,7 +425,7 @@ btn('next').onclick=()=>step(cursor+1);
 seek.oninput=()=>step(seek.valueAsNumber);
 select('speed').onchange=()=>{if(timer){pause();play()}};
 for(const id of ['design','current','replay'] as const)btn(id).onclick=()=>setMode(id);
-btn('editDesign').onclick=()=>{closeFullscreen();openEdit()};
+btn('editDesign').onclick=openEdit;
 function scale(value:number){
   zoom=Math.max(60,Math.min(180,value));
   el('flow').style.zoom=String(zoom/100);btn('fit').textContent=zoom+'%';
@@ -454,59 +434,45 @@ function scale(value:number){
 btn('zoomIn').onclick=()=>scale(zoom+10);
 btn('zoomOut').onclick=()=>scale(zoom-10);
 btn('fit').onclick=()=>scale(100);
-function overview(show:boolean){
-  const overview=el('overview');
-  overview.hidden=!show;el('expandedSlot').hidden=show;
-  btn('allTeams').setAttribute('aria-pressed',String(show));
-  el('mapTools').hidden=show;el('fullStats').hidden=show;
-  if(!show){paint();return}
-  pause();
-  overview.replaceChildren(...teams.map(t=>{
+function navigate(id:string){
+  creating=false;
+  btn('navigation').setAttribute('aria-expanded','false');
+  if(location.hash!=='#'+id)location.hash=id;
+  else void refresh();
+  showPanel('diagram');
+  if(el('workspace').getBoundingClientRect().top<0)el('workspace').scrollIntoView();
+}
+function showPanel(panel:'diagram'|'overview'|'statsPanel'){
+  if(timer)step(cursor);
+  if(panel!=='diagram')cancelMotion();
+  for(const name of ['diagram','overview','statsPanel'])el(name).hidden=name!==panel;
+  btn('allTeams').setAttribute('aria-pressed',String(panel==='overview'));
+  btn('statistics').setAttribute('aria-pressed',String(panel==='statsPanel'));
+  if(panel==='diagram')paint();
+  else if(panel==='overview')overview();
+  else showStatistics();
+}
+function overview(){
+  el('overview').replaceChildren(...teams.map(t=>{
     const button=document.createElement('button');
     const jobs=t.jobs;
     const count=(state:string)=>jobs.filter(j=>j.state===state).length;
     button.append(node('strong',t.title),node('small',t.repository),
       node('span','В работе '+count('running')+' · На паузе '+count('paused')+' · Слито '+count('merged')),
       node('small','Фоновые улучшения в работе · '+(t.improvements??[]).filter(j=>j.state==='running').length));
-    button.onclick=()=>{overview.hidden=true;el('expandedSlot').hidden=false;el('mapTools').hidden=false;
-      btn('allTeams').setAttribute('aria-pressed','false');
-      if(t.id===team?.id)paint();else location.hash=t.id};
+    button.onclick=()=>navigate(t.id);
     return button;
   }));
 }
-btn('allTeams').onclick=()=>overview(el('overview').hidden);
-function openFullscreen(){
-  if(expanded||!team)return;
-  expanded=true;
-  lastFocus=document.activeElement as HTMLElement|null;
-  lastScrollY=window.scrollY;
-  el('compact').hidden=true;
-  const diagram=el('diagram');
-  diagramAnchor=diagram.nextSibling;
-  el('expandedSlot').appendChild(diagram);
-  diagram.hidden=false;
-  (el('expanded') as HTMLDialogElement).showModal();
-  mode=job?'current':'design';
-  overview(false);
-  requestAnimationFrame(()=>connect());
-}
-function closeFullscreen(){
-  if(!expanded)return;
-  expanded=false;
-  pause();recording=undefined;selected='';
-  const diagram=el('diagram');
-  (el('expanded') as HTMLDialogElement).close();
-  diagram.hidden=true;
-  if(diagramAnchor&&diagramAnchor.parentNode)diagramAnchor.parentNode.insertBefore(diagram,diagramAnchor);
-  else (el('edit') as HTMLElement).after(diagram);
-  diagramAnchor=null;
-  el('compact').hidden=false;
-  if(lastFocus&&lastFocus.isConnected)lastFocus.focus({preventScroll:true});
-  window.scrollTo(0,lastScrollY);
-}
+btn('allTeams').onclick=()=>showPanel(el('overview').hidden?'overview':'diagram');
+btn('statistics').onclick=()=>showPanel(el('statsPanel').hidden?'statsPanel':'diagram');
+btn('closeStats').onclick=()=>{showPanel('diagram');btn('statistics').focus()};
+btn('navigation').onclick=()=>{
+  const button=btn('navigation');
+  button.setAttribute('aria-expanded',String(button.getAttribute('aria-expanded')!=='true'));
+};
 function conversation(t:Team,j?:Job){
   const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
-  el('categoryLabel').hidden=!newJob;
   el('candidate').hidden=!j?.patch;
   el('candidate').querySelector('pre')!.textContent=j?.patch??'';
   input('message').placeholder=newJob?'Опишите требования для новой задачи…':'Уточните требования к текущей задаче…';
@@ -523,9 +489,30 @@ function conversation(t:Team,j?:Job){
     return article;
   }));
   if(end)feed.scrollTop=feed.scrollHeight;
-  el('send').hidden=Boolean(j?.improvement||!newJob&&['publish','merge'].includes(j!.stage)||newJob&&t.jobs.some(x=>!['merged','stopped'].includes(x.state)));
-  el('submit').textContent=newJob?'Поставить задачу':'Уточнить';
-  el('consent').textContent=newJob?'Передать требования и нужные файлы модели, открыть PR и автоматически слить в '+t.repository+' · '+t.base:'Команда пересмотрит критерии с учётом сообщения.';
+  const open=t.jobs.filter(x=>!['merged','stopped'].includes(x.state));
+  const projects=t.projects?.filter(p=>!open.some(x=>x.project===p.id));
+  const picker=select('destination');
+  const scope=JSON.stringify([t.id,j?.id,newJob]);
+  const previous=picker.dataset.scope===scope?picker.value:'';
+  picker.dataset.scope=scope;
+  el('projectField').hidden=!projects?.length;
+  picker.replaceChildren(...(projects??[]).map(p=>new Option(p.id+' · '+p.repository+' · '+p.base,p.id)));
+  picker.required=Boolean(newJob&&projects?.length);
+  if(projects?.length&&(!newJob||projects.length>1))picker.prepend(new Option(newJob?'Выберите проект':'Уточнить текущую задачу','',true,true));
+  if(projects?.some(p=>p.id===previous))picker.value=previous;
+  picker.disabled=!projects?.length;
+  el('send').hidden=Boolean(j?.improvement||!newJob&&['publish','merge'].includes(j!.stage)&&!projects?.length||newJob&&(projects?!projects.length:open.length>0));
+  const choose=()=>{
+    const target=projects?.find(p=>p.id===picker.value);
+    const start=newJob||!!target;
+    el('categoryLabel').hidden=!start;
+    el('submit').textContent=start?'Поставить задачу':'Уточнить';
+    btn('submit').disabled=picker.required&&!target||!start&&['publish','merge'].includes(j!.stage);
+    el('consent').textContent=start?'Передать требования и нужные файлы '+(t.lead_model?'моделям '+t.model.model+' и '+t.lead_model:'модели')+', открыть PR и автоматически слить в '+(target??t).repository+' · '+(target??t).base:'Команда пересмотрит критерии с учётом сообщения.';
+  };
+  picker.onchange=choose;
+  choose();
+
 }
 const BASE=['lead','developer','tester','critic'];
 let editing=false;
@@ -589,7 +576,7 @@ async function saveEdit(){
   if(Object.keys(roles).length>10){err.textContent='В команде не может быть больше 10 ролей.';return}
   if(!BASE.every(k=>k in roles)){err.textContent='Обязательные роли lead, developer, tester, critic должны оставаться в команде.';return}
   busy=true;++epoch;
-  const buttons=document.querySelectorAll<HTMLButtonElement>('button');
+  const buttons=document.querySelectorAll<HTMLButtonElement>('button:enabled');
   buttons.forEach(b=>b.disabled=true);
   el('live').textContent='Сохраняю…';
   try{
@@ -601,17 +588,14 @@ async function saveEdit(){
 let linked:{team:string;id:string}|undefined;
 function showStatistics(){
   if(!team)return;
-  if(timer)step(cursor);else pause();
+  pause();
   const t=team;
   openStats(t,id=>{
     linked={team:t.id,id};
-    if(expanded)closeFullscreen();
-    creating=false;
-    history.replaceState(null,'','#'+id);
-    void refresh().then(()=>{if(job?.id===id)openFullscreen()});
+    navigate(id);
+    setMode('current');
   });
 }
-btn('statistics').onclick=btn('fullStats').onclick=showStatistics;
 el('diagram').addEventListener('click',e=>{
   if(timer&&e.target instanceof Element&&e.target.closest('#loop,[data-formula]'))step(cursor);
 });
@@ -623,7 +607,7 @@ async function refresh(){
     if(ticket!==epoch)return;
     const id=location.hash.slice(1);
     const t=data.teams.find(x=>x.id===id||(linked?.id===id&&x.id===linked.team)||x.improvements?.some(j=>j.id===id)||x.jobs.some(j=>j.id===id))??data.teams[0];
-    const pinned=expanded&&recording?.team===t?.id?recording?.id:undefined;
+    const pinned=recording?.team===t?.id?recording?.id:undefined;
     const historical=linked?.id===id&&linked.team===t?.id?{id,rev:-1,measurements:undefined}:undefined;
     const current=t?.jobs.find(j=>j.id===id)??t?.improvements?.find(j=>j.id===id)??historical??
       t?.jobs.find(j=>j.id===pinned)??t?.jobs[0];
@@ -641,13 +625,13 @@ async function refresh(){
     const overviewChanged=!el('overview').hidden&&JSON.stringify(teams)!==JSON.stringify(data.teams);
     teams=data.teams;
     const setup=creating||!t;
-    if(setup&&expanded)closeFullscreen();
+    const entering=el('workspace').hidden;
+    if(setup){pause();recording=undefined;mode='current'}
     if(setup||editing&&team?.id!==t.id)closeEdit();
     el('teams').replaceChildren(...data.teams.map(x=>item(x.id,x.title,x.jobs.length?label(x.jobs[0]):x.repository,!setup&&x.id===t.id)));
     if(!data.teams.length)el('teams').textContent='Пока нет фабрик';
     el('jobsCard').hidden=el('conversation').hidden=setup;
-    el('compact').hidden=setup||expanded;
-    el('diagram').hidden=setup||!expanded;
+    el('workspace').hidden=setup;
     el('backgroundCard').hidden=setup||!t?.improvements?.length;
     el('background').replaceChildren(...(t?.improvements??[]).map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
     el('create').hidden=!setup;
@@ -655,20 +639,21 @@ async function refresh(){
     (el('build') as HTMLButtonElement).disabled=!data.target||busy;
     if(!setup){
       if(team?.id!==t.id||job?.id!==j?.id)input('message').value='';
-      el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
+      el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,(x.project?x.project+' · ':'')+label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
-      const changed=job?.id!==j?.id||team?.id!==t.id;
-      const update=job!==j||changed||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
+      const changed=entering||job?.id!==j?.id||team?.id!==t.id;
+      const update=job!==j||changed||JSON.stringify(team?.projects)!==JSON.stringify(t.projects)||JSON.stringify(team?.jobs)!==JSON.stringify(t.jobs)||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
       const experience=JSON.stringify(team?.experience)!==JSON.stringify(t.experience);
       const last=job?.timeline?.at(-1)?.seq;
-      if(update){compact(t,j);conversation(t,j)}
+      if(update){el('title').textContent=t.title;conversation(t,j)}
       team=t;job=j;
-      if(expanded){
-        if(changed)setMode(j?'current':'design');
-        else if(mode!=='replay'&&(update||experience)){
-          paint(mode==='current'&&liveHandoff(j?.timeline??[],last));
-        }
-        if(overviewChanged)overview(true);
+      if(changed){
+        el('taskMetrics').removeAttribute('open');
+        setMode(j?'current':'design');
+        if(el('diagram').hidden)showPanel('diagram');
+      }else if(overviewChanged)overview();
+      else if(mode!=='replay'&&(update||experience)){
+        paint(mode==='current'&&liveHandoff(j?.timeline??[],last));
       }
     }
     el('live').textContent='Обновлено '+new Date().toLocaleTimeString('ru');
@@ -678,7 +663,7 @@ async function send(action:string,body:object){
   if(busy)return;
   busy=true;++epoch;
   el('error').textContent='';
-  const buttons=document.querySelectorAll<HTMLButtonElement>('button');
+  const buttons=document.querySelectorAll<HTMLButtonElement>('button:enabled');
   buttons.forEach(b=>b.disabled=true);
   el('live').textContent=action==='create'?'Собираю команду…':'Отправляю…';
   try{
@@ -699,14 +684,12 @@ el('edit').onsubmit=e=>{e.preventDefault();void saveEdit()};
 el('send').onsubmit=e=>{
   e.preventDefault();
   const message=input('message').value;
-  if(!job||['merged','stopped'].includes(job.state))void send('start',{team:team!.id,message,category:select('category').value});
+  const project=select('destination').value||undefined;
+  if(project||!job||['merged','stopped'].includes(job.state))void send('start',{team:team!.id,message,project,category:select("category").value});
   else void send('message',{job:job.id,rev:job.rev,message});
 };
 for(const name of ['stop','resume'])el(name).onclick=()=>job&&void send(name,{job:job.id,rev:job.rev});
 el('clone').onclick=()=>team&&void send('clone',{team:team.id});
-el('expand').onclick=()=>openFullscreen();
-el('collapse').onclick=()=>closeFullscreen();
-el('expanded').addEventListener('cancel',e=>{e.preventDefault();closeFullscreen()});
 async function init(){
   const [profiles,agents]=await Promise.all([
     request<{default:string;clients:{client:string;model:string}[]}>('agents/clients'),

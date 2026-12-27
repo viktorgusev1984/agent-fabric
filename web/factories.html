@@ -10,52 +10,51 @@
   <link rel="stylesheet" href="/analytics.css">
   <style>
     .wrap {width: calc(100% - 2 * clamp(12px, 2vw, 40px)); max-width: none}
-    main.wrap {padding:30px 0 64px}
-    .layout {display:grid;grid-template-columns:255px minmax(0,1fr);gap:22px;align-items:start;margin-top:24px}
-    aside,.stack,form {display:grid;gap:14px;min-width:0}
-    .card {padding:22px;min-width:0;overflow-wrap:anywhere}
-    .items {display:grid;gap:7px;min-width:0;margin-top:10px}
-    .items button {display:block;text-align:left;overflow-wrap:anywhere}
+    main.wrap {padding:18px 0 48px}
+    .layout {display:grid;grid-template-columns:clamp(224px,19vw,300px) minmax(0,1fr);gap:16px;align-items:start;margin-top:16px}
+    aside,.stack,form {display:grid;grid-template-columns:minmax(0,1fr);gap:14px;min-width:0}
+    .card {padding:16px;min-width:0;overflow-wrap:anywhere}
+    .items {display:grid;grid-template-columns:minmax(0,1fr);gap:7px;min-width:0;margin-top:10px}
+    .items button {display:block;width:100%;text-align:left;overflow-wrap:anywhere}
     .items small {display:block;margin-top:5px}
     .items .title {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
     [aria-current=true] {border-color:var(--blue);background:#eff3ff}
     label {display:grid;gap:6px;min-width:0}
     textarea {border:1px solid #cfd7e5;border-radius:10px;padding:13px;font:inherit;width:100%;resize:vertical;color:inherit}
     .canvas {overflow:auto}
-    dialog#expanded {
-      --pad:clamp(20px,3.35vw,64px);--ink:#152442;--muted:#556783;--blue:#3155e6;
-      --amber:#b6530c;--green:#087d65;
-      width:100vw;max-width:none;height:100dvh;max-height:none;margin:0;padding:0;
-      border:0;border-radius:0;color:var(--ink);background:white;
-      font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif
+    #workspace {
+      --pad:clamp(14px,1.5vw,26px);--ink:#152442;--muted:#556783;--blue:#3155e6;
+      --amber:#b6530c;--green:#087d65;padding:0;color:var(--ink)
     }
-    #expanded[open] {display:flex;flex-direction:column}
-    .map-head,.task-heading,.map-options,.transport,#mapTools,.scale {display:flex;align-items:center}
-    .map-head {padding:18px var(--pad) 10px;gap:22px}
-    .map-head .wordmark {display:flex;align-items:center;gap:10px;font-size:clamp(18px,1.8vw,28px);font-weight:730;letter-spacing:-.03em}
-    #title {flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-left:2px solid #d5dff2;padding-left:22px;color:var(--muted);font-size:clamp(15px,1.4vw,21px)}
-    #expanded button,#expanded select {transition:none;box-shadow:none}
+    #navigation {display:none}
+    .map-head,.mode-bar,.task-heading,.map-options,.transport,#mapTools,.scale {display:flex;align-items:center}
+    .map-head,.mode-bar {padding:12px var(--pad);gap:8px;flex-wrap:wrap}
+    .map-head {border-bottom:1px solid var(--line)}
+    .map-head button {padding:6px 10px;min-height:32px}
+    #title {flex:1;min-width:min(100%,180px);font-size:18px}
+    #workspace button,#workspace select {transition:none;box-shadow:none}
     #mapTools,.scale,.transport {gap:4px}
-    #mapTools button,#allTeams,#collapse,.scale button,.transport button,.transport select {
-      color:var(--muted);font-size:14px;font-weight:600;min-height:34px;padding:5px 10px;border-color:transparent
+    #mapTools {padding:3px;background:#f0f3f9;border-radius:10px}
+    #mapTools button,.scale button,.transport button,.transport select {
+      color:var(--muted);font-size:13px;font-weight:600;min-height:30px;padding:4px 10px;border-color:transparent
     }
-    #mapTools button[aria-pressed=true],#allTeams[aria-pressed=true] {background:#edf1ff;color:var(--blue)}
-    #mapTools button[aria-pressed=true]::before {content:'';width:8px;height:8px;border-radius:50%;background:currentColor}
-    #expanded button:disabled {cursor:default}
-    #collapse {font-size:26px;line-height:1}
-    #overview {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:14px;padding:var(--pad);overflow:auto}
+    #mapTools button {background:transparent}
+    #mapTools button[aria-pressed=true] {background:white;color:var(--blue);box-shadow:0 1px 3px #15244224}
+    .map-head button[aria-pressed=true] {background:#edf1ff;color:var(--blue)}
+    #workspace button:disabled {cursor:default}
+    #overview {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:14px;padding:var(--pad)}
     #overview button {display:grid;text-align:left;justify-content:stretch;overflow-wrap:anywhere;padding:16px}
-    #expandedSlot {flex:1;min-height:0;overflow:auto}
-    #expandedSlot > .card {padding:0;border:0;border-radius:0;box-shadow:none}
-    .task-heading {gap:22px;padding:24px var(--pad);line-height:1.2}
-    #mapTask {flex:1;font-size:clamp(23px,2.52vw,40px);font-weight:710;letter-spacing:-.028em;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-    #jobRef {font:700 clamp(18px,1.85vw,30px) monospace;color:var(--blue)}
-    .attempt {text-align:right;color:var(--muted);font-size:clamp(14px,1.15vw,18px)}
-    .attempt strong {display:block;color:var(--ink);font-size:clamp(17px,1.52vw,23px);margin-bottom:5px}
+    .task-heading {gap:12px;padding:0 var(--pad) 14px;line-height:1.2}
+    #mapTask {flex:1;min-width:0;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #jobRef {font:600 14px monospace;color:var(--blue)}
+    .attempt {margin-left:auto;color:var(--muted);font-size:13px}
+    .attempt strong {color:var(--ink);margin-right:10px}
+    #taskMetrics {border-top:1px solid var(--line)}
+    #taskMetrics summary {padding:12px var(--pad);font-weight:600}
     .task-map {
       position:relative;display:grid;grid-template-columns:1.18fr 1.37fr 1.33fr 1fr;
-      align-items:center;gap:clamp(48px,6.65vw,130px);min-width:910px;
-      min-height:clamp(370px,54dvh,680px);padding:86px var(--pad) 96px;
+      align-items:center;gap:clamp(30px,3vw,74px);min-width:760px;
+      min-height:320px;padding:62px var(--pad) 76px;
       border-block:1px solid #d5dff2;background:radial-gradient(#c9d8f6 1px,transparent 1.2px) 0 0/24px 24px,#f6f9fe;
       font-size:clamp(14px,1.19vw,20px)
     }
@@ -72,10 +71,10 @@
       align-content:center;gap:.45em;padding:1.15em;border:1.5px solid #c5d3eb;border-radius:15px;
       font-size:1em;line-height:1.25;color:var(--ink);background:white;overflow-wrap:anywhere
     }
-    #expanded .tier button,.check-panel {box-shadow:0 5px 0 #2339710b}
-    #expanded .tier button:hover {border-color:var(--blue)}
+    #workspace .tier button,.check-panel {box-shadow:0 5px 0 #2339710b}
+    #workspace .tier button:hover {border-color:var(--blue)}
     .tier button[aria-pressed=true] {outline:2px solid var(--blue);outline-offset:3px}
-    .tier strong,.check-panel > strong {font-size:1.29em;letter-spacing:-.02em}
+    .tier strong,.check-panel > strong {font-size:1.12em;letter-spacing:-.02em}
     .tier .sub {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-weight:400}
     .developers .sub,.phase:last-of-type .sub {font: .97em monospace}
     .tier small {display:flex;align-items:center;gap:.55em;font-size:.96em;font-weight:650;line-height:1.3;margin-top:.85em;color:var(--muted)}
@@ -85,9 +84,9 @@
     .tier .passed {border-color:#85c3b4}
     .tier .passed small {color:var(--green)}
     .tier .hold small,.tier .returned small {color:var(--amber)}
-    .tier .failed small,.cexec.failed small {color:var(--danger)}
+    .tier .failed small {color:var(--danger)}
     .developers button {grid-template-columns:auto minmax(0,1fr);column-gap:.8em;row-gap:.3em;padding:.95em}
-    .developers strong {font-size:1.16em}
+    .developers strong {font-size:1em}
     .developers small {grid-column:1/-1;margin:.6em 0 0 .35em}
     .signal {position:relative;display:grid;place-items:center;grid-row:1/3;align-self:center;border-radius:50%;width:2.9em;height:2.9em;background:#edf2fa;color:#a1b4d2}
     .signal::after {content:'';width:.38em;height:.38em;background:currentColor;border-radius:50%}
@@ -103,31 +102,28 @@
     :is(.failed,.hold,.returned) .signal::after {content:'!';font-weight:bold;background:none;width:auto;height:auto}
     .check-panel {gap:0;padding:1.05em}
     .check-panel > strong {padding-bottom:.58em;border-bottom:1px solid #dce5f3;margin-bottom:.5em}
-    #expanded .check-panel button {display:flex;justify-content:flex-start;gap:.72em;background:none;padding:.58em .16em;border:0;border-radius:6px;box-shadow:none;font-weight:450;color:var(--muted)}
-    #expanded .check-panel button:is(:hover,[aria-pressed=true]) {background:#eef2ff;color:var(--blue)}
-    #expanded .check-panel button:is(.passed,.active,.failed,.returned) {color:var(--ink)}
+    #workspace .check-panel button {display:flex;justify-content:flex-start;gap:.72em;background:none;padding:.58em .16em;border:0;border-radius:6px;box-shadow:none;font-weight:450;color:var(--muted)}
+    #workspace .check-panel button:is(:hover,[aria-pressed=true]) {background:#eef2ff;color:var(--blue)}
+    #workspace .check-panel button:is(.passed,.active,.failed,.returned) {color:var(--ink)}
     .check-panel .signal {flex:none;width:1.45em;height:1.45em}
     .check-panel:has(.active) {border:2px solid var(--blue)}
     .check-panel:has(.failed) {border:2px solid var(--danger)}
     .check-panel:has(.returned) {border:2px solid var(--amber);background:#fff9f1}
     .check-panel:has(button):not(:has(button:not(.passed))) {border-color:#85c3b4}
-    .phase:not(:has(.developers)) .tier .active small::before,
-    .cexec.active small::before {content:'';display:inline-block;width:10px;height:10px;margin-right:5px;border:2px solid #cad6ff;border-top-color:var(--blue);border-radius:50%}
+    .phase:not(:has(.developers)) .tier .active small::before {content:'';display:inline-block;width:10px;height:10px;margin-right:5px;border:2px solid #cad6ff;border-top-color:var(--blue);border-radius:50%}
     @keyframes orbit {to{transform:rotate(360deg)}}
     @keyframes wake {from{opacity:.15;scale:.75}}
-    @keyframes send {from{translate:-3px;opacity:.5}to{translate:3px;opacity:1}}
     @keyframes current {to{stroke-dashoffset:-32}}
     @media(prefers-reduced-motion:no-preference){
-      .task-map:not(.frozen) .active .signal::before,.task-map:not(.frozen) .active small::before,.cexec.active small::before {animation:orbit 1.2s linear infinite}
+      .task-map:not(.frozen) .active .signal::before,.task-map:not(.frozen) .active small::before {animation:orbit 1.2s linear infinite}
       .task-map:not(.frozen) .developers .active .signal::after {animation:orbit 3s linear infinite reverse}
-      .cstage + .cstage:has(.active)::before {color:var(--blue);animation:send .9s ease-in-out infinite alternate}
       .task-map:not(.frozen) .passed .signal {animation:wake .28s ease-out}
       .task-map:not(.frozen) .stream {stroke-dasharray:6 26;animation:current 1.15s linear infinite}
     }
     #loop {position:absolute;bottom:57px;left:25%;right:25%;text-align:center;color:var(--muted);font-size:.98em;font-weight:600}
     #loop.used {color:var(--amber)}
-    #story {padding:clamp(16px,2.4vh,30px) var(--pad) 15px}
-    #eventLine {overflow-wrap:anywhere;font-size:clamp(16px,1.38vw,22px)}
+    #story {padding:12px var(--pad)}
+    #eventLine {overflow-wrap:anywhere;font-size:14px}
     #eventLine strong {color:var(--blue)}
     #eventLine.rework strong {color:var(--amber)}
     #eventLine.experience strong,#learned,#applied {color:#6440ad}
@@ -150,14 +146,14 @@
     .transport #play {background:#edf1ff;color:var(--blue);min-width:88px}
     .map-options {justify-content:flex-end;gap:20px;min-height:34px;color:var(--muted)}
     #story::after {content:'';display:block;clear:both}
-    .full-side {display:flex;gap:18px 30px;flex-wrap:wrap;align-items:baseline;padding:18px var(--pad);border-top:1px solid var(--line)}
+    .full-side {display:flex;gap:10px 20px;flex-wrap:wrap;align-items:baseline;padding:12px var(--pad);border-top:1px solid var(--line)}
     .full-side > * {min-width:0;overflow-wrap:anywhere}
-    .full-side details[open],#experience,#detail {flex-basis:100%}
-    #repo {margin-left:auto}
+    .full-side details[open] {flex-basis:100%}
+    #repo {margin-left:auto;font-size:12px}
     #progress {color:var(--muted);font-size:14px}
     #learned {font-weight:650}
     #taskName {font-size:15px;white-space:pre-line;line-height:1.5;margin:6px 0 0}
-    #detail {background:#eff3ff;border-radius:10px;padding:14px}
+    #detail {margin:0 var(--pad) 14px;background:#eff3ff;border-radius:10px;padding:14px}
     #detail p,#appointments p {margin-top:5px;white-space:pre-line}
     #operations {margin-top:12px}
     #operations details {padding:8px 0;border-top:1px solid #d5dff2}
@@ -181,42 +177,29 @@
     #briefs p {margin-top:8px}
     details summary {cursor:pointer;color:var(--blue)}
     @media(max-width:760px){.layout{grid-template-columns:minmax(0,1fr)}.card{padding:14px}.mast .wrap{gap:12px}.items{max-height:180px;overflow:auto}}
-    #compact .canvas{overflow-x:auto}
-    .compact-map{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px;min-width:740px;align-items:center;padding:8px 4px}
-    .cstage{position:relative;display:grid;gap:6px;align-content:start;min-width:0;background:none;border:0;box-shadow:none;padding:0;cursor:pointer}
-    .cstage + .cstage::before{content:'→';position:absolute;left:-7px;top:50%;transform:translate(-50%,-50%);color:#8da1c1;font-size:14px;line-height:1}
-    .cexec{display:grid;justify-items:center;gap:2px;min-width:0;width:100%;font:inherit;font-size:12px;color:var(--ink);text-align:center;background:#fff;border:1px solid var(--line);border-radius:10px;padding:6px 8px;cursor:pointer;box-shadow:0 2px 4px #16254a09;min-height:24px;font-weight:600}
-    .cexec:hover{color:var(--blue);border-color:var(--blue)}
-    .cexec span{max-width:100%;overflow-wrap:anywhere;text-wrap:balance}
-    .cexec em{font-weight:600;font-style:normal;font-size:10px;color:#6641be;background:#f1ebff;border-radius:4px;padding:1px 5px;justify-self:center}
-    .cexec small{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;justify-self:center;text-align:center}
-    .cexec.passed{border-color:#9dd6c5}
-    .cexec.passed small{color:#067354}
-    .cexec.active{border-color:var(--blue);box-shadow:0 0 0 3px #3857dc17}
-    .cexec.active small{color:var(--blue)}
-    .cexec.hold{background:#fff7e5;border-color:#deb255}
-    #compact .row + .row{margin-top:10px}
-    @media(max-width:950px){
-      .map-head {gap:8px}
-      #title {font-size:14px;padding-left:10px}
-      #progress {display:none}
+    @media(max-width:1100px){
+      .layout {grid-template-columns:minmax(0,1fr);gap:10px}
+      #navigation {display:flex;justify-content:space-between}
+      #navigation::after {content:'▾'}
+      #navigation[aria-expanded=true]::after {content:'▴'}
+      #navigation[aria-expanded=false] + aside {display:none}
+      .items {max-height:200px;overflow:auto}
     }
     @media(max-width:760px){
-      dialog#expanded {--pad:16px}
-      .map-head {flex-wrap:wrap;padding:10px var(--pad) 4px;gap:4px}
-      .wordmark svg {width:26px}
-      #title {display:none}
-      #mapTools {order:1;width:100%;justify-content:center}
-      #allTeams {margin-left:auto}
-      #collapse {padding:2px 6px}
-      .task-heading {display:grid;grid-template-columns:1fr auto;gap:6px;padding:8px var(--pad) 14px}
-      #mapTask {grid-column:1/-1;grid-row:2;font-size:21px}
-      #jobRef,.attempt,.attempt strong {font-size:13px}
-      .attempt strong {display:inline;margin-right:8px}
-      .task-map {min-width:320px;grid-template-columns:minmax(0,1fr);padding:16px 30px 16px 26px;gap:24px;font-size:13px}
+      .map-head {gap:5px}
+      #title {flex-basis:100%}
+      .map-head button {padding:4px 7px;font-size:12px}
+      .mode-bar {gap:8px}
+      #mapTools {flex:1 0 100%;min-width:0}
+      #mapTools button {padding:4px 5px;flex:auto;white-space:nowrap}
+      .task-heading {gap:8px}
+      #mapTask {font-size:14px}
+      .attempt {font-size:12px}
+      .task-map {min-width:min(100%,320px);grid-template-columns:minmax(0,1fr);padding:16px 30px 16px 26px;gap:24px;font-size:13px}
       .phase {grid-template-columns:23px minmax(0,1fr);align-items:center;gap:4px}
       .phase > h3 {position:static;font-size:11px;writing-mode:vertical-rl;transform:rotate(180deg);text-align:center;letter-spacing:0}
       .developers {grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:7px}
+      .task-map:has(.developers button:nth-child(2)) {min-width:352px}
       .task-map:has(.developers button:nth-child(3)) {min-width:505px}
       .task-map:has(.developers button:nth-child(4)) {min-width:650px}
       .tier button {padding:9px 10px;gap:3px;border-radius:11px}
@@ -230,7 +213,7 @@
       .developers small {margin-top:3px}
       .check-panel {padding:8px 12px;border-radius:11px}
       .check-panel > strong {padding-bottom:5px;margin-bottom:3px}
-      #expanded .check-panel button {padding:4px 0;min-height:28px}
+      #workspace .check-panel button {padding:4px 0;min-height:28px}
       #loop {writing-mode:vertical-rl;left:auto;right:13px;bottom:auto;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       #story {padding:12px var(--pad)}
       #eventLine {font-size:14px}
@@ -255,7 +238,8 @@
   <div class="row"><h1 class="fill">Фабрики разработки</h1><button id="new" class="primary">Создать фабрику</button></div>
   <p id="error" role="alert"></p>
   <div class="layout">
-    <aside><div class="card"><h2>Фабрики</h2><div class="items" id="teams"></div></div>
+    <button id="navigation" aria-controls="sidebar" aria-expanded="false">Фабрики и задачи</button>
+    <aside id="sidebar"><div class="card"><h2>Фабрики</h2><div class="items" id="teams"></div></div>
       <div id="jobsCard" class="card"><h2>Задачи</h2><div class="items" id="jobs"></div></div><div class="card" id="backgroundCard" hidden><h2>Улучшения в фоне</h2><div class="items" id="background"></div></div></aside>
     <div class="stack">
       <form class="card" id="create" hidden>
@@ -274,83 +258,122 @@
         <p id="editError" role="alert"></p>
         <div class="row"><button class="primary" id="save">Сохранить</button><button type="button" id="cancel">Отмена</button></div>
       </form>
-      <section id="diagram" class="card" hidden>
-        <div class="task-heading">
-          <span id="jobRef"></span><h2 id="mapTask"></h2>
-          <div class="attempt"><strong id="iteration"></strong><span id="state" role="status"></span></div>
+      <section id="workspace" class="card" hidden>
+        <div class="map-head">
+          <h2 id="title"></h2>
+          <button id="editBtn" aria-label="Редактировать фабрику">Изменить</button>
+          <button id="clone" aria-label="Клонировать фабрику">Клонировать</button>
+          <button id="statistics" aria-pressed="false" aria-controls="statsPanel">Статистика фабрики</button>
+          <button id="allTeams" aria-pressed="false" aria-controls="overview">Все фабрики</button>
         </div>
-        <div class="analytics" id="taskSummary" hidden></div>
-        <div class="full">
-          <div class="full-flow">
-            <div class="canvas" tabindex="0" aria-label="Прокрутка схемы">
-              <div id="flow" class="task-map" aria-label="Схема задачи">
-                <svg aria-hidden="true"></svg>
-                <div class="phase"><h3>01　План</h3><div class="tier"></div></div>
-                <div class="phase"><h3>02　Разработка</h3><div class="tier developers"></div></div>
-                <div class="phase"><h3>03　Приёмка</h3>
-                  <div class="check-panel">
-                    <strong>Проверки</strong>
-                    <div class="tier"></div><div class="tier"></div><div class="tier"></div>
+        <div id="overview" hidden></div>
+        <section hidden id="statsPanel" class="analytics" aria-label="Статистика фабрики">
+          <div class="statsHead row">
+            <strong>Agent Fabric</strong><span id="statsName" class="fill"></span>
+            <button id="reloadStats" aria-label="Обновить статистику">↻ Обновить</button>
+            <button data-formula>ƒx Формула</button>
+            <button id="closeStats">К схеме</button>
+          </div>
+        <div id="factory">
+        <div class="between top"><div><h2>Статистика фабрики</h2><div id="range" class="meta"></div></div>
+        <div class="row filters">
+        <select id="basis" aria-label="Основа выборки"><option value="closed">Завершённые задачи</option><option value="activity">По дате операции</option></select>
+        <select id="kind" aria-label="Тип задачи"><option value="all">Основные задачи</option><option value="both">Включая улучшения</option><option value="feature">Новые функции</option><option value="fix">Исправления</option><option value="test">Тесты</option><option value="docs">Документация</option><option value="general">Без категории</option><option value="improvement">Улучшения в фоне</option></select>
+        <select id="period" aria-label="Период"><option value="0">За всё время</option><option value="90">90 дней</option><option value="30">30 дней</option><option value="7">7 дней</option></select></div></div>
+        <p id="statsNotice" role="status"></p>
+        <div id="dashboard"><div id="factorySummary"></div>
+        <div class="pair">
+        <div class="panel trend"><div class="between"><h2 id="chartTitle">Токены по неделям</h2><select id="measure" aria-label="График"><option value="avg">На задачу</option><option value="total">Суммарно</option><option value="cum">Накопительно</option><option value="run">Проверки и CPU</option><option value="price">По формуле</option><option value="speed">Время P50 / P90</option><option value="quality">Качество</option></select></div><div id="chartLegend"></div>
+        <div id="plot"></div><div id="trendFoot" class="sm"></div></div>
+        <div class="panel compare"><div class="between"><h2>Что изменилось</h2><span class="sm" id="cmpWeeks"></span></div><div id="cmp"></div></div>
+        </div>
+        <div class="panel"><div class="between"><h2>Итог по фабрике</h2><span class="sm" id="factoryDate"></span></div><div id="factoryDetail"></div></div>
+        <div class="panel"><div class="between"><h2 id="taskTitle">Задачи</h2><select id="sort" aria-label="Сортировка"><option value="date">Сначала новые</option><option value="time">Самые долгие</option><option value="tokens">Больше токенов</option><option value="rework">Больше доработок</option></select></div><div id="statsTasks"></div></div>
+        </div></div>
+        </section>
+        <section id="diagram" aria-label="Схема задачи">
+          <div class="mode-bar">
+            <div id="mapTools" role="group" aria-label="Режим схемы">
+              <button id="design">Устройство</button>
+              <button id="current">Сейчас</button>
+              <button id="replay">История</button>
+            </div>
+            <a class="link" id="sourceJob" hidden></a>
+            <div class="attempt"><strong id="iteration"></strong><span id="state" role="status"></span></div>
+          </div>
+          <div class="task-heading">
+            <span id="jobRef"></span><h2 id="mapTask"></h2>
+          </div>
+          <div class="full">
+            <div class="full-flow">
+              <div class="canvas" tabindex="0" aria-label="Прокрутка схемы">
+                <div id="flow" class="task-map" aria-label="Схема задачи">
+                  <svg aria-hidden="true"></svg>
+                  <div class="phase"><h3>01　План</h3><div class="tier"></div></div>
+                  <div class="phase"><h3>02　Разработка</h3><div class="tier developers"></div></div>
+                  <div class="phase"><h3>03　Приёмка</h3>
+                    <div class="check-panel">
+                      <strong>Проверки</strong>
+                      <div class="tier"></div><div class="tier"></div><div class="tier"></div>
+                    </div>
+                  </div>
+                  <div class="phase"><h3>04　Результат</h3><div class="tier"></div></div>
+                  <button id="loop" type="button" disabled></button>
+                </div>
+              </div>
+              <div id="story">
+                <output id="counter" for="seek"></output>
+                <div id="eventLine" role="status"></div>
+                <div id="player" hidden>
+                  <div class="track">
+                    <div id="ticks" aria-hidden="true"></div>
+                    <input id="seek" type="range" min="0" value="0" aria-label="Событие">
+                  </div>
+                  <div class="transport">
+                    <button id="back" aria-label="Предыдущее событие">←</button>
+                    <button id="play">Пуск</button>
+                    <button id="next" aria-label="Следующее событие">→</button>
+                    <select id="speed" aria-label="Скорость воспроизведения">
+                      <option value="0.5">0,5×</option><option value="1" selected>1×</option>
+                      <option value="2">2×</option><option value="4">4×</option>
+                    </select>
                   </div>
                 </div>
-                <div class="phase"><h3>04　Результат</h3><div class="tier"></div></div>
-                <button id="loop" type="button" disabled></button>
+                <div class="map-options">
+                  <button id="editDesign" hidden>Изменить роли</button>
+                  <span id="applied" hidden>↗ Применён опыт команды</span>
+                  <span id="progress"></span>
+                  <div class="scale">
+                    <button id="zoomOut" aria-label="Уменьшить">−</button>
+                    <button id="fit" aria-label="Сбросить масштаб">100%</button>
+                    <button id="zoomIn" aria-label="Увеличить">+</button>
+                  </div>
+                </div>
               </div>
+              <div id="detail" hidden></div>
+              <details id="taskMetrics" hidden>
+                <summary>Статистика задачи</summary>
+                <div class="analytics" id="taskSummary"></div>
+                <div class="analytics" id="taskBreakdown"></div>
+              </details>
             </div>
-            <div id="story">
-              <output id="counter" for="seek"></output>
-              <div id="eventLine" role="status"></div>
-              <div id="player" hidden>
-                <div class="track">
-                  <div id="ticks" aria-hidden="true"></div>
-                  <input id="seek" type="range" min="0" value="0" aria-label="Событие">
-                </div>
-                <div class="transport">
-                  <button id="back" aria-label="Предыдущее событие">←</button>
-                  <button id="play">Пуск</button>
-                  <button id="next" aria-label="Следующее событие">→</button>
-                  <select id="speed" aria-label="Скорость воспроизведения">
-                    <option value="0.5">0,5×</option><option value="1" selected>1×</option>
-                    <option value="2">2×</option><option value="4">4×</option>
-                  </select>
-                </div>
-              </div>
-              <div class="map-options">
-                <button id="editDesign" hidden>Изменить роли</button>
-                <span id="applied" hidden>↗ Применён опыт команды</span>
-                <span id="progress"></span>
-                <div class="scale">
-                  <button id="zoomOut" aria-label="Уменьшить">−</button>
-                  <button id="fit" aria-label="Сбросить масштаб">100%</button>
-                  <button id="zoomIn" aria-label="Увеличить">+</button>
-                </div>
-              </div>
+            <div class="full-side">
+              <details id="taskDetails"><summary>Задание</summary><h3 id="taskName"></h3></details>
+              <details id="appointments"><summary>История назначений</summary><div id="hires"></div></details>
+              <details><summary>Обязанности специалистов</summary><div id="briefs"></div></details>
+              <p id="repo"></p>
+              <details id="learning"><summary>Опыт команды</summary><div id="experience"></div></details>
             </div>
-            <div class="analytics" id="taskBreakdown" hidden></div>
           </div>
-          <div class="full-side">
-            <div id="detail" hidden></div>
-            <details id="taskDetails"><summary>Задание</summary><h3 id="taskName"></h3></details>
-            <details id="appointments"><summary>История назначений</summary><div id="hires"></div></details>
-            <details><summary>Обязанности специалистов</summary><div id="briefs"></div></details>
-            <a class="link" id="sourceJob" hidden></a>
-            <p id="repo"></p>
-            <div id="experience"></div>
-          </div>
-        </div>
-      </section>
-      <section id="compact" class="card" hidden>
-        <div class="row"><h2 class="fill" id="cTitle"></h2><strong id="cState" role="status" aria-live="polite"></strong></div>
-        <div class="row"><a class="link" id="cSourceJob" hidden></a><div class="fill"></div><button id="editBtn" aria-label="Редактировать фабрику">Изменить</button><button id="clone" aria-label="Клонировать фабрику">Клонировать</button><button id="statistics">Статистика фабрики</button><button id="expand" class="primary">На весь экран</button></div>
-        <div class="canvas"><div id="compactFlow" class="compact-map" aria-label="Схема задачи"></div></div>
+        </section>
       </section>
       <section class="card stack" id="conversation" hidden>
-        <div class="row"><h2 class="fill">Задача</h2><a id="pr" class="link" target="_blank" rel="noopener noreferrer"></a><button id="stop" class="danger">Остановить</button><button id="resume">Продолжить</button></div>
+        <div class="row"><h2 class="fill" id="chatTitle">Чат задачи</h2><a id="pr" class="link" target="_blank" rel="noopener noreferrer"></a><button id="stop" class="danger">Остановить</button><button id="resume">Продолжить</button></div>
         <details id="candidate" hidden><summary>Посмотреть проверенные изменения</summary><pre style="overflow:auto;max-height:450px"></pre></details>
-        <div class="analytics" id="compactStats"></div>
         <div id="badges" class="badges"></div>
         <div id="feed" role="log"></div>
         <form id="send">
+          <label id="projectField" hidden>Проект <select id="destination"></select></label>
           <label id="categoryLabel">Тип задачи<select id="category"><option value="general">Без категории</option><option value="feature">Новая функция</option><option value="fix">Исправление</option><option value="test">Тесты</option><option value="docs">Документация</option></select></label>
           <textarea id="message" rows="3" placeholder="Напишите требования или уточните задачу…" aria-label="Сообщение" required></textarea>
           <div class="row"><p id="consent" class="fill"></p><button class="primary" id="submit"></button></div>
@@ -359,49 +382,6 @@
     </div>
   </div>
 </main>
-<dialog id="expanded" aria-label="Полная схема">
-  <div class="map-head">
-    <div class="wordmark">
-      <svg width="35" height="25" viewBox="0 0 40 26" aria-hidden="true">
-        <path fill="#152442" d="M0 26 14 0h8L8 26Z"/><path fill="#3155e6" d="M12 26 26 0h8L20 26Z"/><path fill="#8196ff" d="M24 26 32 11l8 15Z"/>
-      </svg>Agent Fabric
-    </div>
-    <div id="title"></div>
-    <div id="mapTools" role="group" aria-label="Режим схемы">
-      <button id="design">Устройство</button>
-      <button id="current">Сейчас</button>
-      <button id="replay">История</button>
-    </div>
-    <button id="fullStats">Статистика</button><button id="allTeams" aria-pressed="false">Все фабрики</button>
-    <button id="collapse" aria-label="Свернуть" title="Свернуть">×</button>
-  </div>
-  <div id="overview" hidden></div>
-  <div id="expandedSlot"></div>
-</dialog>
-<dialog id="statsModal" class="analytics" aria-label="Статистика фабрики">
-  <div class="statsHead row">
-    <strong>Agent Fabric</strong><span id="statsName" class="fill"></span>
-    <button id="reloadStats" aria-label="Обновить статистику">↻ Обновить</button>
-    <button data-formula>ƒx Формула</button>
-    <button id="closeStats" aria-label="Закрыть статистику">×</button>
-  </div>
-<main id="factory">
-<div class="between top"><div><h1>Статистика фабрики</h1><div id="range" class="meta"></div></div>
-<div class="row filters">
-<select id="basis" aria-label="Основа выборки"><option value="closed">Завершённые задачи</option><option value="activity">По дате операции</option></select>
-<select id="kind" aria-label="Тип задачи"><option value="all">Основные задачи</option><option value="both">Включая улучшения</option><option value="feature">Новые функции</option><option value="fix">Исправления</option><option value="test">Тесты</option><option value="docs">Документация</option><option value="general">Без категории</option><option value="improvement">Улучшения в фоне</option></select>
-<select id="period" aria-label="Период"><option value="0">За всё время</option><option value="90">90 дней</option><option value="30">30 дней</option><option value="7">7 дней</option></select></div></div>
-<p id="statsNotice" role="status"></p>
-<div id="dashboard"><div id="factorySummary"></div>
-<div class="pair">
-<div class="panel trend"><div class="between"><h2 id="chartTitle">Токены по неделям</h2><select id="measure" aria-label="График"><option value="avg">На задачу</option><option value="total">Суммарно</option><option value="cum">Накопительно</option><option value="run">Проверки и CPU</option><option value="price">По формуле</option><option value="speed">Время P50 / P90</option><option value="quality">Качество</option></select></div><div id="chartLegend"></div>
-<div id="plot"></div><div id="trendFoot" class="sm"></div></div>
-<div class="panel compare"><div class="between"><h2>Что изменилось</h2><span class="sm" id="cmpWeeks"></span></div><div id="cmp"></div></div>
-</div>
-<div class="panel"><div class="between"><h2>Итог по фабрике</h2><span class="sm" id="factoryDate"></span></div><div id="factoryDetail"></div></div>
-<div class="panel"><div class="between"><h2 id="taskTitle">Задачи</h2><select id="sort" aria-label="Сортировка"><option value="date">Сначала новые</option><option value="time">Самые долгие</option><option value="tokens">Больше токенов</option><option value="rework">Больше доработок</option></select></div><div id="statsTasks"></div></div>
-</div></main>
-</dialog>
 <dialog id="interval" class="analytics" aria-label="Статистика периода"></dialog>
 <dialog id="reworkStats" class="analytics" aria-label="Доработка"></dialog>
 <dialog id="rates" class="analytics" aria-label="Формула оценки"></dialog>

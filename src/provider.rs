@@ -65,6 +65,7 @@ pub fn request_timed(
     ollama: bool,
     timeout: Duration,
 ) -> Result<String> {
+    outbound::messages(messages)?;
     ensure!(!config.is_null(), "Настройте провайдера LLM");
     if config["client"].is_string() {
         return harness::request_timed(config, messages, object_mode, timeout);
@@ -77,6 +78,7 @@ pub fn request_timed(
         body["reasoning_effort"] = json!("none");
         body["temperature"] = json!(0.2);
     }
+    outbound::check(&body)?;
     let body = body.to_string();
     ensure!(body.len() <= 192 * 1024, "Запрос LLM слишком велик");
     let client = reqwest::blocking::Client::builder()

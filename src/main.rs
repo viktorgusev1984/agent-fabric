@@ -87,6 +87,7 @@ mod package;
 mod patterns;
 mod plan;
 mod progress;
+mod outbound;
 mod provider;
 mod semantic;
 mod server;

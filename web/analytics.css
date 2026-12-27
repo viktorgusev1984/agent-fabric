@@ -25,14 +25,8 @@ dialog.analytics {
 dialog.analytics::backdrop {
   background: #132a5155;
 }
-dialog#statsModal {
-  margin: 0;
-  width: 100vw;
-  max-width: none;
-  height: 100dvh;
-  max-height: none;
-  padding: 0;
-  border-radius: 0;
+#statsPanel {
+  --p: var(--pad);
   background: #f5f8fe;
 }
 #rates {
@@ -56,7 +50,6 @@ dialog#statsModal {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#closeStats,
 .analytics [data-close] {
   font-size: 22px;
   border: none;
@@ -125,19 +118,17 @@ dialog#statsModal {
 #trendFoot {
   font-size: 12px;
 }
-#compactStats .metric b,
+#taskSummary .metric b,
 #interval .metric b {
   font-size: 19px;
 }
-#compactStats .stats {
-  margin: 0;
+#taskSummary .stats {
+  margin: 0 0 14px;
   grid-template-columns: repeat(auto-fit, minmax(min(139px, 100%), 1fr));
+  background: #f7faff;
 }
 #taskSummary {
   padding: 0 var(--pad);
-}
-#taskSummary .stats {
-  background: #f7faff;
 }
 #taskBreakdown {
   padding: 0 var(--pad) 14px;
@@ -149,24 +140,19 @@ dialog#statsModal {
   border-top: 1px solid var(--rule);
   padding-top: 12px;
 }
-#expanded .tier .nodeUsage {
+#workspace .tier .nodeUsage {
   margin-left: auto;
   font-size: 0.81em;
   white-space: nowrap;
   color: var(--ink);
 }
-#expanded .tier small {
+#workspace .tier small {
   flex-wrap: wrap;
 }
-#expanded .check-panel button {
+#workspace .check-panel button {
   flex-wrap: wrap;
 }
-#expanded #fullStats {
-  font-weight: 650;
-  color: var(--blue);
-  min-height: 32px;
-  padding: 5px 9px;
-}
+
 .analytics .pair {
   display: grid;
   grid-template-columns: 1.5fr 1fr;
@@ -357,7 +343,7 @@ dialog#statsModal {
 }
 @media (max-width: 760px) {
   .analytics .stats,
-  #compactStats .stats {
+  #taskSummary .stats {
     grid-template-columns: 1fr 1fr;
     padding: 12px 0;
   }
@@ -432,41 +418,39 @@ dialog#statsModal {
 }
 
 @media (min-width: 761px) {
-  #expanded .task-heading {
-    padding-block: 14px;
-  }
-  #expanded #taskSummary .stats {
+
+  #workspace #taskSummary .stats {
     padding-block: 9px;
   }
-  #expanded .task-map {
+  #workspace .task-map {
     min-height: 320px;
     padding-block: 62px 76px;
-    font-size: clamp(13px, 1.08vw, 18px);
+    font-size: clamp(13px, 1vw, 16px);
   }
-  #expanded .phase > h3 {
+  #workspace .phase > h3 {
     top: 18px;
   }
-  #expanded .tier button {
+  #workspace .tier button {
     padding-block: 0.8em;
   }
-  #expanded .developers {
+  #workspace .developers {
     gap: 15px;
   }
-  #expanded .check-panel {
+  #workspace .check-panel {
     padding: 0.75em;
   }
-  #expanded .check-panel button {
+  #workspace .check-panel button {
     gap: 0.52em;
     font-size: 0.95em;
     padding: 0.46em 0.1em;
   }
-  #expanded #story {
+  #workspace #story {
     padding-block: 13px;
   }
-  #expanded #loop {
+  #workspace #loop {
     bottom: 51px;
   }
-  #expanded #eventLine p {
+  #workspace #eventLine p {
     margin-block: 5px;
   }
 }
@@ -483,7 +467,7 @@ dialog#statsModal {
   width: 17px;
 }
 
-#expanded #loop {
+#workspace #loop {
   display: block;
   border: none;
   background: none;
@@ -491,9 +475,9 @@ dialog#statsModal {
   padding: 0;
   line-height: 1.3;
 }
-#expanded #loop:disabled {
+#workspace #loop:disabled {
   opacity: 1;
 }
-#expanded #loop:not(:disabled):hover {
+#workspace #loop:not(:disabled):hover {
   text-decoration: underline;
 }

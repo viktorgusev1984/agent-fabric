@@ -416,7 +416,9 @@ pub fn serve(f: Factory, port: u16, demo: bool) -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async move {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
         eprintln!("http://{}/", listener.local_addr()?);
-        if std::env::var_os("FABRIC_DEVELOPMENT_FILE").is_some() {
+        if std::env::var_os("FABRIC_DEVELOPMENT_FILE").is_some()
+            || std::env::var_os("FABRIC_PROJECTS_FILE").is_some()
+        {
             development::worker(f.clone());
         }
         let goals_factory = f.clone();
