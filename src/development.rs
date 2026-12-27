@@ -198,6 +198,23 @@ fn create(f: &Factory, b: &V) -> Result<V> {
     result.as_object_mut().unwrap().remove("prompt");
     Ok(result)
 }
+fn clone_team(db: &Connection, id: &str) -> Result<Team> {
+    let mut t = team(db, id)?;
+    t.id = uuid::Uuid::new_v4().simple().to_string();
+    t.title = format!("{} · копия {}", t.title, &t.id[..8]);
+    db.execute(
+        "INSERT INTO dev_teams VALUES(?,?)",
+        params![t.id, serde_json::to_vec(&t)?],
+    )?;
+    Ok(t)
+}
+fn clone(f: &Factory, b: &V) -> Result<V> {
+    let db = f.db()?;
+    let t = clone_team(&db, text(&b["team"])?)?;
+    let mut result = json!(t);
+    result.as_object_mut().unwrap().remove("prompt");
+    Ok(result)
+}
 pub fn list_all(f: &Factory) -> Result<V> {
     let db = f.db()?;
     let mut teams = vec![];
@@ -427,6 +444,12 @@ pub fn tools() -> V {
             "client agent",
         ),
         (
+            "clone",
+            "Clone a development factory: create a new independent team with the same roles, model, repository, base and specialization, without history or jobs. Does not call the model or publish.",
+            "team",
+            "",
+        ),
+        (
             "start",
             "Start autonomous implementation of explicit owner requirements including GitHub PR and merge. Use the existing factory's team ID. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
@@ -480,6 +503,67 @@ pub fn dispatch(f: &Factory, action: &str, b: &V) -> Result<V> {
     match action {
         "list" => list_all(f),
         "status" => status(f, text(&b["job"])?),
+        "clone" => clone(f, b),
         _ => submit(f, action, b),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_keeps_roles_and_independence() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE dev_teams(id TEXT PRIMARY KEY, doc BLOB);
+             CREATE TABLE dev_jobs(id TEXT PRIMARY KEY, team TEXT, rev INTEGER, state TEXT, doc BLOB);",
+        )
+        .unwrap();
+        let source = Team {
+            id: "source".into(),
+            repository: "owner/repo".into(),
+            base: "main".into(),
+            model: json!({"client":"http","model":"m"}),
+            prompt: "секрет".into(),
+            source: json!({"name":"a","id":"b","revision":1,"purpose":"p"}),
+            title: "Оригинал".into(),
+            roles: BTreeMap::from([
+                ("lead".into(), "ведёт".into()),
+                ("developer".into(), "пишет".into()),
+                ("tester".into(), "проверяет".into()),
+                ("critic".into(), "критикует".into()),
+                ("security".into(), "проверяет безопасность".into()),
+            ]),
+        };
+        db.execute(
+            "INSERT INTO dev_teams VALUES(?,?)",
+            params![source.id, serde_json::to_vec(&source).unwrap()],
+        )
+        .unwrap();
+        let copy = clone_team(&db, "source").unwrap();
+        assert_ne!(copy.id, source.id);
+        assert!(copy.title.contains("копия"));
+        assert_ne!(copy.title, source.title);
+        assert_eq!(copy.repository, source.repository);
+        assert_eq!(copy.base, source.base);
+        assert_eq!(copy.model, source.model);
+        assert_eq!(copy.source, source.source);
+        assert_eq!(copy.prompt, source.prompt);
+        assert_eq!(copy.roles, source.roles);
+        assert_eq!(copy.roles.len(), 5);
+        let jobs: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM dev_jobs WHERE team=?",
+                [&copy.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(jobs, 0);
+        let original = team(&db, "source").unwrap();
+        assert_eq!(original.id, "source");
+        assert_eq!(original.title, "Оригинал");
+        assert_eq!(original.roles, source.roles);
+        assert_eq!(original.model, source.model);
+        assert_eq!(original.prompt, source.prompt);
     }
 }

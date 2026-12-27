@@ -111,6 +111,7 @@ el('send').onsubmit=e=>{
   else void send('message',{job:job.id,rev:job.rev,message});
 };
 for(const name of ['stop','resume'])el(name).onclick=()=>job&&void send(name,{job:job.id,rev:job.rev});
+el('clone').onclick=()=>team&&void send('clone',{team:team.id});
 async function init(){
   const [profiles,agents]=await Promise.all([
     request<{default:string;clients:{client:string;model:string}[]}>('agents/clients'),
