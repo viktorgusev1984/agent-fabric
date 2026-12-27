@@ -3,6 +3,7 @@ use super::*;
 use serde::Deserialize;
 use std::io::Seek;
 use std::process::{Command, Stdio};
+mod progress;
 
 const BASE: &str = "http://127.0.0.1:11434/v1";
 #[derive(Deserialize, Default)]
@@ -226,18 +227,35 @@ pub fn report_usage(result: &V, calls: u64) {
 }
 
 pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) -> Result<String> {
-    inference(config, messages, object, timeout, false)
+    inference(config, messages, object, timeout, false, false)
 }
 
 pub fn development_request(config: &V, messages: &V) -> Result<String> {
-    let profiles = std::env::var("FABRIC_DEVELOPMENT_AUTO_EDIT").unwrap_or_default();
-    if development_auto_edit(config, &profiles) {
-        return inference(config, messages, true, Duration::from_secs(120), true);
+    if config["kind"] == "qwen-code" {
+        let enabled =
+            |key: &str| development_profile(config, &std::env::var(key).unwrap_or_default());
+        // Qwen-compatible clients expand @file references even on stdin.
+        // Keep the JSON intact without turning source text into includes.
+        outbound::messages(messages)?;
+        let mut input = messages.clone();
+        for m in input.as_array_mut().context("Ожидался список сообщений")? {
+            if m["role"] == "user" {
+                m["content"] = V::String(text(&m["content"])?.replace('@', r"\u0040"));
+            }
+        }
+        return inference(
+            config,
+            &input,
+            true,
+            Duration::from_secs(120),
+            enabled("FABRIC_DEVELOPMENT_AUTO_EDIT"),
+            enabled("FABRIC_DEVELOPMENT_STREAM"),
+        );
     }
     provider::request(config, messages, true, false)
 }
 
-fn development_auto_edit(config: &V, profiles: &str) -> bool {
+fn development_profile(config: &V, profiles: &str) -> bool {
     config["kind"] == "qwen-code"
         && config["client"]
             .as_str()
@@ -250,6 +268,7 @@ fn inference(
     object: bool,
     timeout: Duration,
     auto_edit: bool,
+    stream: bool,
 ) -> Result<String> {
     let start = std::time::Instant::now();
     let dir = tempfile::tempdir()?;
@@ -296,6 +315,14 @@ fn inference(
         } else {
             cmd.args(["--auth-type", "openai", "--openai-base-url", BASE]);
         }
+        if stream {
+            cmd.arg("--include-partial-messages");
+        }
+        let instruction = if stream {
+            "Work only with the supplied JSON snapshot. The workspace is empty. Reply directly and concisely. Never call tools, read files or execute commands."
+        } else {
+            "Never call tools."
+        };
         cmd.args([
             "--model",
             &c.model,
@@ -305,9 +332,9 @@ fn inference(
             "1",
             "--telemetry=false",
             "--system-prompt",
-            &format!("{format} Never call tools. /no_think"),
+            &format!("{format} {instruction} /no_think"),
             "--output-format",
-            "json",
+            if stream { "stream-json" } else { "json" },
             "-p",
             &format!("{format} /no_think"),
         ]);
@@ -323,7 +350,16 @@ fn inference(
         "Запрос LLM слишком велик"
     );
     outbound::final_input(&mut input)?;
-    let raw = execute(cmd, input, start, timeout.min(Duration::from_secs(360)))?;
+    let raw = execute(
+        cmd,
+        input,
+        start,
+        timeout.min(progress::HARD),
+        stream.then(|| progress::Stream::new(&c.model)),
+    )?;
+    if stream {
+        return Ok(raw);
+    }
     answer(
         &c.kind,
         &raw,
@@ -389,7 +425,7 @@ pub fn project_run(
     let mut input = tempfile::tempfile()?;
     writeln!(input, "{payload}")?;
     outbound::final_input(&mut input)?;
-    execute(cmd, input, start, limit)
+    execute(cmd, input, start, limit, None)
 }
 
 #[derive(Debug)]
@@ -406,43 +442,69 @@ fn execute(
     mut input: fs::File,
     start: std::time::Instant,
     limit: Duration,
+    mut stream: Option<progress::Stream<'_>>,
 ) -> Result<String> {
     input.rewind()?;
-    let mut output = tempfile::tempfile()?;
+    let (mut output, writer) = if stream.is_some() {
+        // Independent cursors let the reader follow an anonymous file
+        // without moving the child's write position.
+        let file = tempfile::NamedTempFile::new()?;
+        (file.reopen()?, file.into_file())
+    } else {
+        let file = tempfile::tempfile()?;
+        (file.try_clone()?, file)
+    };
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     ensure!(start.elapsed() < limit, "Время вызова истекло");
     let mut child = cmd
         .stdin(input)
-        .stdout(output.try_clone()?)
+        .stdout(writer)
         .stderr(Stdio::null())
         .spawn()
         .context("Не удалось запустить клиент")?;
     const MAX: u64 = 2 * 1024 * 1024;
     loop {
-        if let Some(status) = child.try_wait()? {
+        let status = child.try_wait()?;
+        let elapsed = start.elapsed();
+        let check = (|| -> Result<()> {
+            if let Some(s) = &mut stream {
+                s.check(elapsed, limit)?;
+                return s.poll(&mut output, elapsed, status.is_some());
+            }
+            ensure!(
+                output.metadata()?.len() <= MAX,
+                "Ответ клиента превысил 2 МиБ"
+            );
+            if status.is_none() && elapsed >= limit {
+                bail!(ClientRunFailure(format!(
+                    "Истекло время ответа клиента ({} с)",
+                    limit.as_secs()
+                )))
+            }
+            Ok(())
+        })();
+        if let Some(status) = status {
             ensure!(
                 status.success(),
                 ClientRunFailure("Клиент завершился с ошибкой".into())
             );
+            check?;
             break;
         }
-        if start.elapsed() >= limit || output.metadata()?.len() > MAX {
+        if let Err(error) = check {
             #[cfg(unix)]
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
             }
             let _ = child.kill();
             let _ = child.wait();
-            if output.metadata()?.len() > MAX {
-                bail!("Ответ клиента превысил 2 МиБ")
-            }
-            bail!(ClientRunFailure(format!(
-                "Истекло время ответа клиента ({} с)",
-                limit.as_secs()
-            )))
+            return Err(error);
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(s) = stream {
+        return s.finish();
     }
     output.rewind()?;
 
@@ -517,15 +579,15 @@ mod tests {
     #[test]
     fn auto_edit_is_scoped_to_named_development_clients() {
         let client = json!({"kind":"qwen-code","client":"work"});
-        assert!(development_auto_edit(&client, "one, work"));
+        assert!(development_profile(&client, "one, work"));
         for profiles in ["", "*", "work-extra", "other"] {
-            assert!(!development_auto_edit(&client, profiles));
+            assert!(!development_profile(&client, profiles));
         }
-        assert!(!development_auto_edit(
+        assert!(!development_profile(
             &json!({"kind":"codex","client":"work"}),
             "work"
         ));
-        assert!(!development_auto_edit(&V::Null, "work"));
+        assert!(!development_profile(&V::Null, "work"));
     }
     #[test]
     fn reject_tools_and_incomplete_turns() {

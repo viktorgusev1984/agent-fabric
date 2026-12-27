@@ -2231,3 +2231,36 @@ test('recovery recruits a scoped developer and still checks and reviews before p
   assert.ok(roles.includes('developer#2'));
   assert.equal(answers.length,0);
 });
+test('development streams use the selected profile and preserve literal file references', t => {
+  const { dir, profiles, settings } = native(t);
+  const policy = join(dir, 'policy.json');
+  writeFileSync(policy, JSON.stringify({
+    repository: 'example/project', base: 'main', paths: ['src/'], check: ['/bin/true']
+  }));
+  const message = 'Test the literal "dev@example.invalid" and @src/main.rs';
+  const team = { title: 'Team', roles: { lead: 'plan', developer: 'develop', tester: 'test', critic: 'review' } };
+  const events = [
+    { type: 'system', subtype: 'init', model: 'local' },
+    { type: 'stream_event', event: { type: 'message_start', message: { model: 'local' } } },
+    { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text' } } },
+    { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: JSON.stringify(team) } } },
+    { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+    { type: 'assistant', message: { model: 'local', content: [{ type: 'text', text: JSON.stringify(team) }] } },
+    { type: 'stream_event', event: { type: 'message_stop' } },
+    { type: 'result', subtype: 'success', is_error: false, num_turns: 1, permission_denials: [], result: JSON.stringify(team) },
+  ];
+  writeFileSync(profiles.clients.work.bin, `#!/usr/bin/env node
+const input = require('node:fs').readFileSync(0,'utf8');
+const args = process.argv.slice(2);
+if (input.includes('@') || JSON.parse(input.split('\\nuser:\\n')[1].split('\\n')[0]).request !== ${JSON.stringify(message)}) process.exit(1);
+if (args[args.indexOf('--output-format')+1] !== 'stream-json' || !args.includes('--include-partial-messages')) process.exit(2);
+if (args.includes('--approval-mode') || !args.includes('--safe-mode') || args[args.indexOf('--max-tool-calls')+1] !== '0') process.exit(3);
+process.stdout.write(${JSON.stringify(events.map(e => JSON.stringify(e)).join('\n'))});
+`);
+  const result = JSON.parse(execFileSync(bin, ['--home', home(t), 'mcp', '--development'], {
+    env: { ...settings, FABRIC_DEVELOPMENT_FILE: policy, FABRIC_DEVELOPMENT_STREAM: 'other, work', FABRIC_DEVELOPMENT_AUTO_EDIT: '' },
+    encoding: 'utf8', input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'factory_create', arguments: { message, client: 'work' } } }) + '\n',
+  })).result;
+  assert.ok(!result.isError);
+});
