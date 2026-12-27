@@ -414,6 +414,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
             "message"
                 if j.improvement.is_none() && !matches!(j.stage, Stage::Merge | Stage::Publish) =>
             {
+                j.workers.clear();
                 j.messages.push(message(b)?);
                 j.feedback.clear();
                 j.adaptation.reset();

@@ -119,6 +119,7 @@ impl Workspace<'_> {
             j.tree = base.clone();
             j.base = base;
             j.updated_base = true;
+            j.workers.clear();
             j.adaptation.reset();
             j.tests.clear();
             j.requirements.clear();
