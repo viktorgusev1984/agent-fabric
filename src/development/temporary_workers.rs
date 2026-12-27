@@ -18,9 +18,9 @@ pub(super) enum Role {
 #[serde(deny_unknown_fields)]
 pub(super) struct Assignment {
     pub(super) role: Role,
-    slot: u8,
+    pub(super) slot: u8,
     pub(super) files: Vec<String>,
-    instructions: String,
+    pub(super) instructions: String,
     reason: String,
 }
 
@@ -87,6 +87,7 @@ pub(super) enum FailureKind {
     Unknown,
     Transport,
     InvalidResponse,
+    ContextLimit,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -289,10 +290,19 @@ impl Worker {
             .iter()
             .map(|p| (p.clone(), files[p].clone()))
             .collect();
+        if !serde_json::to_vec(&scoped)
+            .is_ok_and(|bytes| bytes.len() <= workspace::FILE_CONTEXT_BYTES)
+        {
+            self.outcome = Outcome::Failed {
+                reason: "Разделите назначение на меньшие группы файлов".into(),
+                kind: FailureKind::ContextLimit,
+            };
+            return hash(&json!(["context_limit", a, scoped]));
+        }
         let (base, rule) = match a.role {
             Role::Developer => (
                 "developer",
-                r#"Предложи правки только назначенных файлов. Верни {"summary":"описание","edits":[{"path":"путь","old":"точный уникальный фрагмент","new":"замена"}]} или {"ready":true}. Не выполняй команд."#,
+                r#"Предложи правки только назначенных файлов. Верни {"summary":"описание","edits":[{"path":"путь","old":"точный уникальный фрагмент","new":"замена"}]}. Пустой файл нужно создать с old="" и полным содержимым в new. Не упоминай локальные настройки. Только если все требования к назначенным файлам уже выполнены, верни {"ready":true}. Не выполняй команд."#,
             ),
             Role::Tester => ("tester", REVIEW),
             Role::Critic => ("critic", REVIEW),

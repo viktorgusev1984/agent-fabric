@@ -45,8 +45,13 @@ impl Job {
         let hired = self.setback();
         self.stage = Develop;
         self.feedback = reason.to_owned();
-        self.log(role, &format!("На доработку. {reason}"));
-        self.history.last_mut().unwrap()["kind"] = json!("rework");
+        if role == "system" {
+            self.log(role, &format!("Повтор разработки. {reason}"));
+            self.history.last_mut().unwrap()["kind"] = json!("retry");
+        } else {
+            self.log(role, &format!("На доработку. {reason}"));
+            self.history.last_mut().unwrap()["kind"] = json!("rework");
+        }
         if hired {
             self.adaptation.switches = 0;
         }
@@ -449,41 +454,36 @@ fn replanning_feedback(
     message
 }
 
-/// Подтверждение отсутствия правок принимается только при ready=true с
-/// отсутствующим полем edits или пустым массивом. Явное поле edits любого
-/// не-массивного типа, включая null, отклоняется, чтобы не спутать его с
-/// подтверждением и не потерять правки. Ошибка не добавляет часть в completed.
-fn development_edits(v: &V) -> Result<Option<&V>> {
-    if v["ready"] == true
-        && v.get("edits").is_none_or(|edits| edits.as_array().is_some_and(Vec::is_empty))
-    {
+// Классифицирует ответ разработчика: Ok(None) — подтверждение отсутствия
+// правок (ready=true при отсутствующем либо пустом поле edits), Ok(Some) —
+// массив правок для применения существующим путём. Явно переданное поле
+// edits не-массивного типа, включая null, отклоняется с диагностикой
+// о неверном типе поля.
+fn response_edits(v: &V) -> Result<Option<&V>> {
+    let confirmation = v["ready"] == true
+        && v.get("edits").is_none_or(|edits| edits.as_array().is_some_and(Vec::is_empty));
+    if confirmation {
         return Ok(None);
     }
     let edits = v
         .get("edits")
-        .context("Поле edits отсутствует, а ready не подтверждает отсутствие правок")?;
+        .context("Поле edits должно быть массивом правок")?;
     ensure!(
         edits.is_array(),
-        "Поле edits должно быть массивом правок, получено: {}",
-        value_type_name(edits)
+        "Поле edits должно быть массивом правок, а не {}",
+        json_type_name(edits)
     );
     Ok(Some(edits))
 }
 
-/// Человекочитаемое имя типа JSON-значения для диагностики о неверном типе.
-fn value_type_name(v: &V) -> &'static str {
-    if v.is_null() {
-        "null"
-    } else if v.is_boolean() {
-        "boolean"
-    } else if v.is_number() {
-        "number"
-    } else if v.is_string() {
-        "string"
-    } else if v.is_array() {
-        "array"
-    } else {
-        "object"
+fn json_type_name(v: &V) -> &'static str {
+    match v {
+        V::Null => "null",
+        V::Bool(_) => "логическое значение",
+        V::Number(_) => "число",
+        V::String(_) => "строка",
+        V::Array(_) => "массив",
+        V::Object(_) => "объект",
     }
 }
 
@@ -630,18 +630,19 @@ fn develop(
                     } else {
                         &j.files
                     };
-                    let summary = if let Some(edits) = development_edits(&v)? {
-                        let summary = text(&v["summary"])?;
-                        // A model call may outlive the assignment that authorized it.
-                        projects::revalidate(t, j, &w.policy)?;
-                        projects::check_paths(
-                            &w.policy.path_rules(),
-                            files.iter().map(String::as_str),
-                        )?;
-                        j.tree = w.edit(files, edits)?;
-                        summary
-                    } else {
-                        "Часть проверена, правки не нужны."
+                    let summary = match response_edits(&v)? {
+                        None => "Часть проверена, правки не нужны.",
+                        Some(edits) => {
+                            let summary = text(&v["summary"])?;
+                            // A model call may outlive the assignment that authorized it.
+                            projects::revalidate(t, j, &w.policy)?;
+                            projects::check_paths(
+                                &w.policy.path_rules(),
+                                files.iter().map(String::as_str),
+                            )?;
+                            j.tree = w.edit(files, edits)?;
+                            summary
+                        }
                     };
                     j.adaptation.switches = 0;
                     j.adaptation.context_limited = false;
@@ -895,10 +896,10 @@ pub(super) fn step(
         Develop
             if j.improvement.is_none()
                 && j.adaptation.setbacks >= 3
-                && j.adaptation.completed.is_empty()
+                && (j.adaptation.completed.is_empty() || !j.adaptation.failed.is_empty())
                 && !j.feedback.trim().is_empty() =>
         {
-            recovery_plan::recover(t, j, w, meter)?
+            recovery_plan::recover(t, j, w, db, meter)?
         }
         Develop => develop(t, j, w, db, &request, meter)?,
         Check => {
@@ -1150,31 +1151,6 @@ mod tests {
             assert!(accepted(&json!({"verdicts":values,"reason":"checked"}), 2).is_err());
         }
         assert!(!accepted(&json!({"verdicts":[true,false],"reason":"missing"}), 2).unwrap());
-    }
-    #[test]
-    fn development_edits_accepts_only_array_or_confirmed_absence() -> Result<()> {
-        // ready=true без поля edits — подтверждение отсутствия правок.
-        assert!(development_edits(&json!({"ready":true}))?.is_none());
-        // ready=true с пустым массивом edits — подтверждение отсутствия правок.
-        assert!(development_edits(&json!({"ready":true,"edits":[]}))?.is_none());
-        // Явное поле edits не-массивного типа, включая null, строку и объект,
-        // отклоняется с диагностикой о неверном типе; часть не будет добавлена
-        // в completed, так как развитие прерывается ошибкой.
-        for invalid in [
-            json!({"ready":true,"edits":null}),
-            json!({"ready":true,"edits":"patch"}),
-            json!({"ready":true,"edits":{"path":"a.rs"}}),
-            json!({"ready":true,"edits":42}),
-            json!({"ready":true,"edits":false}),
-        ] {
-            let error = development_edits(&invalid).unwrap_err();
-            assert!(error.to_string().contains("массивом"), "{invalid}");
-        }
-        // Непустой массив обрабатывается по пути применения правок,
-        // в том числе при ready=true.
-        let response = json!({"ready":true,"edits":[{"path":"a.rs","old":"old","new":"new"}]});
-        assert_eq!(development_edits(&response)?, Some(&response["edits"]));
-        Ok(())
     }
     #[test]
     fn rework_reason_names_failed_criteria() {
@@ -2049,5 +2025,42 @@ fn main() {
         assert!(job.setback());
         assert!(!job.adaptation.parts.is_empty());
         assert!(!job.setback());
+    }
+
+    #[test]
+    fn response_edits_ready_confirms_without_edits_field_or_empty_array() {
+        let missing = json!({"ready":true,"summary":"готово"});
+        assert!(matches!(response_edits(&missing), Ok(None)));
+        let empty = json!({"ready":true,"summary":"готово","edits":[]});
+        assert!(matches!(response_edits(&empty), Ok(None)));
+    }
+
+    #[test]
+    fn response_edits_rejects_non_array_edits() {
+        for edits in [
+            V::Null,
+            json!("src/main.rs"),
+            json!({"path":"src/main.rs"}),
+            json!(7),
+            json!(false),
+        ] {
+            let v = json!({"ready":true,"summary":"готово","edits":edits});
+            let error = response_edits(&v).unwrap_err().to_string();
+            assert!(
+                error.contains("Поле edits должно быть массивом правок"),
+                "Недопустимый тип поля edits: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_edits_keeps_non_empty_patch() {
+        let v = json!({
+            "ready":true,
+            "summary":"правки внесены",
+            "edits":[{"path":"src/main.rs","old":"old","new":"new"}]
+        });
+        let expected = v["edits"].clone();
+        assert_eq!(response_edits(&v).unwrap(), Some(&expected));
     }
 }

@@ -138,6 +138,8 @@
     #ticks i {position:absolute;top:50%;transform:translate(-50%,-50%);width:13px;height:13px;background:#bbcbdf;border:2px solid white;border-radius:50%}
     #ticks i.visited {background:var(--blue)}
     #ticks i.rework {background:var(--amber)}
+    #ticks i.retry {background:#66758d}
+    #ticks i.handoff {background:#16826a}
     #ticks i.experience {background:#7546c7}
     #seek {max-width:none;position:absolute;inset:0 -8px;width:calc(100% + 16px);min-height:34px;padding:0;margin:0;cursor:pointer;appearance:none;background:transparent;border:none}
     #seek::-webkit-slider-thumb {appearance:none;width:17px;height:17px;border-radius:50%;background:var(--pointer,var(--blue));border:2px solid white}
@@ -373,6 +375,7 @@
         <div id="badges" class="badges"></div>
         <div id="feed" role="log"></div>
         <form id="send">
+          <label id="intentField" hidden>Действие<select id="intent"><option value="message">Уточнить текущую задачу</option><option value="start">Новая задача</option></select></label>
           <label id="projectField" hidden>Проект <select id="destination"></select></label>
           <label id="categoryLabel">Тип задачи<select id="category"><option value="general">Без категории</option><option value="feature">Новая функция</option><option value="fix">Исправление</option><option value="test">Тесты</option><option value="docs">Документация</option></select></label>
           <textarea id="message" rows="3" placeholder="Напишите требования или уточните задачу…" aria-label="Сообщение" required></textarea>
