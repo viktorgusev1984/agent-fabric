@@ -392,6 +392,15 @@ pub fn project_run(
     execute(cmd, input, start, limit)
 }
 
+#[derive(Debug)]
+pub(crate) struct ClientRunFailure(pub String);
+impl std::fmt::Display for ClientRunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ClientRunFailure {}
+
 fn execute(
     mut cmd: Command,
     mut input: fs::File,
@@ -412,7 +421,10 @@ fn execute(
     const MAX: u64 = 2 * 1024 * 1024;
     loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "Клиент завершился с ошибкой");
+            ensure!(
+                status.success(),
+                ClientRunFailure("Клиент завершился с ошибкой".into())
+            );
             break;
         }
         if start.elapsed() >= limit || output.metadata()?.len() > MAX {
@@ -425,7 +437,10 @@ fn execute(
             if output.metadata()?.len() > MAX {
                 bail!("Ответ клиента превысил 2 МиБ")
             }
-            bail!("Истекло время ответа клиента ({} с)", limit.as_secs())
+            bail!(ClientRunFailure(format!(
+                "Истекло время ответа клиента ({} с)",
+                limit.as_secs()
+            )))
         }
         std::thread::sleep(Duration::from_millis(50));
     }

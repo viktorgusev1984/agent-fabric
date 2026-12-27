@@ -45,8 +45,13 @@ impl Job {
         let hired = self.setback();
         self.stage = Develop;
         self.feedback = reason.to_owned();
-        self.log(role, &format!("На доработку. {reason}"));
-        self.history.last_mut().unwrap()["kind"] = json!("rework");
+        if role == "system" {
+            self.log(role, &format!("Повтор разработки. {reason}"));
+            self.history.last_mut().unwrap()["kind"] = json!("retry");
+        } else {
+            self.log(role, &format!("На доработку. {reason}"));
+            self.history.last_mut().unwrap()["kind"] = json!("rework");
+        }
         if hired {
             self.adaptation.switches = 0;
         }
@@ -858,10 +863,10 @@ pub(super) fn step(
         Develop
             if j.improvement.is_none()
                 && j.adaptation.setbacks >= 3
-                && j.adaptation.completed.is_empty()
+                && (j.adaptation.completed.is_empty() || !j.adaptation.failed.is_empty())
                 && !j.feedback.trim().is_empty() =>
         {
-            recovery_plan::recover(t, j, w, meter)?
+            recovery_plan::recover(t, j, w, db, meter)?
         }
         Develop => develop(t, j, w, db, &request, meter)?,
         Check => {

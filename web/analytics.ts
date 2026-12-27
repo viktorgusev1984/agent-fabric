@@ -336,21 +336,23 @@ function taskStrip(r: Report, replay: boolean) {
     ) + coverage([r])
   );
 }
-export function renderTask(j: Job | undefined, id: string, replay = false) {
+export function renderTask(j: Job | undefined, id: string, replay = false, showingAction = false) {
   loadSettings(id);
   const r = j ? projection(j, replay) : undefined;
   jobReport = r;
   pinned = replay;
   el('taskMetrics').hidden = !r;
-  (el('loop') as HTMLButtonElement).disabled = !r?.ops.some((o) => o.rework);
+  (el('loop') as HTMLButtonElement).disabled = showingAction || !r?.ops.some((o) => o.rework);
   if (!r) return;
   el('taskSummary').innerHTML = taskStrip(r, replay);
   el('taskBreakdown').innerHTML =
     '<div class="between"><h2>Разбивка по задаче</h2><button data-formula>ƒx Формула</button></div><div id="taskTable">' +
     breakdown([r], 'task') +
     '</div>';
-  if (r.returns && r.ops.some((o) => o.rework))
-    el('loop').textContent = '↶ Доработка · ' + known(totals(r.ops).rework) + ' ток.';
+  if (!showingAction && r.returns && r.ops.some((o) => o.rework)) {
+    el('loop').hidden = false;
+    el('loop').textContent = 'Расход на доработки · ' + known(totals(r.ops).rework) + ' ток.';
+  }
 }
 function factoryStrip(jobs: Report[]) {
   const m = metrics(jobs);

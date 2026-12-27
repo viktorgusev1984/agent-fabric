@@ -34,6 +34,17 @@ fn no_legacy() -> Result<Policy> {
 }
 
 #[test]
+fn registry_prevents_two_factories_sharing_one_destination() {
+    let p = assignment("owner/project");
+    let mut alias = assignment("Owner/Project");
+    let config =
+        |alias: &Policy| json!({"teams":{"first":{"app":p},"second":{"other":alias}}}).to_string();
+    assert!(Registry::parse_document(&config(&alias)).is_err());
+    alias.base = "release".into();
+    assert!(Registry::parse_document(&config(&alias)).is_ok());
+}
+
+#[test]
 fn selection_is_explicit_and_catalog_is_read_only() -> Result<()> {
     let t = factory_team();
     let p = assignment("owner/first");
@@ -522,13 +533,13 @@ fn run_local_publications(mode: &str) -> Result<()> {
         params![t.id, serde_json::to_vec(&t)?],
     )?;
     let projects = if legacy {
-        vec![None]
+        vec![None, None]
     } else {
-        vec![Some("first"), Some("second")]
+        vec![Some("first"), Some("second"), Some("first")]
     };
     let mut jobs = Vec::new();
     // Сначала запускаем все задачи одной команды через штатный интерфейс.
-    // Ограничение активных задач должно учитывать проект уже при записи в БД.
+    // Повторный запуск в том же проекте создаёт независимую задачу.
     for project in projects {
         let mut request = json!({"team":t.id,"message":"Изменение"});
         if let Some(id) = project {
@@ -542,8 +553,10 @@ fn run_local_publications(mode: &str) -> Result<()> {
         assert_eq!(j.team, t.id);
         assert_eq!(j.project.as_deref(), project);
         assert!(resolve(&t, &j)? == p);
-        assert!(ensure_available(&db, &t.id, project).is_err());
-        assert!(dispatch(&f, "start", &request).is_err());
+        assert!(
+            jobs.iter()
+                .all(|other| workspace_id(other) != workspace_id(&j))
+        );
         jobs.push(j);
     }
     let mut initial = String::new();
@@ -844,7 +857,7 @@ fn run_local_publications(mode: &str) -> Result<()> {
         for other in &jobs[index + 1..] {
             let saved = job(&db, &other.id)?;
             assert_eq!(saved.rev, other.rev);
-            assert_eq!(saved.state, "running");
+            assert_eq!(saved.state, other.state);
             assert_eq!(saved.stage, Stage::Publish);
             assert_eq!(saved.base, initial);
             assert_eq!(saved.head, other.head);
@@ -852,7 +865,7 @@ fn run_local_publications(mode: &str) -> Result<()> {
             assert_eq!(saved.policy, other.policy);
             assert_eq!(saved.project, other.project);
             assert!(saved.pr.is_none() && saved.merged.is_empty());
-            assert!(ensure_available(&db, &t.id, saved.project.as_deref()).is_err());
+            ensure_available(&db, &t.id, saved.project.as_deref())?;
         }
     }
     assert_eq!(delivered.len(), jobs.len());
@@ -863,9 +876,7 @@ fn run_local_publications(mode: &str) -> Result<()> {
         assert_eq!(saved.head, saved.merged);
         assert_eq!(saved.project, original.project);
     }
-    if !legacy {
-        assert_ne!(delivered[0], delivered[1]);
-    }
+    assert_ne!(delivered.first(), delivered.last());
     let final_workspace = Workspace::open(&f, &p, &workspace_id(jobs.last().unwrap()))?;
     let files = final_workspace.git(&["ls-tree", "-r", "--name-only", &current], "")?;
     assert!(files.lines().any(|path| path == "src/external.rs"));
@@ -913,7 +924,7 @@ fn project_migration_preserves_unrelated_partial_team_index() -> Result<()> {
 }
 
 #[test]
-fn active_job_exclusion_is_scoped_to_the_project() -> Result<()> {
+fn only_unbound_legacy_jobs_block_switching_project_modes() -> Result<()> {
     let db = Connection::open_in_memory()?;
     db.execute_batch("CREATE TABLE dev_jobs(team TEXT,state TEXT,doc BLOB)")?;
     let doc = serde_json::to_vec(&json!({"project":"first","policy":"pinned"}))?;
@@ -921,24 +932,29 @@ fn active_job_exclusion_is_scoped_to_the_project() -> Result<()> {
         "INSERT INTO dev_jobs VALUES('team','running',?)",
         params![doc],
     )?;
-    assert!(ensure_available(&db, "team", Some("first")).is_err());
+    ensure_available(&db, "team", Some("first"))?;
     ensure_available(&db, "team", None)?;
     ensure_available(&db, "team", Some("second"))?;
-    // Старая запись без поля project занимает только собственную область.
+    // Сохранённая политика позволяет одновременно исполнять оба режима.
     let legacy = serde_json::to_vec(&json!({"policy":"legacy"}))?;
     db.execute(
         "INSERT INTO dev_jobs VALUES('team','paused',?)",
         params![legacy],
     )?;
-    assert!(ensure_available(&db, "team", None).is_err());
-    assert!(ensure_available(&db, "team", Some("first")).is_err());
+    ensure_available(&db, "team", None)?;
+    ensure_available(&db, "team", Some("first"))?;
     ensure_available(&db, "team", Some("second"))?;
     db.execute(
         "UPDATE dev_jobs SET state='merged' WHERE state='running'",
         [],
     )?;
     ensure_available(&db, "team", Some("first"))?;
-    assert!(ensure_available(&db, "team", None).is_err());
+    ensure_available(&db, "team", None)?;
+    db.execute(
+        "UPDATE dev_jobs SET doc=? WHERE state='paused'",
+        params![serde_json::to_vec(&json!({}))?],
+    )?;
+    assert!(ensure_available(&db, "team", Some("first")).is_err());
     db.execute(
         "UPDATE dev_jobs SET state='stopped' WHERE state='paused'",
         [],

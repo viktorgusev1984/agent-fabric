@@ -592,7 +592,7 @@ else if(method==='POST' && path==='pulls'){
     }
     assert.fail('timeout waiting for '+id);
   }
-  return {answers,calls,request,mcp,git,until,db,url,
+  return {answers,calls,request,mcp,git,until,db,url,policy:settings.FABRIC_DEVELOPMENT_FILE!,
     enable:(team:string,files=['extra.ts'])=>writeFileSync(settings.FABRIC_MAINTENANCE_FILE!,JSON.stringify({team,files}))};
 }
 
@@ -676,10 +676,6 @@ test('baseline failure on the original tree never replaces post-change testing',
 test('parallel tests and independent reviews all have to finish before publishing',async t=>{
   const {answers,request,until,url}=await developmentFixture(t);
   await request('api/factories/watch/events',undefined,403,{origin:'https://other.invalid'});
-  const stream=await fetch(url+'api/factories/watch/events',{signal:AbortSignal.timeout(10000)});
-  assert.match(stream.headers.get('content-type')!,/text\/event-stream/);
-  const reader=stream.body!.getReader();
-  t.after(()=>reader.cancel().catch(()=>{}));
   answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review',auditor:'audit'}}));
   const team=await request('api/factories/create',{message:'build a software team'});
   const files=['index.ts','extra.ts'];
@@ -693,6 +689,11 @@ test('parallel tests and independent reviews all have to finish before publishin
     return {release,cb:async(d:any)=>{if(d.specialist===key)await gate;return pass}};
   });
   answers.push(edit,edit,stops[0].cb,stops[0].cb,stops[1].cb,stops[1].cb);
+  // Time the job notification independently of team creation.
+  const stream=await fetch(url+'api/factories/watch/events',{signal:AbortSignal.timeout(10000)});
+  assert.match(stream.headers.get('content-type')!,/text\/event-stream/);
+  const reader=stream.body!.getReader();
+  t.after(()=>reader.cancel().catch(()=>{}));
   const j=await request('api/factories/start',{team:team.id,message:'local-only work',category:'feature'});
   const notice=await reader.read();
   assert.match(new TextDecoder().decode(notice.value),/^data: ?refresh\n\n$/);
@@ -812,7 +813,7 @@ test('maintenance evaluates only aggregate signals while the source job continue
 });
 
 test('factory delegates after repeated failures and learns independently for the next job',async t=>{
-  const {answers,calls,request,mcp,git,until}=await developmentFixture(t);
+  const {answers,calls,request,mcp,git,until,policy}=await developmentFixture(t);
   const pass={verdicts:[true],reason:'ok'};
   const edit=(path:string,old:string,value:string)=>({summary:path,edits:[{path,old,new:value}]});
   const plan={criteria:['new value'],files:['index.ts','extra.ts']};
@@ -829,7 +830,10 @@ test('factory delegates after repeated failures and learns independently for the
     }
     return JSON.stringify(edit('extra.ts','untouched','second'));
   };
-  answers.push(concurrent,concurrent,...[edit('index.ts','initial','first'),pass,pass].map(x=>JSON.stringify(x)));
+  answers.push(concurrent,concurrent,...[
+    {strategy:'assign',assignments:[{role:'developer',slot:3,files:['index.ts'],instructions:'Replace initial in index.ts only',reason:'previous edit crossed scope'}]},
+    edit('index.ts','initial','first'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
   const job=mcp('factory_start',{team:team.id,message:'local-only change'}).structuredContent;
   const partial=await until(job.id,j=>j.adaptation.completed?.includes(1)&&j.adaptation.running?.includes(0));
@@ -838,6 +842,11 @@ test('factory delegates after repeated failures and learns independently for the
   release();
   const done=await until(job.id,j=>j.state==='merged');
   assert.deepEqual(done.adaptation.completed,[1,0]);
+  const replacement=calls.map(c=>JSON.parse(c.messages[1].content)).find(d=>d.assignment?.slot===3);
+  assert.deepEqual(Object.keys(replacement.files),['index.ts']);
+  assert.equal(replacement.assignment.instructions,'Replace initial in index.ts only');
+  assert.ok(done.timeline.some((e:any)=>e.kind==='retry'&&e.stage==='develop'));
+  assert.ok(done.timeline.some((e:any)=>e.kind==='handoff'&&e.workers.recovery.some((w:any)=>w.key==='developer#3'&&w.status==='running')));
   assert.equal(calls.filter(c=>JSON.parse(c.messages[1].content).specialist==='developer#2').length,1);
   assert.equal(git('show',done.merged+':index.ts'),'first');
   assert.equal(git('show',done.merged+':extra.ts'),'second');
@@ -847,9 +856,13 @@ test('factory delegates after repeated failures and learns independently for the
   assert.ok(done.history.some((e:any)=>e.role==='developer#2'));
   assert.equal(answers.length,0);
   answers.push(...[teamDef,{question:'Hold'}].map(x=>JSON.stringify(x)));
+  const original=read(policy);
+  writeFileSync(policy,JSON.stringify({...JSON.parse(original),base:'release'}));
+  git('branch','release');
   const another=await request('api/factories/create',{message:'another software team'});
   const other=await request('api/factories/start',{team:another.id,message:'different'});
   await until(other.id,j=>j.state==='paused');
+  writeFileSync(policy,original);
   let teams:any[]=[];
   for(let i=0;i<80;i++){
     teams=(await request('api/factories')).teams;
@@ -900,6 +913,38 @@ test('an unchanged rejected tree returns to the lead with evidence before anothe
   assert.equal(answers.length,0);
 });
 
+test('one project runs simultaneous MCP and HTTP jobs without sharing owner actions',async t=>{
+  const {answers,calls,request,mcp,until}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  await request('api/factories/create',{message:'duplicate'},409);
+  await request('api/factories/clone',{team:team.id},409);
+  assert.equal(calls.length,1);
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  const hold=async()=>{await gate;return JSON.stringify({question:'Clarify'})};
+  answers.push(hold,hold);
+  const a=mcp('factory_start',{team:team.id,message:'first'}).structuredContent;
+  const b=await request('api/factories/start',{team:team.id,message:'second'});
+  assert.notEqual(a.id,b.id);
+  try{
+    // Both planners must reach the model before either response is available.
+    for(let i=0;i<200&&calls.length<3;i++)await delay(50);
+    assert.equal(calls.length,3);
+    const index=await request('api/factories');
+    assert.equal(index.teams.length,1);
+    assert.deepEqual(index.teams[0].jobs.map((j:any)=>[j.id,j.state]),[[b.id,'running'],[a.id,'running']]);
+  }finally{release()}
+  const first=await until(a.id,j=>j.state==='paused');
+  const second=await until(b.id,j=>j.state==='paused');
+  await request('api/factories/stop',{job:a.id,rev:first.rev});
+  assert.deepEqual(await request('api/factories/'+b.id),second);
+  answers.push(JSON.stringify({question:'Confirm'}));
+  await request('api/factories/message',{job:b.id,rev:second.rev,message:'only second'});
+  assert.deepEqual((await until(b.id,j=>j.state==='paused')).messages,['second','only second']);
+  assert.equal((await request('api/factories/'+a.id)).state,'stopped');
+});
+
 test('development MCP delegates to the worker, rechecks revisions and merges only the reviewed tree', async t => {
   const {answers,calls,request,mcp,git,until}=await developmentFixture(t);
   const patch=(old:string,value:string)=>({summary:'update',edits:[{path:'index.ts',old,new:value}]});
@@ -914,7 +959,6 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
   const team=await request('api/factories/create',{message:'build a software team'});
   assert.equal(mcp('factory_list',{}).structuredContent.teams[0].id,team.id);
   const job=mcp('factory_start',{team:team.id,message:'local-only change'}).structuredContent;
-  await request('api/factories/start',{team:team.id,message:'duplicate'},409);
   const paused=await until(job.id,j=>j.state==='paused');
   await request('api/factories/resume',{job:job.id,rev:job.rev},409);
   await request('api/factories/message',{job:job.id,rev:paused.rev,message:'final'});
@@ -1324,7 +1368,8 @@ console.log(JSON.stringify([{type:'result',subtype:'success',is_error:false,
   result:${JSON.stringify(JSON.stringify(team))},stats:{tools:{totalCalls:0}}}]));
 `);
   for(const name of ['','other','other,work']){
-    const result=JSON.parse(execFileSync(bin,['--home',dir,'mcp','--development'],{
+    // Each approval profile creates its own factory for the same project.
+    const result=JSON.parse(execFileSync(bin,['--home',home(t),'mcp','--development'],{
       env:{...settings,FABRIC_DEVELOPMENT_FILE:policy,FABRIC_DEVELOPMENT_AUTO_EDIT:name},
       encoding:'utf8',input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',
         params:{name:'factory_create',arguments:{message:'Build software',client:'work'}}})+'\n'

@@ -31,6 +31,7 @@ fn validate_assignment(p: &Policy) -> Result<()> {
 impl Registry {
     fn parse_document(raw: &str) -> Result<Self> {
         let registry: Self = serde_json::from_value(parse(raw)?)?;
+        let mut owners = HashMap::new();
         for (team, projects) in &registry.teams {
             ensure!(
                 re!(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$").is_match(team),
@@ -42,6 +43,12 @@ impl Registry {
                     "Некорректный идентификатор проекта"
                 );
                 validate_assignment(p)?;
+                ensure!(
+                    owners
+                        .insert(destination(p), team)
+                        .is_none_or(|owner| owner == team),
+                    "Один проект назначен нескольким фабрикам"
+                );
                 ensure!(
                     !p.repository.to_ascii_lowercase().ends_with(".git"),
                     "Укажите репозиторий без суффикса .git"
@@ -111,7 +118,7 @@ pub(super) fn select(
     Ok((None, p))
 }
 
-// Старые базы ограничивают число открытых задач всей фабрики.
+// В старых базах уникальность действовала на команду или на пару команда-проект.
 // Сохраняем имя индекса, чтобы повторная инициализация базы через
 // CREATE UNIQUE INDEX IF NOT EXISTS не восстановила прежнее ограничение.
 pub(super) fn migrate_open_job_index(db: &Connection) -> Result<()> {
@@ -122,11 +129,9 @@ pub(super) fn migrate_open_job_index(db: &Connection) -> Result<()> {
     let indexes = db
         .prepare(
             "SELECT i.name, s.sql FROM pragma_index_list('dev_jobs') AS i
-             CROSS JOIN pragma_index_info(i.name) AS c
              JOIN sqlite_master AS s ON s.type='index' AND s.name=i.name
              WHERE i.origin='c' AND i.[unique]=1 AND i.partial=1
-               AND s.tbl_name='dev_jobs'
-             GROUP BY i.name, s.sql HAVING count(*)=1 AND min(c.name)='team'",
+               AND s.tbl_name='dev_jobs'",
         )?
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -135,17 +140,21 @@ pub(super) fn migrate_open_job_index(db: &Connection) -> Result<()> {
     for (name, sql) in indexes {
         // Другие частичные ограничения команды не относятся к открытым задачам.
         // Регистр SQL-ключевых слов несущественен, но значения состояний точны.
-        if !re!(r"(?i:\bon\s+dev_jobs\s*\(\s*team\s*\)\s*where\s+state\s+not\s+in)\s*\(\s*'merged'\s*,\s*'stopped'\s*\)\s*;?\s*$")
-            .is_match(&sql)
+        if !re!(r"(?x)
+            (?i:\bon\s+dev_jobs\s*\(\s*team\s*
+              (?:,\s*coalesce\s*\(\s*json_extract\s*\(
+                \s*cast\s*\(\s*doc\s+as\s+text\s*\)\s*,\s*'(?-i:\$\.project)'\s*
+              \)\s*,\s*''\s*\)\s*)?
+            \)\s*where\s+state\s+not\s+in)
+            \s*\(\s*'merged'\s*,\s*'stopped'\s*\)\s*;?\s*$")
+        .is_match(&sql)
         {
             continue;
         }
         let name = name.replace('"', "\"\"");
         db.execute_batch(&format!(
             r#"DROP INDEX "{name}";
-               CREATE UNIQUE INDEX "{name}" ON dev_jobs(
-                   team, COALESCE(json_extract(CAST(doc AS TEXT), '$.project'), '')
-               ) WHERE state NOT IN ('merged','stopped');"#
+               CREATE INDEX "{name}" ON dev_jobs(team) WHERE state NOT IN ('merged','stopped');"#
         ))?;
     }
     if let Some(tx) = tx {
@@ -154,8 +163,7 @@ pub(super) fn migrate_open_job_index(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-// Одна открытая задача на проект. Прежняя конфигурация с сохранённой
-// привязкой занимает отдельное назначение, как и в индексе SQLite.
+// Задачи из старых баз без привязки нельзя смешивать с другим режимом назначения.
 pub(super) fn ensure_available(db: &Connection, team: &str, project: Option<&str>) -> Result<()> {
     #[derive(Deserialize)]
     struct Active {
@@ -164,9 +172,7 @@ pub(super) fn ensure_available(db: &Connection, team: &str, project: Option<&str
         #[serde(default)]
         policy: String,
     }
-    if project.is_some() {
-        migrate_open_job_index(db)?;
-    }
+    migrate_open_job_index(db)?;
     let mut query = db.prepare(
         "SELECT CAST(doc AS BLOB) FROM dev_jobs WHERE team=? AND state NOT IN ('merged','stopped')",
     )?;
@@ -175,9 +181,9 @@ pub(super) fn ensure_available(db: &Connection, team: &str, project: Option<&str
         let mixed = project.is_none() != active.project.is_none();
         // Без сохранённой привязки нельзя безопасно разграничить старый
         // режим и назначения реестра.
-        if active.project.as_deref() == project || (mixed && active.policy.is_empty()) {
+        if mixed && active.policy.is_empty() {
             return Err(conflict(
-                "У фабрики есть открытая задача этого проекта. Дополните её или остановите",
+                "Завершите старую задачу без привязки перед сменой режима проектов",
             ));
         }
     }
@@ -375,10 +381,29 @@ pub(super) fn check_tree(j: &Job, w: &Workspace) -> Result<()> {
     check_index(&j.base, w)
 }
 
-fn destination(p: &Policy) -> String {
-    let repository = p.repository.to_ascii_lowercase();
+// Привязка фабрики и блокировка публикации используют один ключ.
+fn project_key(repository: &str, base: &str) -> String {
+    let repository = repository.to_ascii_lowercase();
     let repository = repository.strip_suffix(".git").unwrap_or(&repository);
-    hash(&json!(["github.com", repository, p.base]))
+    hash(&json!(["github.com", repository, base]))
+}
+
+fn destination(p: &Policy) -> String {
+    project_key(&p.repository, &p.base)
+}
+
+// В старых базах оставляем историю копий доступной. Новые задачи
+// принимает первая созданная фабрика этого назначения.
+pub(super) fn owner(db: &Connection, p: &Policy) -> Result<Option<String>> {
+    let key = destination(p);
+    let mut statement = db.prepare("SELECT doc FROM dev_teams ORDER BY rowid")?;
+    for doc in statement.query_map([], |row| row.get::<_, Vec<u8>>(0))? {
+        let t: Team = serde_json::from_slice(&doc?)?;
+        if project_key(&t.repository, &t.base) == key {
+            return Ok(Some(t.id));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn destination_lock(f: &Factory, p: &Policy) -> Result<fs::File> {
@@ -640,26 +665,14 @@ mod publication_tests {
             |row| row.get(0),
         )?;
         assert!(paused_sql.contains("WHERE state='paused'"));
-        assert!(ensure_available(&db, "team", Some("a")).is_err());
-        assert!(ensure_available(&db, "team", Some("b")).is_err());
-        assert!(ensure_available(&db, "team", None).is_err());
-        assert!(insert("duplicate", Some("a"), "running").is_err());
+        insert("same-project", Some("a"), "running")?;
+        // Повторная инициализация старым клиентом не возвращает ограничение.
         db.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS dev_jobs_open_test ON dev_jobs(team)
-                 WHERE state NOT IN ('merged','stopped');
-             UPDATE dev_jobs SET state='merged' WHERE id='first';",
+                 WHERE state NOT IN ('merged','stopped');",
         )?;
-        ensure_available(&db, "team", Some("a"))?;
-        insert("next", Some("a"), "running")?;
-        assert!(ensure_available(&db, "team", Some("b")).is_err());
-        db.execute(
-            "UPDATE dev_jobs SET state='stopped' WHERE state='running'",
-            [],
-        )?;
-        ensure_available(&db, "team", None)?;
-        insert("legacy", None, "running")?;
-        assert!(ensure_available(&db, "team", Some("a")).is_err());
-        assert!(insert("legacy_duplicate", None, "paused").is_err());
+        insert("another", Some("a"), "running")?;
+        assert!(ensure_available(&db, "team", None).is_err());
         Ok(())
     }
 
