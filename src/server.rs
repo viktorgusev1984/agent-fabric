@@ -96,6 +96,13 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
                 include_str!("../dist/factories.js"),
             ));
         }
+        #[cfg(web_assets)]
+        ["timeline.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/timeline.js"),
+            ));
+        }
         ["agents"] => {
             return Ok(asset(
                 "text/html; charset=utf-8",
@@ -280,6 +287,20 @@ async fn route(f: Factory, r: Request) -> Result<Response> {
         return Err(Status(403, "Только запросы из локальной консоли").into());
     }
     let path = r.uri().path().to_string();
+    if r.method() == "GET" && path == "/api/factories/watch/events" {
+        use axum::response::sse::{Event, KeepAlive, Sse};
+        let changes = development::CHANGES.subscribe();
+        let stream = futures_util::stream::unfold(changes, |mut rx| async move {
+            rx.changed().await.ok()?;
+            Some((
+                Ok::<_, std::convert::Infallible>(Event::default().data("refresh")),
+                rx,
+            ))
+        });
+        return Ok(Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
     let key = if path.trim_start_matches('/') == "api/agents/goals"
         && h.contains_key("idempotency-key")
     {

@@ -5,7 +5,12 @@ mod adaptation;
 mod cycle;
 mod delivery;
 mod maintenance;
+mod timeline;
 mod workspace;
+
+// SSE is a wake-up signal only. Slow/disconnected clients catch up from SQLite.
+pub(super) static CHANGES: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
 use workspace::Workspace;
 
 #[derive(Serialize, Deserialize)]
@@ -87,6 +92,12 @@ struct Job {
     requirements: Vec<String>,
     files: Vec<String>,
     history: Vec<V>,
+    #[serde(default)]
+    timeline: std::collections::VecDeque<timeline::Frame>,
+    #[serde(default)]
+    role_keys: Vec<String>,
+    #[serde(skip)]
+    pending_operations: Vec<timeline::Operation>,
     tree: String,
     base: String,
     head: String,
@@ -121,6 +132,9 @@ impl Job {
             requirements: vec![],
             files: vec![],
             history: vec![],
+            timeline: Default::default(),
+            role_keys: t.roles.keys().cloned().collect(),
+            pending_operations: Vec::new(),
             tree: String::new(),
             base: String::new(),
             head: String::new(),
@@ -157,9 +171,29 @@ impl Job {
     }
     fn save(&mut self, db: &Connection) -> Result<()> {
         let old = self.rev;
+        let frame = self.checkpoint();
+        let changed = frame.is_some();
+        let mut removed = None;
+        if let Some(frame) = frame {
+            self.timeline.push_back(frame);
+            if self.timeline.len() > timeline::WINDOW {
+                removed = self.timeline.pop_front();
+            }
+        }
         let result = self.persist(db);
         if result.is_err() {
             self.rev = old;
+            if changed {
+                self.timeline.pop_back();
+                if let Some(frame) = removed {
+                    self.timeline.push_front(frame);
+                }
+            }
+        } else if changed {
+            self.pending_operations.clear();
+            if db.is_autocommit() {
+                CHANGES.send_replace(());
+            }
         }
         result
     }
@@ -441,6 +475,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
     }
     j.save(&tx)?;
     tx.commit()?;
+    CHANGES.send_replace(());
     status(f, &j.id)
 }
 

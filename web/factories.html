@@ -23,27 +23,63 @@
     #diagram > .row + p {margin:6px 0 14px}
     #taskName {font-size:15px;white-space:pre-line;line-height:1.5;margin:6px 0 0}
     #progress {font-size:13px;color:var(--muted)}
-    .task-map {position:relative;display:grid;gap:20px;margin-top:12px;padding:16px 27px 16px 12px;border:1px solid var(--line);border-radius:14px;background:radial-gradient(#dce3f0 .8px,transparent 1px) 0 0/14px 14px,#f8faff}
-    .task-map svg {position:absolute;width:100%;height:100%;pointer-events:none;stroke:#8da1c1;fill:none;stroke-width:1.6}
-    .canvas {overflow-x:auto}
-    .task-map {min-width:max-content}
-    .tier {position:relative;display:flex;justify-content:center;gap:8px;min-width:max-content}
-    .tier button {width:clamp(124px,12vw,165px)}
-    .tier:has(> :only-child) button {width:205px}
-    .tier button {flex:none;max-width:245px;min-width:0;display:grid;align-content:start;justify-items:start;text-align:left;gap:3px;padding:6px 9px;overflow-wrap:anywhere;box-shadow:0 2px 4px #16254a09}
+    .canvas {overflow:auto}
+    .task-map {
+      position:relative;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));
+      align-items:center;gap:32px;min-width:1060px;min-height:290px;
+      padding:58px 18px 78px;border:1px solid var(--line);border-radius:14px;
+      background:radial-gradient(#d2dff4 1px, transparent 1px) 0 0/19px 19px,#f6f9ff
+    }
+    .task-map svg {position:absolute;inset:0;width:100%;height:100%;pointer-events:none;stroke:#96aaca;fill:none;stroke-width:1.6}
+    .tier {display:grid;gap:12px;min-width:0}
+    .tier > small {position:absolute;top:17px;font:600 12px monospace;letter-spacing:.025em;text-transform:uppercase;color:#556783}
+    .tier:has(.active) > small {color:var(--blue)}
+    .tier button {position:relative;min-width:0;display:grid;justify-content:stretch;justify-items:start;text-align:left;gap:5px;padding:12px 10px;overflow-wrap:anywhere;box-shadow:0 3px 4px #16254a09}
+    .tier button > * {min-width:0;max-width:100%}
     .tier small {font-size:12px}
     .tier .active {border-color:var(--blue);box-shadow:0 0 0 3px #3857dc17}
     .active small {color:var(--blue)}
     .tier .passed {border-color:#9dd6c5}
     .passed small {color:#067354}
     .tier .hold {background:#fff7e5;border-color:#deb255}
+    .tier .failed,.cexec.failed {background:#fff0f1;border-color:#ba4051}
+    .failed small {color:var(--danger)}
     .tier em {font-weight:600;font-style:normal;font-size:11px;color:#6641be;background:#f1ebff;border-radius:4px;padding:1px 6px}
-    .tier span {max-width:100%;font-size:12px;color:#526682;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    .tier button[aria-pressed=true] {outline:2px solid var(--blue)}
+    .tier span {font:12px monospace;color:#526682;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .tier button[aria-pressed=true] {outline:2px solid var(--blue);outline-offset:3px}
+    .tier .active small::before,.cexec.active small::before {
+      content:'';display:inline-block;width:10px;height:10px;vertical-align:-2px;margin-right:6px;
+      border-radius:50%;border:2px solid #cad6ff;border-top-color:var(--blue);border-right-color:var(--blue)
+    }
+    @media(prefers-reduced-motion:no-preference){
+      .tier .active small::before,.cexec.active small::before {animation:orbit 1.15s linear infinite}
+    }
+    @keyframes orbit {to{transform:rotate(360deg)}}
+    .frozen .active small::before {animation:none}
+    #applied {position:absolute;bottom:15px;left:16px;color:#6641be;font-weight:600;font-size:13px}
+    #loop {position:absolute;bottom:15px;left:25%;right:10%;text-align:center;color:#944505;font-size:13px;font-weight:600}
+    #mapTools {margin:16px 0 12px;gap:8px}
+    #mapTools button {transition:none}
+    #mapTools button[aria-pressed=true] {background:#243d9f;border-color:#243d9f;color:white}
+    #mapTools button:disabled,#player button:disabled {cursor:default}
+    #eventLine {margin-top:12px;overflow-wrap:anywhere}
+    #eventLine strong {color:#2645ad}
+    #eventLine.rework strong {color:#a34809}
+    #eventLine.experience strong,#learned {color:#6440ad}
+    #eventLine p {white-space:pre-line;max-height:100px;overflow:auto;color:var(--ink);font-size:15px;margin-top:4px}
+    #player {margin:12px 0;gap:8px}
+    #seek {flex:1 1 200px;min-width:120px;padding:0;accent-color:var(--blue);cursor:pointer}
+    #counter {font:13px monospace}
+    #overview {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:14px;margin-top:16px}
+    #overview button {display:grid;text-align:left;justify-content:stretch;overflow-wrap:anywhere;padding:16px}
+    #learned {background:#f3efff;border:1px solid #ded5fc;border-radius:9px;padding:8px 12px;box-shadow:none}
+    #operations {margin-top:12px}
+    #operations details {padding:8px 0;border-top:1px solid #d5dff2}
+    #operations summary {overflow-wrap:anywhere}
+    #operations p {overflow-wrap:anywhere}
     #detail {margin-top:8px;background:#eff3ff;border-radius:10px;padding:12px}
     #detail p,#appointments p {margin-top:5px;white-space:pre-line}
     #appointments {margin:10px 0}
-    #loop {color:#93510a;font-size:13px;margin-left:auto}
     #experience {padding:12px 0;border-top:1px solid var(--line);font-size:14px;margin-top:18px}
     #experience p {margin:6px 0}
     .badges {display:flex;gap:8px;flex-wrap:wrap}
@@ -85,10 +121,15 @@
     dialog#expanded::backdrop{background:rgba(18,27,45,.4)}
     #expandedSlot{flex:1;min-height:0;overflow:auto}
     #expandedSlot > .card{border:0;background:none;padding:0}
-    .full{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:22px;align-items:start;margin-top:16px}
-    .full-flow{min-width:0}
-    .full-side{max-height:72vh;overflow:auto;display:grid;gap:16px;padding-right:8px;min-width:0}
-    @media(max-width:900px){.full{grid-template-columns:minmax(0,1fr)}.full-side{max-height:none;overflow:visible}}
+    .full-flow {min-width:0}
+    .full-flow > .row:first-of-type {margin:10px 0}
+    .full-side {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(275px,100%),1fr));gap:16px;align-items:start;margin-top:14px}
+    .full-side > * {min-width:0;overflow-wrap:anywhere}
+    #experience,#detail,#appointments {margin:0;border:0;padding:10px}
+    #detail {grid-column:1/-1}
+    #expandedSlot {margin-top:12px}
+    #expandedSlot > .card {padding:14px;border:1px solid var(--line);background:white;box-shadow:none}
+    @media(max-width:760px){dialog#expanded{padding:8px}#expandedSlot > .card{padding:10px}#mapTools .fill{display:none}#mapTools{gap:6px;justify-content:space-between}#mapTools .controls{width:100%;justify-content:center}.full-flow > .row:first-of-type{display:grid;gap:3px}#mapTools button{padding:6px 9px}}
   </style>
 </head>
 <body>
@@ -119,11 +160,40 @@
       <section id="diagram" class="card" hidden>
         <div class="row"><h2 class="fill" id="title"></h2><strong id="state" role="status" aria-live="polite"></strong></div>
         <p id="repo"></p>
+        <div class="row" id="mapTools" aria-label="Режим схемы">
+          <button id="design">Устройство</button>
+          <button id="current">Сейчас</button>
+          <button id="replay">История</button>
+          <button id="editDesign" hidden>Изменить роли</button>
+          <span class="fill"></span>
+          <div class="row controls">
+          <button id="zoomOut" aria-label="Уменьшить">−</button>
+          <button id="fit" aria-label="Сбросить масштаб">100%</button>
+          <button id="zoomIn" aria-label="Увеличить">+</button>
+          </div>
+        </div>
         <div class="full">
           <div class="full-flow">
             <a class="link" id="sourceJob" hidden></a>
-            <div class="row"><span id="progress" role="status"></span><span id="loop"></span></div>
-            <div class="canvas"><div id="flow" class="task-map" aria-label="Схема задачи"></div></div>
+            <div class="row"><strong class="fill" id="mapTask"></strong><small id="progress"></small></div>
+            <div class="canvas" tabindex="0" aria-label="Прокрутка схемы">
+              <div id="flow" class="task-map" aria-label="Схема задачи">
+                <svg aria-hidden="true"></svg>
+                <span id="loop"></span><span id="applied" hidden>↗ Применён опыт команды</span>
+              </div>
+            </div>
+            <div id="eventLine" role="status"></div>
+            <div id="player" class="row" hidden>
+              <button id="back" aria-label="Предыдущее событие">←</button>
+              <button id="play">Пуск</button>
+              <button id="next" aria-label="Следующее событие">→</button>
+              <input id="seek" type="range" min="0" value="0" aria-label="Событие">
+              <output id="counter" for="seek"></output>
+              <select id="speed" aria-label="Скорость воспроизведения">
+                <option value="0.5">0,5×</option><option value="1" selected>1×</option>
+                <option value="2">2×</option><option value="4">4×</option>
+              </select>
+            </div>
           </div>
           <div class="full-side">
             <details id="taskDetails"><summary>Задание</summary><h3 id="taskName"></h3></details>
@@ -153,7 +223,8 @@
   </div>
 </main>
 <dialog id="expanded" aria-label="Полная схема">
-  <div class="row"><h2 class="fill">Полная схема</h2><button id="collapse" class="primary">Свернуть</button></div>
+  <div class="row"><button id="allTeams" aria-pressed="false">Все фабрики</button><h2 class="fill">Схема фабрики</h2><button id="collapse" class="primary">Свернуть</button></div>
+  <div id="overview" hidden></div>
   <div id="expandedSlot"></div>
 </dialog>
 </body></html>

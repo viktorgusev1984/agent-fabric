@@ -1,0 +1,105 @@
+// Pure projection shared by the small map, live view and read-only replay.
+export type Worker = {key:string;title:string;status:string};
+export type Log = {parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string};
+type Workers = Record<string,Worker[]>;
+type Batch = {completed?:number[];running?:number[];failed?:number[]};
+type Operation = {
+  role:string;name:string;elapsed_us:number;tokens:number|null;cost_micros:number|null;ok:boolean;
+};
+export type Frame = Batch & {
+  operations?:Operation[];
+  seq:number;time:string;from:string|null;stage:string;state:string;iteration:number;
+  kind:string;history_len:number;parts:number;pr:number|null;workers:Workers;
+};
+export type Summary = {id:string;state:string;stage:string;title:string;rev:number};
+export type Job = Summary & {
+  improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];
+  adaptation?:Batch & {current:number;parts:string[][];setbacks:number};
+  team:string;iteration:number;history:Log[];url:string|null;pr:number|null;merged:string;
+  files:string[];workers?:Workers;timeline?:Frame[];role_keys?:string[];
+};
+export const labels:Record<string,string> = {
+  assess:'Оценка улучшения',ready:'Локальный коммит',skipped:'Изменений не требуется',
+  merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',
+  check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'
+};
+export const label = (j:Pick<Summary,'state'|'stage'>)=>labels[j.state]??labels[j.stage]??j.stage;
+export const columns = ['План','Разработка','Проверки','Тестирование','Ревью','Результат'];
+export function column(stage:string){
+  return ['plan','develop','check','test','critic','publish'].indexOf(
+    stage==='assess'?'plan':stage==='merge'?'publish':stage);
+}
+
+// Only project data known at this revision. A later PR, file selection or
+// approval must never appear when seeking backwards.
+export function atFrame(j:Job,f:Frame):Job {
+  const history=j.history.slice(0,f.history_len);
+  const parts=f.parts ? history.filter(e=>e.parts).at(-1)?.parts??[] : [];
+  return {
+    id:j.id,team:j.team,title:j.title,rev:f.seq,state:f.state,stage:f.stage,iteration:f.iteration,
+    timeline:j.timeline?.filter(e=>e.seq<=f.seq),
+    improvement:j.improvement,history,pr:f.pr,url:f.pr?j.url:null,workers:f.workers,role_keys:j.role_keys,
+    messages:history.filter(e=>e.role==='owner').map(e=>e.text),head:'',merged:'',files:[],
+    adaptation:{parts,current:f.completed?.length??0,completed:f.completed,running:f.running,failed:f.failed,setbacks:0}
+  };
+}
+
+export type Card = {key:string;title:string;status:string;state:string;files:string[];invited:boolean};
+export function graph(roles:string[],j?:Job):Card[][] {
+  const a=j?.adaptation, parts=a?.parts??[];
+  const active=!j?-1:['merged','ready'].includes(j.state)?6:column(j.stage);
+  function card(i:number,key:string,title:string,files:string[]=[],worker?:string):Card {
+    let status=j?'Ожидает':'По плану',state='';
+    if(i<active||worker==='passed'||(j?.state==='skipped'&&i===0)){
+      state='passed';status='✓ Готово';
+    }else if(j&&i===active&&j.state!=='running'){
+      state='hold';status=label(j);
+    }else if(worker==='failed'){
+      state='failed';status='! Ошибка';
+    }else if(j&&i===active&&worker!=='waiting'){
+      state='active';status='В работе';
+    }
+    if(j?.timeline?.at(-1)?.kind==='rework'&&i===1&&!state){
+      state='hold';status='↶ На доработку';
+    }
+    return {key,title,status,state,files,invited:key.startsWith('developer#')&&key!=='developer#1'};
+  }
+  const developers=parts.length?parts.map((files,i)=>{
+    const n=parts.length===1?2:i+1;
+    const passed=a?.completed?.includes(i)||(!a?.completed?.length&&i<(a?.current??0));
+    const status=passed?'passed':a?.failed?.includes(i)?'failed':a?.running?.includes(i)?'running':'waiting';
+    return card(1,'developer#'+n,'Разработчик '+n,files,status);
+  }):[card(1,'developer','Разработчик',j?.files)];
+  function workers(stage:string,fallback:Card[]){
+    const list=j?.workers?.[stage];
+    return list?.length?list.map((w,i)=>card(column(stage),w.key,w.title,
+      w.key.startsWith('tester#')?parts[i]:[],w.status)):fallback;
+  }
+  const reviewers=roles.filter(k=>!['lead','developer','tester'].includes(k))
+    .map(k=>card(4,k,k==='critic'?'Критик':k));
+  const result=j?.improvement&&!j.improvement.auto_merge?'Локальный коммит':j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR';
+  return [[card(0,'lead','Руководитель')],developers,
+    workers('check',[card(2,'system','Общие проверки')]),
+    workers('test',[card(3,'tester','Тестировщик')]),
+    workers('critic',reviewers),[card(5,'github',result)]];
+}
+
+export function transition(f:Frame){
+  const from=column(f.from??''), to=column(f.stage);
+  if(from<0||to<0||f.kind==='snapshot'||f.state!=='running')return;
+  if(f.kind==='rework'&&to===1)return {from,to,kind:'rework'};
+  if(to===from+1)return {from,to,kind:f.kind==='experience'?'experience':'forward'};
+}
+
+// SSE may coalesce a handoff and several worker updates. Animate it only if
+// the displayed source and destination still match the recorded transition.
+export function liveHandoff(events:Frame[],previous?:number){
+  const pos=events.findIndex(e=>e.seq===previous);
+  if(pos<0)return;
+  const changes=events.slice(pos+1);
+  const last=changes.at(-1);
+  if(last?.state!=='running')return;
+  const moves=changes.filter(e=>e.stage!==e.from||e.kind==='rework');
+  const move=moves[0];
+  if(moves.length===1&&move.from===events[pos].stage&&move.stage===last.stage&&transition(move))return move;
+}

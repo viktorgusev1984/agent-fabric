@@ -1,14 +1,12 @@
-type Summary={id:string;state:string;stage:string;title:string;rev:number};
+import {atFrame,column,columns,graph,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
+import type {Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
-type Job=Summary & {improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];adaptation?:{current:number;completed?:number[];running?:number[];failed?:number[];parts:string[][];setbacks:number};team:string;iteration:number;history:{parts?:string[][];role:string;text:string;iteration:number;time:string}[];url:string|null;pr:number;merged:string;files:string[];workers?:Record<string,{key:string;title:string;status:string}[]>};
-type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string};jobs:Summary[];improvements?:Summary[]};
+type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
 type Index={target:{repository:string;base:string;paths:string[]}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
 const names:Record<string,string>={lead:'Руководитель',tester:'Тестировщик',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
-const labels:Record<string,string>={assess:'Оценка улучшения',ready:'Локальный коммит',skipped:'Изменений не требуется',merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'};
-const label=(j:Summary)=>labels[j.state]??labels[j.stage];
 let job:Job|undefined,team:Team|undefined,creating=false,busy=false,epoch=0,expanded=false,diagramAnchor:ChildNode|null=null,lastFocus:HTMLElement|null=null,lastScrollY=0;
 function node(tag:string,text:string,cls=''){
   const n=document.createElement(tag); n.textContent=text; n.className=cls; return n;
@@ -31,22 +29,24 @@ function staffing(t:Team,j?:Job){
   const history=j?.history??[];
   const events=history.filter(e=>e.parts||e.role==='lead'&&/Назначил разработчиков|подключил помощь|Разделил работу/.test(e.text));
   const hired=parts.length===1?1:Math.max(0,parts.length-1);
-  const returns=history.filter(e=>e.role!=='owner'&&e.text.startsWith('На доработку.')).length;
+  const returns=history.filter(e=>e.kind==='rework'||(!e.kind&&e.role!=='owner'&&e.text.startsWith('На доработку.'))).length;
   const source=el('sourceJob') as HTMLAnchorElement;
   source.hidden=!j?.improvement;
   if(j?.improvement){
     source.href='#'+j.improvement.source;
     source.textContent='← Исходная задача';
   }
-  el('taskName').textContent=j?.improvement?'В фоне · '+j.messages[0]:history.find(e=>e.role==='owner')?.text??'Состав фабрики';
-  el('progress').textContent='Приглашено сейчас — '+hired+(parts.length?' · Готово частей '+a!.current+' из '+parts.length:'');
+  el('taskName').textContent=j?.improvement?'В фоне · '+(j.messages[0]??'Оценка улучшения'):history.find(e=>e.role==='owner')?.text??'Состав фабрики';
+  el('progress').textContent=parts.length?'Готово частей '+a!.current+' из '+parts.length+' · Приглашено '+hired:'';
   el('loop').textContent='↶ Возвратов на доработку — '+returns;
   el('appointments').hidden=!events.length;
   el('hires').replaceChildren(...events.map(e=>node('p',new Date(e.time).toLocaleString('ru')+' · '+e.text+
     (e.parts??[]).map((files,i)=>'\nРазработчик '+(e.parts!.length===1?2:i+1)+' — '+files.join(', ')).join(''))));
   const e=t.experience;
   const box=el('experience');
-  box.replaceChildren(node('strong','Фоновый анализ команды'));
+  const badge=node('strong','Опыт команды · '+(e?.learned.length??0)+' файлов');
+  badge.id='learned';
+  box.replaceChildren(badge);
   if(!e?.reviewed){
     box.append(node('p','Опыт появится после анализа завершённых слияний.'));
     return;
@@ -60,107 +60,170 @@ function staffing(t:Team,j?:Job){
     box.append(details);
   }
 }
-let selected='';
-const svgNS='http://www.w3.org/2000/svg';
-function connect(){
-  const flow=el('flow'),svg=flow.querySelector('svg');
-  if(!svg||!flow.offsetWidth)return;
+type Mode='design'|'current'|'replay';
+let mode:Mode='current',selected='',cursor=0,timer=0,zoom=100;
+let teams:Team[]=[],recording:Job|undefined;
+const seek=el('seek') as HTMLInputElement;
+const btn=(id:string)=>el(id) as HTMLButtonElement;
+const svg=el('flow').querySelector('svg')!;
+const motion=matchMedia('(prefers-reduced-motion: reduce)');
+let animation=0;
+function cancelMotion(){
+  cancelAnimationFrame(animation);
+  svg.querySelectorAll('.moving').forEach(n=>n.remove());
+}
+function connect(frame?:Frame){
+  if(!svg.clientWidth)return;
+  cancelMotion();
   svg.replaceChildren();
+  const route=frame&&transition(frame);
   const bounds=svg.getBoundingClientRect();
-  const rows=[...flow.querySelectorAll('.tier')].map(row=>[...row.children].map(c=>{
-    const b=c.getBoundingClientRect();
-    return {x:b.left+b.width/2-bounds.left,y:b.top-bounds.top,end:b.bottom-bounds.top,right:b.right-bounds.left};
-  }));
-  function line(d:string,loop=false){
-    const path=document.createElementNS(svgNS,'path');
+  const scale=svg.clientWidth/bounds.width;
+  const rows=[...el('flow').querySelectorAll<HTMLElement>('.tier')].map(row=>
+    [...row.querySelectorAll('button')].map(b=>{
+      const rect=b.getBoundingClientRect();
+      return {x:(rect.left-bounds.left)*scale,y:(rect.top+rect.height/2-bounds.top)*scale,
+        end:(rect.right-bounds.left)*scale};
+    }));
+  if(rows.length!==6||rows.some(r=>!r.length))return;
+  const markers:{path:SVGPathElement;dot:SVGCircleElement;length:number}[]=[];
+  function line(d:string,active=false,color='#3458dc',dashed=false){
+    const path=document.createElementNS(svg.namespaceURI!,'path') as SVGPathElement;
     path.setAttribute('d',d);
-    if(loop){path.setAttribute('stroke','#bf7625');path.setAttribute('stroke-dasharray','5 3')}
-    svg!.append(path);
+    path.setAttribute('stroke',active?color:dashed?'#bd722c':'#96aaca');
+    if(dashed)path.setAttribute('stroke-dasharray','5 5');
+    svg.append(path);
+    if(!active||motion.matches)return;
+    const dot=document.createElementNS('http://www.w3.org/2000/svg','circle');
+    dot.setAttribute('r','6');dot.setAttribute('fill',color);dot.setAttribute('stroke','white');
+    dot.classList.add('moving');dot.setAttribute('visibility','hidden');
+    if(!dashed)path.classList.add('moving');
+    svg.append(dot);
+    markers.push({path,dot,length:path.getTotalLength()});
   }
+  const junction=(rows[0][0].end+rows[1][0].x)/2;
   for(let i=1;i<rows.length;i++){
-    const upper=rows[i-1],lower=rows[i];
-    const y=(upper[0].end+lower[0].y)/2;
-    const xs=upper.concat(lower).map(p=>p.x);
-    line('M'+Math.min(...xs)+' '+y+' H'+Math.max(...xs));
-    for(const p of upper)line('M'+p.x+' '+p.end+' V'+y);
-    for(const p of lower)line('M'+p.x+' '+y+' V'+p.y+' m-4 -5 l4 5 4 -5');
-  }
-  // Route feedback to the assignment junction, not to an arbitrary developer.
-  const x=bounds.width-12;
-  const junction=(rows[0][0].end+rows[1][0].y)/2;
-  for(const row of rows.slice(2,5)){
-    const reviewer=row.at(-1)!;
-    line('M'+reviewer.right+' '+(reviewer.y+16)+' H'+x,true);
-  }
-  line('M'+x+' '+(rows[4][0].y+16)+' V'+junction+' H'+rows[0][0].x+' m5 -4 l-5 4 5 4',true);
-}
-new ResizeObserver(connect).observe(el('flow'));
-function renderGraph(t:Team,j?:Job){
-  if(job?.id!==j?.id||team?.id!==t.id)selected='';
-  const flow=el('flow'),detail=el('detail');
-  const svg=document.createElementNS(svgNS,'svg');
-  svg.setAttribute('aria-hidden','true');
-  flow.replaceChildren(svg);
-  detail.hidden=true;
-  const stages=['plan','develop','check','test','critic','publish'];
-  const active=j?j.stage==='assess'?0:j.stage==='merge'?5:['merged','ready'].includes(j.state)?6:stages.indexOf(j.stage):-1;
-  const parts=j?.adaptation?.parts??[],a=j?.adaptation;
-  const tier=(...cards:HTMLElement[])=>{
-    const row=node('div','','tier');
-    row.append(...cards);flow.append(row);
-  };
-  function card(i:number,key:string,title:string,files:string[]=[],part?:number,worker?:string){
-    let state=i<active?'passed':i===active?(j?.state==='running'?'active':'hold'):'';
-    let status='';
-    if(j?.state==='skipped'&&i===0){state='passed';status='✓ Оценка завершена'}
-    if(worker==='passed'){state='passed';status='✓ Готово'}
-    else if(worker==='running'&&j?.state==='running'){state='active';status='● В работе'}
-    else if(worker==='failed'&&j?.state==='running'){state='hold';status='Повторная попытка'}
-    else if(part!==undefined&&i===active){
-      if(a?.completed?.includes(part)||(!a?.completed?.length&&part<(a?.current??0)))state='passed';
-      else if(j?.state==='running'&&a?.failed?.includes(part)){state='hold';status='Повторная попытка'}
-      else if(j?.state==='running'&&!a?.running?.includes(part))state='';
+    const left=rows[i-1],right=rows[i],mid=(left[0].end+right[0].x)/2;
+    const ys=left.concat(right).map(p=>p.y);
+    line('M'+mid+' '+Math.min(...ys)+' V'+Math.max(...ys));
+    for(const p of left)line('M'+p.end+' '+p.y+' H'+mid);
+    for(const p of right)line('M'+mid+' '+p.y+' H'+(p.x-3)+' m-5 -4 l5 4 -5 4');
+    if(route?.from===i-1&&route.to===i){
+      // A shared junction represents the handoff, not a worker-to-worker assignment.
+      for(let k=0;k<Math.max(left.length,right.length);k++){
+        const a=left[k%left.length],b=right[k%right.length];
+        line('M'+a.end+' '+a.y+' H'+mid+' V'+b.y+' H'+(b.x-4),true,
+          route.kind==='experience'?'#7546c7':'#3458dc');
+      }
     }
-    const button=document.createElement('button');
-    button.className=state;
-    button.setAttribute('aria-pressed',String(selected===key));
-    button.append(node('strong',title),node('small',status||(state==='passed'?'✓ Готово':state==='hold'?label(j!):state==='active'?'● В работе':'Ожидает')));
-    if(key.startsWith('developer#')&&key!=='developer#1')button.append(node('em','Приглашён'));
-    if(selected===key){
-      const last=j?.history.filter(e=>e.role===key).at(-1);
-      const brief=t.roles[key.split('#')[0]];
-      detail.replaceChildren(node('strong',title));
-      const appointment=part===undefined?undefined:j?.history.filter(e=>e.parts).at(-1);
-      const reason=appointment&&new Date(appointment.time).toLocaleTimeString('ru')+' · '+appointment.text;
-      for(const text of [brief,reason,files.join('\n'),last&&new Date(last.time).toLocaleTimeString('ru')+' · '+last.text])if(text)detail.append(node('p',text));
-      detail.hidden=false;
-    }
-    button.onclick=()=>{selected=selected===key?'':key;renderGraph(t,j);flow.querySelectorAll('button')[index]?.focus({preventScroll:true})};
-    const index=count++;
-    return button;
   }
-  let count=0;
-  tier(card(0,'lead','Руководитель'));
-  tier(...(parts.length?parts.map((files,i)=>{
-    const n=parts.length===1?2:i+1;
-    return card(1,'developer#'+n,'Разработчик '+n,files,i);
-  }):[card(1,'developer','Разработчик',j?.files)]));
-  const checkers=j?.workers?.check?.length?j.workers.check:[{key:'system',title:'Общие проверки',status:''}];
-  tier(...checkers.map(w=>card(2,w.key,w.title,[],undefined,w.status)));
-  const testers=j?.workers?.test?.length?j.workers.test:[{key:'tester',title:'Тестировщик',status:''}];
-  tier(...testers.map((w,i)=>card(3,w.key,w.title,w.key.startsWith('tester#')?parts[i]:[],undefined,w.status)));
-  const critics=j?.workers?.critic?.length?j.workers.critic:Object.keys(t.roles).filter(k=>!['lead','developer','tester'].includes(k)).map(k=>({key:k,title:names[k]??k,status:''}));
-  tier(...critics.map(w=>card(4,w.key,w.title,[],undefined,w.status)));
-  tier(card(5,'github',j?.improvement&&!j.improvement.auto_merge?'Локальный коммит':j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR и слияние'));
-  connect();
+  // The return arrow joins the assignment bus, including a rejected CI check.
+  const origin=route?.kind==='rework'?route.from:feedbackOrigin;
+  const start=rows[origin].at(-1)!;
+  const x=start.end+14,y=svg.clientHeight-46;
+  const dest=Math.max(...rows[1].map(p=>p.y));
+  line('M'+start.end+' '+start.y+' H'+x+' V'+y+' H'+junction+' V'+(dest+4),
+    route?.kind==='rework','#b6530c',true);
+  line('M'+(junction-4)+' '+(dest+10)+' l4 -6 4 6');
+  if(!markers.length)return;
+  const startTime=performance.now(),duration=mode==='replay'?940/Number(select('speed').value):850;
+  function tick(now:number){
+    const progress=Math.min(1,Math.max(0,(now-startTime)/duration));
+    for(const {path,dot,length} of markers){
+      const p=path.getPointAtLength(length*progress);
+      dot.setAttribute('cx',String(p.x));dot.setAttribute('cy',String(p.y));
+      dot.setAttribute('visibility','visible');
+    }
+    if(progress<1)animation=requestAnimationFrame(tick);
+    else cancelMotion();
+  }
+  animation=requestAnimationFrame(tick);
 }
-function diagram(t:Team,j?:Job){
-  staffing(t,j);
-  el('title').textContent=t.title;
-  el('repo').textContent=[t.repository,t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
-  el('state').textContent=j?label(j):'Готова к работе';
-  renderGraph(t,j);
-  el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
+let geometry='',feedbackOrigin=4;
+new ResizeObserver(()=>{
+  const key=[svg.clientWidth,svg.clientHeight].join('/');
+  if(geometry!==key){geometry=key;connect()}
+}).observe(el('flow'));
+motion.onchange=()=>connect();
+
+function draw(rows:Card[][],compact:boolean){
+  const root=el(compact?'compactFlow':'flow');
+  rows.forEach((row,i)=>{
+    const cls=compact?'cstage':'tier';
+    let group=root.querySelectorAll<HTMLElement>('.'+cls)[i];
+    if(!group){
+      group=node('div','',cls);
+      if(!compact)group.append(node('small','0'+(i+1)+'  '+columns[i]));
+      root.append(group);
+    }
+    const existing=new Map([...group.querySelectorAll('button')].map(b=>[b.dataset.id,b]));
+    for(const [k,c] of row.entries()){
+      const id=i+'/'+c.key;
+      const button=existing.get(id)??document.createElement('button');
+      existing.delete(id);
+      button.dataset.id=id;
+      button.className=(compact?'cexec ':'')+c.state;
+      button.setAttribute('aria-pressed',String(!compact&&selected===id));
+      const key=JSON.stringify(c);
+      if(button.dataset.view!==key){
+        button.dataset.view=key;
+        button.replaceChildren(node(compact?'span':'strong',c.title));
+        if(c.invited)button.append(node('em','Приглашён'));
+        if(!compact&&c.files.length)button.append(node('span',c.files[0]+(c.files.length>1?' +'+(c.files.length-1):'')));
+        button.append(node('small',c.status));
+      }
+      button.onclick=()=>{
+        selected=compact||selected!==id?id:'';
+        if(compact)openFullscreen();
+        else paint();
+        if(selected)el('detail').scrollIntoView({block:'nearest'});
+      };
+      const target=group.children[k+(compact?0:1)];
+      if(target!==button)group.insertBefore(button,target??null);
+    }
+    existing.forEach(b=>b.remove());
+  });
+}
+function inspect(t:Team,j:Job|undefined,rows:Card[][]){
+  const box=el('detail');
+  const c=rows.flatMap((row,i)=>row.filter(c=>selected===i+'/'+c.key))[0];
+  box.hidden=!c;
+  if(!c){selected='';box.replaceChildren();return}
+  const role=c.key.split('#')[0];
+  const events=j?.history.filter(e=>e.role===c.key)??[];
+  const calls=(j?.timeline??[]).flatMap(f=>(f.operations??[])
+    .filter(op=>op.role===c.key).map(op=>({op,time:f.time,iteration:f.iteration})));
+  const key=JSON.stringify([selected,t.id,j?.id,mode,c,events.length,calls.at(-1),t.roles[role]]);
+  if(box.dataset.key===key&&box.childElementCount)return;
+  box.dataset.key=key;
+  box.replaceChildren(node('strong',c.title+' · '+c.status));
+  if(!['system','github','check'].includes(role)){
+    box.append(node('p',[t.model.client,t.model.model].filter(Boolean).join(' · ')));
+    if(mode!=='replay'&&t.roles[role])box.append(node('p','Текущая роль · '+t.roles[role]));
+  }
+  if(c.files.length)box.append(node('p',c.files.join('\n')));
+  if(!j)return;
+  const operations=node('div','');operations.id='operations';
+  for(const {op,time,iteration} of calls.reverse()){
+    const entry=node('details','');
+    const name=op.name==='model'?'Запрос модели':op.name==='diff'?'Проверка патча':'Проверка проекта';
+    const result=op.ok?(op.name==='model'?'Ответ получен':'Пройдено'):'Ошибка';
+    const ms=(op.elapsed_us/1000).toLocaleString('ru',{maximumFractionDigits:2});
+    entry.append(node('summary',new Date(time).toLocaleTimeString('ru')+' · '+name+' · '+ms+' мс'),
+      node('p','Итерация '+iteration+' · '+result));
+    if(op.name==='model'){
+      entry.append(node('p','Токены · '+(op.tokens??'нет данных')+' · Стоимость (cost_micros) · '+(op.cost_micros??'нет данных')));
+    }
+    operations.append(entry);
+  }
+  if(!events.length&&!calls.length)operations.append(node('small','Нет отдельных записей этого исполнителя.'));
+  for(const e of [...events].reverse()){
+    const entry=node('details','');
+    entry.append(node('summary',new Date(e.time).toLocaleTimeString('ru')+' · Итерация '+e.iteration+' · '+e.text.slice(0,72)),
+      node('p',e.text));
+    operations.append(entry);
+  }
+  box.append(operations);
 }
 function compact(t:Team,j?:Job){
   el('cTitle').textContent=t.title;
@@ -168,55 +231,132 @@ function compact(t:Team,j?:Job){
   const source=el('cSourceJob') as HTMLAnchorElement;
   source.hidden=!j?.improvement;
   if(j?.improvement){source.href='#'+j.improvement.source;source.textContent='← Исходная задача'}
-  const flow=el('compactFlow');
-  flow.replaceChildren();
-  const stages=['plan','develop','check','test','critic','publish'];
-  const active=j?j.stage==='assess'?0:j.stage==='merge'?5:['merged','ready'].includes(j.state)?6:stages.indexOf(j.stage):-1;
-  const parts=j?.adaptation?.parts??[];
-  const a=j?.adaptation;
-  const devStatus=(i:number)=>{
-    if(!a)return undefined;
-    if(a.completed?.includes(i)||(!a.completed?.length&&i<(a.current??0)))return 'passed';
-    if(j?.state==='running'&&a.failed?.includes(i))return 'failed';
-    if(j?.state==='running'&&a.running?.includes(i))return 'running';
-  };
-  const devs=parts.length?parts.map((_,i)=>{
-    const n=parts.length===1?2:i+1;
-    return {key:'developer#'+n,name:'Разработчик '+n,invited:n>1,status:devStatus(i)};
-  }):[{key:'developer',name:'Разработчик',invited:false,status:devStatus(0)}];
-  const wExec=(stage:string,def:{key:string;name:string;invited?:boolean;status?:string}[]):{key:string;name:string;invited:boolean;status?:string}[]=>
-    j?.workers?.[stage]?.length?j.workers[stage].map(w=>({key:w.key,name:w.title,invited:false,status:w.status})):def.map(w=>({key:w.key,name:w.name,invited:w.invited??false,status:w.status}));
-  const rows:[number,{key:string;name:string;invited:boolean;status?:string}[]][]=[
-    [0,[{key:'lead',name:'Руководитель',invited:false}]],
-    [1,devs],
-    [2,wExec('check',[{key:'system',name:'Проверки'}])],
-    [3,wExec('test',[{key:'tester',name:'Тестировщик'}])],
-    [4,wExec('critic',Object.keys(t.roles).filter(k=>!['lead','developer','tester'].includes(k)).map(k=>({key:k,name:names[k]??k})))],
-    [5,[{key:'github',name:'GitHub',invited:false}]],
-  ];
-  for(const [i,execs] of rows){
-    const box=node('div','','cstage');
-    const stagePassed=i<active||j?.state==='skipped'&&i===0;
-    const stageActive=i===active&&j?.state==='running';
-    const stageHold=i===active&&j?.state!=='running';
-    for(const ex of execs){
-      const btn=document.createElement('button');
-      btn.type='button';
-      let cls='',status='Ожидает';
-      if(ex.status==='passed'||stagePassed){cls='passed';status='✓ Готово'}
-      else if(ex.status==='failed'||stageHold){cls='hold';status=stageHold?label(j!):'Повторная попытка'}
-      else if(ex.status==='running'&&j?.state==='running'||stageActive&&!(i===1&&parts.length)){cls='active';status='● В работе'}
-      btn.className='cexec '+cls;
-      btn.append(node('span',ex.name));
-      if(ex.invited)btn.append(node('em','Приглашён'));
-      btn.append(node('small',status));
-      btn.onclick=e=>{e.stopPropagation();selected=ex.key;openFullscreen()};
-      box.append(btn);
-    }
-    box.onclick=()=>{selected=execs[0].key;openFullscreen()};
-    flow.append(box);
-  }
+  draw(graph(j?.role_keys?.length?j.role_keys:Object.keys(t.roles),j),true);
 }
+function paint(animate:boolean|Frame=false){
+  if(!team||!expanded)return;
+  const replay=mode==='replay',design=mode==='design';
+  const t=team, source=replay?recording:design?undefined:job;
+  const events=source?.timeline??[],index=replay?cursor:events.length-1;
+  const frame=events[index],prev=events[index-1];
+  const j=replay&&source&&frame?atFrame(source,frame):source;
+  const roles=j?.role_keys?.length?j.role_keys:Object.keys(t.roles);
+  const recent=events.slice(0,index+1).filter(e=>e.kind==='rework').at(-1);
+  feedbackOrigin=recent?.from&&column(recent.from)>=1?column(recent.from):4;
+  const rows=graph(roles,j);
+  for(const id of ['design','current','replay'])btn(id).setAttribute('aria-pressed',String(id===mode));
+  btn('current').disabled=!job;
+  btn('replay').disabled=!job?.timeline?.length;
+  btn('editDesign').hidden=!design;
+  btn('editDesign').disabled=t.jobs.some(x=>!['merged','stopped'].includes(x.state));
+  el('player').hidden=!replay;
+  el('title').textContent=t.title;
+  el('repo').textContent=[t.repository,t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
+  el('state').textContent=j?label(j):'Состав команды';
+  el('taskDetails').hidden=design;
+  el('mapTask').textContent=design?'Маршрут задачи':j?.messages[0]?.slice(0,100)??'Фоновая задача';
+  staffing(t,j);
+  const used=j?.history.some(e=>e.kind==='experience');
+  el('applied').hidden=!used;
+  el('experience').hidden=replay;
+  el('briefs').parentElement!.hidden=replay;
+  el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
+  el('flow').classList.toggle('frozen',replay&&!timer);
+  draw(rows,false);
+  inspect(t,j,rows);
+  const info=el('eventLine');
+  info.className=frame?.kind??'';
+  info.replaceChildren();
+  if(design){
+    info.append(node('p','Выберите роль, чтобы посмотреть её обязанности. Пунктир показывает путь возврата на доработку.'));
+    if(btn('editDesign').disabled)info.append(node('small','Редактирование доступно после завершения открытой задачи.'));
+  }else if(j&&frame){
+    const title=frame.kind==='rework'?'↶ На доработку · '+(labels[frame.from??'']??''):
+      frame.kind==='experience'?'Применён опыт команды':label(frame);
+    info.append(node('strong',new Date(frame.time).toLocaleTimeString('ru')+' · '+title+' · Итерация '+frame.iteration));
+    const logs=j.history.slice(prev?.history_len??0,frame.history_len);
+    const note=logs.find(e=>e.kind===frame.kind)??logs.at(-1);
+    const active=rows.flat().filter(c=>c.state==='active').map(c=>c.title);
+    const failed=rows.flat().filter(c=>c.state==='failed').map(c=>c.title);
+    const status=failed.length?'Ошибка · '+failed.join(', '):active.length?'В работе · '+active.join(', '):label(j);
+    info.append(node('p',note?.text??status));
+    if(replay&&events[0].kind!=='start')info.append(node('small','Показана только доступная часть истории.'));
+    if(replay){
+      seek.max=String(events.length-1);seek.value=String(index);
+      el('counter').textContent=(index+1)+' / '+events.length;
+      btn('back').disabled=index===0;btn('next').disabled=index===events.length-1;
+      btn('play').disabled=events.length<2;
+      btn('play').textContent=timer?'Пауза':index===events.length-1?'Сначала':'Пуск';
+    }
+  }else info.append(node('p','Сохранённых событий нет. Доступно текущее состояние.'));
+  const canvas=el('flow').parentElement!;
+  if(frame&&canvas.scrollWidth>canvas.clientWidth&&(!selected||animate)){
+    const focus=frame.kind==='rework'?feedbackOrigin:frame.stage==='done'?(frame.state==='skipped'?0:5):column(frame.stage);
+    const target=el('flow').querySelectorAll('.tier')[focus];
+    if(target)canvas.scrollLeft+=target.getBoundingClientRect().left-canvas.getBoundingClientRect().left-22;
+  }
+  geometry=[svg.clientWidth,svg.clientHeight].join('/');
+  connect(animate===true?frame:animate||undefined);
+}
+function pause(){
+  clearTimeout(timer);timer=0;cancelMotion();
+}
+function setMode(next:Mode){
+  if(next==='replay'&&!job?.timeline?.length)return;
+  pause();mode=next;cursor=0;selected='';
+  recording=next==='replay'?job:undefined;
+  paint();
+}
+function step(n:number){
+  const count=recording?.timeline?.length??0;
+  if(!count)return;
+  pause();cursor=Math.max(0,Math.min(n,count-1));paint();
+}
+function play(){
+  const count=recording?.timeline?.length??0;
+  if(!count)return;
+  if(cursor===count-1)cursor=0;
+  function schedule(animate:boolean){
+    timer=cursor===count-1?0:window.setTimeout(()=>{cursor++;schedule(true)},1600/Number(select('speed').value));
+    paint(animate);
+  }
+  schedule(false);
+}
+btn('play').onclick=()=>timer?step(cursor):play();
+btn('back').onclick=()=>step(cursor-1);
+btn('next').onclick=()=>step(cursor+1);
+seek.oninput=()=>step(seek.valueAsNumber);
+select('speed').onchange=()=>{if(timer){pause();play()}};
+for(const id of ['design','current','replay'] as const)btn(id).onclick=()=>setMode(id);
+btn('editDesign').onclick=()=>{closeFullscreen();openEdit()};
+function scale(value:number){
+  zoom=Math.max(60,Math.min(180,value));
+  el('flow').style.zoom=String(zoom/100);btn('fit').textContent=zoom+'%';
+  requestAnimationFrame(()=>connect());
+}
+btn('zoomIn').onclick=()=>scale(zoom+10);
+btn('zoomOut').onclick=()=>scale(zoom-10);
+btn('fit').onclick=()=>scale(100);
+function overview(show:boolean){
+  const overview=el('overview');
+  overview.hidden=!show;el('expandedSlot').hidden=show;
+  btn('allTeams').setAttribute('aria-pressed',String(show));
+  if(!show){paint();return}
+  pause();
+  overview.replaceChildren(...teams.map(t=>{
+    const button=document.createElement('button');
+    const jobs=t.jobs;
+    const count=(state:string)=>jobs.filter(j=>j.state===state).length;
+    button.append(node('strong',t.title),node('small',t.repository),
+      node('span','В работе '+count('running')+' · На паузе '+count('paused')+' · Слито '+count('merged')),
+      node('small','Фоновые улучшения в работе · '+(t.improvements??[]).filter(j=>j.state==='running').length));
+    button.onclick=()=>{overview.hidden=true;el('expandedSlot').hidden=false;
+      btn('allTeams').setAttribute('aria-pressed','false');
+      if(t.id===team?.id)paint();else location.hash=t.id};
+    return button;
+  }));
+}
+btn('allTeams').onclick=()=>overview(el('overview').hidden);
 function openFullscreen(){
   if(expanded||!team)return;
   expanded=true;
@@ -228,12 +368,14 @@ function openFullscreen(){
   el('expandedSlot').appendChild(diagram);
   diagram.hidden=false;
   (el('expanded') as HTMLDialogElement).showModal();
-  renderGraph(team,job);
-  requestAnimationFrame(connect);
+  mode=job?'current':'design';
+  overview(false);
+  requestAnimationFrame(()=>connect());
 }
 function closeFullscreen(){
   if(!expanded)return;
   expanded=false;
+  pause();recording=undefined;selected='';
   const diagram=el('diagram');
   (el('expanded') as HTMLDialogElement).close();
   diagram.hidden=true;
@@ -335,7 +477,7 @@ async function saveEdit(){
     await request('factories/update',{team:team!.id,title,roles});
     closeEdit();
   }catch(e){err.textContent=String(e)}
-  finally{busy=false;buttons.forEach(b=>b.disabled=false);await refresh();if(team)diagram(team,job)}
+  finally{busy=false;buttons.forEach(b=>b.disabled=false);await refresh()}
 }
 async function refresh(){
   const ticket=++epoch;
@@ -344,10 +486,15 @@ async function refresh(){
     if(ticket!==epoch)return;
     const id=location.hash.slice(1);
     const t=data.teams.find(x=>x.id===id||x.improvements?.some(j=>j.id===id)||x.jobs.some(j=>j.id===id))??data.teams[0];
-    const current=t?.jobs.find(j=>j.id===id)??t?.improvements?.find(j=>j.id===id)??t?.jobs[0];
+    const pinned=expanded&&recording?.team===t?.id?recording?.id:undefined;
+    const current=t?.jobs.find(j=>j.id===id)??t?.improvements?.find(j=>j.id===id)??
+      t?.jobs.find(j=>j.id===pinned)??t?.jobs[0];
     const j=current?(job?.id===current.id&&job.rev===current.rev?job:await request<Job>('factories/'+current.id)):undefined;
     if(ticket!==epoch)return;
+    const overviewChanged=!el('overview').hidden&&JSON.stringify(teams)!==JSON.stringify(data.teams);
+    teams=data.teams;
     const setup=creating||!t;
+    if(setup&&expanded)closeFullscreen();
     if(setup||editing&&team?.id!==t.id)closeEdit();
     el('teams').replaceChildren(...data.teams.map(x=>item(x.id,x.title,x.jobs.length?label(x.jobs[0]):x.repository,!setup&&x.id===t.id)));
     if(!data.teams.length)el('teams').textContent='Пока нет фабрик';
@@ -363,9 +510,19 @@ async function refresh(){
       if(team?.id!==t.id||job?.id!==j?.id)input('message').value='';
       el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
-      if(job!==j||team?.id!==t.id||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles)){compact(t,j);diagram(t,j);conversation(t,j)}
-      else if(JSON.stringify(team?.experience)!==JSON.stringify(t.experience))staffing(t,j);
+      const changed=job?.id!==j?.id||team?.id!==t.id;
+      const update=job!==j||changed||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
+      const experience=JSON.stringify(team?.experience)!==JSON.stringify(t.experience);
+      const last=job?.timeline?.at(-1)?.seq;
+      if(update){compact(t,j);conversation(t,j)}
       team=t;job=j;
+      if(expanded){
+        if(changed)setMode(j?'current':'design');
+        else if(mode!=='replay'&&(update||experience)){
+          paint(mode==='current'&&liveHandoff(j?.timeline??[],last));
+        }
+        if(overviewChanged)overview(true);
+      }
     }
     el('live').textContent='Обновлено '+new Date().toLocaleTimeString('ru');
   }catch(e){el('live').textContent='Связь прервана';el('error').textContent=String(e)}
@@ -413,6 +570,20 @@ async function init(){
   if(source){select('agent').value=source;creating=true}
   window.onhashchange=()=>{if(!busy)void refresh()};
   await refresh();
-  setInterval(()=>{if(!busy&&!document.hidden)void refresh()},2500);
+  // The SSE payload carries no job data. Reconcile on reconnect and retain
+  // polling for out-of-process CLI changes, background learning and older servers.
+  let pending=0;
+  function notify(){
+    if(!busy&&!document.hidden&&!pending)pending=window.setTimeout(()=>{pending=0;if(!busy)void refresh()},100);
+  }
+  if('EventSource' in window){
+    const changes=new EventSource('/api/factories/watch/events');
+    changes.onmessage=changes.onopen=notify;
+  }
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden)notify();
+    else if(timer)step(cursor);
+  });
+  setInterval(notify,2500);
 }
 void init().catch(e=>el('error').textContent=String(e));

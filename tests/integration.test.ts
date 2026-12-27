@@ -559,7 +559,7 @@ else if(method==='POST' && path==='pulls'){
     fs.writeFileSync(file+'.merged',sha);emit({merged:true,sha});
   } else process.exit(1);
 }`,{mode:0o755});
-  const { request, dir:db }=await start(t,settings);
+  const { request, url, dir:db }=await start(t,settings);
   const mcp=(name:string,args:object,development=true)=>JSON.parse(execFileSync(bin,
     ['--home',db,'mcp',...(development?['--development']:[])],{env:settings,encoding:'utf8',
       input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})+'\n'})).result;
@@ -573,12 +573,17 @@ else if(method==='POST' && path==='pulls'){
     }
     assert.fail('timeout waiting for '+id);
   }
-  return {answers,calls,request,mcp,git,until,db,
+  return {answers,calls,request,mcp,git,until,db,url,
     enable:(team:string,files=['extra.ts'])=>writeFileSync(settings.FABRIC_MAINTENANCE_FILE!,JSON.stringify({team,files}))};
 }
 
 test('parallel tests and independent reviews all have to finish before publishing',async t=>{
-  const {answers,request,until}=await developmentFixture(t);
+  const {answers,request,until,url}=await developmentFixture(t);
+  await request('api/factories/watch/events',undefined,403,{origin:'https://other.invalid'});
+  const stream=await fetch(url+'api/factories/watch/events',{signal:AbortSignal.timeout(10000)});
+  assert.match(stream.headers.get('content-type')!,/text\/event-stream/);
+  const reader=stream.body!.getReader();
+  t.after(()=>reader.cancel().catch(()=>{}));
   answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review',auditor:'audit'}}));
   const team=await request('api/factories/create',{message:'build a software team'});
   const files=['index.ts','extra.ts'];
@@ -593,6 +598,9 @@ test('parallel tests and independent reviews all have to finish before publishin
   });
   answers.push(edit,edit,stops[0].cb,stops[0].cb,stops[1].cb,stops[1].cb);
   const j=await request('api/factories/start',{team:team.id,message:'local-only work'});
+  const notice=await reader.read();
+  assert.match(new TextDecoder().decode(notice.value),/^data: ?refresh\n\n$/);
+  await reader.cancel();
   for(const [i,stage] of ['test','critic'].entries()){
     const x=await until(j.id,j=>j.stage===stage&&j.workers?.[stage]?.some((w:any)=>w.status==='passed')&&j.workers[stage].some((w:any)=>w.status==='running'));
     assert.equal(x.pr,null);
@@ -601,6 +609,18 @@ test('parallel tests and independent reviews all have to finish before publishin
     stops[i].release();
   }
   const done=await until(j.id,j=>j.state==='merged');
+  assert.deepEqual(done.timeline[0].kind,'start');
+  assert.equal(done.timeline.at(-1).state,'merged');
+  assert.ok(done.timeline.every((e:any,i:number)=>!i||done.timeline[i-1].seq<e.seq));
+  assert.ok(done.timeline.some((e:any)=>e.running.length===2));
+  const ops=done.timeline.flatMap((e:any)=>e.operations);
+  assert.ok(ops.some((op:any)=>op.role==='developer#1'&&op.name==='model'&&op.cost_micros===null));
+  assert.ok(ops.some((op:any)=>op.name==='check'&&op.ok&&op.elapsed_us>=0));
+  for(const stage of ['test','critic']){
+    assert.ok(done.timeline.some((e:any)=>e.stage===stage&&
+      e.workers[stage]?.some((w:any)=>w.status==='passed')&&e.workers[stage].some((w:any)=>w.status==='running')));
+  }
+  assert.ok(!JSON.stringify(done.timeline).includes('local-only work'));
   for(const stage of ['check','test','critic'])assert.deepEqual(done.workers[stage].map((w:any)=>w.status),['passed','passed']);
 });
 
@@ -732,6 +752,7 @@ test('factory delegates after repeated failures and learns independently for the
   const next=await request('api/factories/start',{team:team.id,message:'new'});
   const split=await until(next.id,j=>j.stage==='develop');
   assert.equal(split.adaptation.setbacks,0);
+  assert.ok(split.timeline.some((e:any)=>e.kind==='experience'&&e.stage==='develop'));
   assert.equal(split.adaptation.parts.length,2);
   assert.equal(split.adaptation.current,0);
   assert.ok(!JSON.stringify(calls.at(-1)).includes('local-only change'));
@@ -786,6 +807,10 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
   await request('api/factories/resume',{job:job.id,rev:job.rev},409);
   await request('api/factories/message',{job:job.id,rev:paused.rev,message:'final'});
   const done=await until(job.id,j=>j.state==='merged');
+  const rejection=done.timeline.find((e:any)=>e.kind==='rework'&&e.from==='critic');
+  assert.equal(rejection.stage,'develop');
+  assert.match(done.history[rejection.history_len-1].text,/wrong value/);
+  assert.ok(done.timeline.some((e:any)=>e.state==='paused'));
   assert.equal(done.iteration,3);
   assert.equal(done.url,'https://github.com/example/project/pull/7');
   assert.equal(done.merged,git('rev-parse','factory/'+job.id));
