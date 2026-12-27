@@ -2264,3 +2264,98 @@ process.stdout.write(${JSON.stringify(events.map(e => JSON.stringify(e)).join('\
   })).result;
   assert.ok(!result.isError);
 });
+
+test('recovery hands off an accepted file and reruns consumers against the new snapshot',async t=>{
+  const {answers,calls,request,git,until}=await developmentFixture(t);
+  const files=['index.ts','extra.ts'];
+  const edit=(path:string,old:string,value:string)=>({summary:path,edits:[{path,old,new:value}]});
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['both updated'],files,parts:files.map(f=>[f]),depends_on:[[],[1]]},
+    edit('index.ts','initial','first'),
+    {files:['index.ts']},
+    {strategy:'assign',assignments:files.map((path,i)=>({
+      role:'developer',slot:i+1,files:[path],instructions:'fix '+path,reason:'shared interface'
+    }))},
+    edit('index.ts','first','updated'),edit('extra.ts','untouched','proposed'),
+    edit('extra.ts','proposed','verified'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'update both'});
+  const done=await until(j.id,j=>j.state==='merged');
+  const data=calls.map(c=>JSON.parse(c.messages[1].content));
+  const lead=data.find(d=>d.handoff);
+  assert.deepEqual(lead.handoff.stalled_files,['extra.ts']);
+  assert.deepEqual(lead.handoff.requested,['index.ts']);
+  assert.deepEqual(lead.handoff.available_from_completed,['index.ts']);
+  assert.equal(lead.patch_bytes.limit,110000);
+  assert.ok(lead.patch_bytes.current.files['index.ts']>0);
+  assert.deepEqual(data.filter(d=>d.assignment).map(d=>d.files),[{'index.ts':'first'},{'extra.ts':'untouched'}]);
+  const last=data.filter(d=>d.specialist?.startsWith('developer')).at(-1);
+  assert.deepEqual(last.context.read_only_dependencies,{'index.ts':'updated'});
+  assert.deepEqual(last.context.files,{'extra.ts':'proposed'});
+  assert.ok(done.history.some((e:any)=>e.kind==='handoff'&&e.from_parts?.[0]===1&&e.to_part===2));
+  assert.equal(git('show',done.merged+':index.ts'),'updated');
+  assert.equal(git('show',done.merged+':extra.ts'),'verified');
+  assert.equal(answers.length,0);
+});
+
+test('recovery reports rejected patch sizes and keeps the accepted sibling while reducing a proposal',async t=>{
+  const {answers,calls,request,git,until}=await developmentFixture(t);
+  const files=['index.ts','extra.ts'];
+  const edit=(path:string,old:string,value:string)=>({summary:path,edits:[{path,old,new:value}]});
+  const pass={verdicts:[true],reason:'ok'};
+  const assign=(...paths:string[])=>({strategy:'assign',assignments:paths.map(path=>({
+    role:'developer',slot:files.indexOf(path)+1,files:[path],instructions:'fix '+path,reason:'fit patch'
+  }))});
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['both updated'],files,parts:files.map(f=>[f]),depends_on:[[],[1]]},
+    edit('index.ts','initial','first'),{files:['index.ts']},
+    assign(...files),edit('index.ts','first','fixed'),edit('extra.ts','untouched','abc\n'.repeat(14000)),
+    assign('extra.ts'),edit('extra.ts','untouched','compact'),
+    {ready:true},pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'update both'});
+  const done=await until(j.id,j=>j.state==='merged');
+  const leads=calls.map(c=>JSON.parse(c.messages[1].content)).filter(d=>d.handoff);
+  assert.equal(leads.length,2);
+  assert.ok(leads[1].patch_bytes.rejected.files['extra.ts']>64000);
+  assert.deepEqual(leads[0].patch_bytes.current,leads[1].patch_bytes.current);
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
+  assert.equal(git('show',done.merged+':extra.ts'),'compact');
+  assert.equal(answers.length,0);
+});
+
+test('recovery splits a group that outgrew the worker context after feedback',async t=>{
+  const {answers,calls,request,git,until,policy}=await developmentFixture(t);
+  const files=['base.ts','index.ts','extra.ts'];
+  const project=JSON.parse(readFileSync(policy,'utf8'));
+  writeFileSync(policy,JSON.stringify({...project,paths:files}));
+  const root=git('rev-parse','--show-toplevel');
+  writeFileSync(join(root,'index.ts'),'// source line\n'.repeat(5000));
+  writeFileSync(join(root,'base.ts'),'initial');
+  git('add','base.ts','index.ts');
+  git('commit','-qm','Prepare context');
+  const edit=(path:string,old:string,value:string)=>({summary:path,edits:[{path,old,new:value}]});
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['both updated'],files,parts:[['base.ts'],['index.ts','extra.ts']],depends_on:[[],[1]]},
+    edit('base.ts','initial','first'),edit('extra.ts','untouched','draft\n'+'// detail\n'.repeat(5500)),
+    {verdicts:[false],reason:'revise extra',affected_parts:[2]},
+    {strategy:'assign',assignments:[{role:'developer',slot:1,files:['extra.ts'],instructions:'fix draft',reason:'targeted edit'}]},
+    edit('extra.ts','draft','verified'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'update both'});
+  const done=await until(j.id,j=>j.state==='merged');
+  const data=calls.map(c=>JSON.parse(c.messages[1].content));
+  const lead=data.find(d=>d.handoff);
+  assert.ok(lead.file_bytes['index.ts']+lead.file_bytes['extra.ts']>lead.max_assignment_bytes);
+  assert.deepEqual(Object.keys(data.find(d=>d.assignment).files),['extra.ts']);
+  assert.ok(git('show',done.merged+':extra.ts').startsWith('verified'));
+  assert.equal(answers.length,0);
+});
