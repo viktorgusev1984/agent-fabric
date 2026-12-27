@@ -31,7 +31,7 @@ function staffing(t:Team,j?:Job){
   const history=j?.history??[];
   const events=history.filter(e=>e.parts||e.role==='lead'&&/Назначил разработчиков|подключил помощь|Разделил работу/.test(e.text));
   const hired=parts.length===1?1:Math.max(0,parts.length-1);
-  const returns=history.filter(e=>e.text.startsWith('На доработку.')).length;
+  const returns=history.filter(e=>e.role!=='owner'&&e.text.startsWith('На доработку.')).length;
   const source=el('sourceJob') as HTMLAnchorElement;
   source.hidden=!j?.improvement;
   if(j?.improvement){
@@ -85,8 +85,14 @@ function connect(){
     for(const p of upper)line('M'+p.x+' '+p.end+' V'+y);
     for(const p of lower)line('M'+p.x+' '+y+' V'+p.y+' m-4 -5 l4 5 4 -5');
   }
-  const dev=rows[1].at(-1)!,review=rows[4].at(-1)!;
-  line('M'+review.right+' '+(review.y+16)+' H'+(bounds.width-12)+' V'+(dev.y+16)+' H'+dev.right+' m5 -4 l-5 4 5 4',true);
+  // Route feedback to the assignment junction, not to an arbitrary developer.
+  const x=bounds.width-12;
+  const junction=(rows[0][0].end+rows[1][0].y)/2;
+  for(const row of rows.slice(2,5)){
+    const reviewer=row.at(-1)!;
+    line('M'+reviewer.right+' '+(reviewer.y+16)+' H'+x,true);
+  }
+  line('M'+x+' '+(rows[4][0].y+16)+' V'+junction+' H'+rows[0][0].x+' m5 -4 l-5 4 5 4',true);
 }
 new ResizeObserver(connect).observe(el('flow'));
 function renderGraph(t:Team,j?:Job){
@@ -106,6 +112,7 @@ function renderGraph(t:Team,j?:Job){
   function card(i:number,key:string,title:string,files:string[]=[],part?:number){
     let state=i<active?'passed':i===active?(j?.state==='running'?'active':'hold'):'';
     let status='';
+    if(j?.state==='skipped'&&i===0){state='passed';status='✓ Оценка завершена'}
     if(part!==undefined&&i===active){
       if(a?.completed?.includes(part)||(!a?.completed?.length&&part<(a?.current??0)))state='passed';
       else if(j?.state==='running'&&a?.failed?.includes(part)){state='hold';status='Повторная попытка'}
@@ -122,7 +129,9 @@ function renderGraph(t:Team,j?:Job){
       const last=j?.history.filter(e=>e.role===key).at(-1);
       const brief=t.roles[key.split('#')[0]];
       detail.replaceChildren(node('strong',title));
-      for(const text of [brief,files.join('\n'),last&&new Date(last.time).toLocaleTimeString('ru')+' · '+last.text])if(text)detail.append(node('p',text));
+      const appointment=part===undefined?undefined:j?.history.filter(e=>e.parts).at(-1);
+      const reason=appointment&&new Date(appointment.time).toLocaleTimeString('ru')+' · '+appointment.text;
+      for(const text of [brief,reason,files.join('\n'),last&&new Date(last.time).toLocaleTimeString('ru')+' · '+last.text])if(text)detail.append(node('p',text));
       detail.hidden=false;
     }
     button.onclick=()=>{selected=selected===key?'':key;renderGraph(t,j);flow.querySelectorAll('button')[index]?.focus({preventScroll:true})};
