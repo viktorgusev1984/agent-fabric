@@ -48,6 +48,7 @@ pub(super) struct Adaptation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) learning_version: Option<usize>,
     pub(super) switches: usize,
+    pub(super) context_limited: bool,
     // Only a change of strategy after solo difficulties is evidence for learning.
     pub(super) delegated_after_stall: bool,
     pub(super) rejected_tree: String,
@@ -66,6 +67,7 @@ impl Adaptation {
         self.restart();
         self.setbacks = 0;
         self.switches = 0;
+        self.context_limited = false;
         self.delegated_after_stall = false;
         self.rejected_tree.clear();
     }
