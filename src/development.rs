@@ -96,6 +96,8 @@ struct Job {
     tests: String,
     retries: usize,
     after: i64,
+    #[serde(default)]
+    workers: BTreeMap<String, V>,
 }
 impl Job {
     fn new(f: &Factory, t: &Team, p: &Policy, message: String) -> Result<Self> {
@@ -128,6 +130,7 @@ impl Job {
             tests: String::new(),
             after: 0,
             retries: 0,
+            workers: BTreeMap::new(),
         })
     }
     fn log(&mut self, role: &str, message: &str) {
@@ -394,6 +397,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
         match action {
             "stop" => {
                 j.adaptation.running.clear();
+                j.workers.clear();
                 j.state = "stopped".into();
                 j.log(
                     "lead",
@@ -416,6 +420,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
                 j.tests.clear();
                 j.requirements.clear();
                 j.files.clear();
+                j.workers.clear();
                 ensure!(
                     j.messages.iter().map(String::len).sum::<usize>() <= 32768,
                     "Слишком длинная переписка"

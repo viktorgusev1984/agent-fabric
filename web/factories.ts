@@ -1,6 +1,6 @@
 type Summary={id:string;state:string;stage:string;title:string;rev:number};
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
-type Job=Summary & {improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];adaptation?:{current:number;completed?:number[];running?:number[];failed?:number[];parts:string[][];setbacks:number};team:string;iteration:number;history:{parts?:string[][];role:string;text:string;iteration:number;time:string}[];url:string|null;pr:number;merged:string;files:string[]};
+type Job=Summary & {improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];adaptation?:{current:number;completed?:number[];running?:number[];failed?:number[];parts:string[][];setbacks:number};team:string;iteration:number;history:{parts?:string[][];role:string;text:string;iteration:number;time:string}[];url:string|null;pr:number;merged:string;files:string[];workers?:Record<string,{key:string;title:string;status:string}[]>};
 type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string};jobs:Summary[];improvements?:Summary[]};
 type Index={target:{repository:string;base:string;paths:string[]}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
@@ -109,11 +109,14 @@ function renderGraph(t:Team,j?:Job){
     const row=node('div','','tier');
     row.append(...cards);flow.append(row);
   };
-  function card(i:number,key:string,title:string,files:string[]=[],part?:number){
+  function card(i:number,key:string,title:string,files:string[]=[],part?:number,worker?:string){
     let state=i<active?'passed':i===active?(j?.state==='running'?'active':'hold'):'';
     let status='';
     if(j?.state==='skipped'&&i===0){state='passed';status='✓ Оценка завершена'}
-    if(part!==undefined&&i===active){
+    if(worker==='passed'){state='passed';status='✓ Готово'}
+    else if(worker==='running'&&j?.state==='running'){state='active';status='● В работе'}
+    else if(worker==='failed'){state='hold';status='Повторная попытка'}
+    else if(part!==undefined&&i===active){
       if(a?.completed?.includes(part)||(!a?.completed?.length&&part<(a?.current??0)))state='passed';
       else if(j?.state==='running'&&a?.failed?.includes(part)){state='hold';status='Повторная попытка'}
       else if(j?.state==='running'&&!a?.running?.includes(part))state='';
@@ -123,8 +126,6 @@ function renderGraph(t:Team,j?:Job){
     button.setAttribute('aria-pressed',String(selected===key));
     button.append(node('strong',title),node('small',status||(state==='passed'?'✓ Готово':state==='hold'?label(j!):state==='active'?'● В работе':'Ожидает')));
     if(key.startsWith('developer#')&&key!=='developer#1')button.append(node('em','Приглашён'));
-    for(const file of files.slice(0,2))button.append(node('span',file));
-    if(files.length>2)button.append(node('small','Ещё '+(files.length-2)));
     if(selected===key){
       const last=j?.history.filter(e=>e.role===key).at(-1);
       const brief=t.roles[key.split('#')[0]];
@@ -144,9 +145,12 @@ function renderGraph(t:Team,j?:Job){
     const n=parts.length===1?2:i+1;
     return card(1,'developer#'+n,'Разработчик '+n,files,i);
   }):[card(1,'developer','Разработчик',j?.files)]));
-  tier(card(2,'system','Общие проверки'));
-  tier(card(3,'tester','Тестировщик'));
-  tier(...Object.keys(t.roles).filter(k=>!['lead','developer','tester'].includes(k)).map(k=>card(4,k,names[k]??k)));
+  const checkers=j?.workers?.check?.length?j.workers.check:[{key:'system',title:'Общие проверки',status:''}];
+  tier(...checkers.map(w=>card(2,w.key,w.title,[],undefined,w.status)));
+  const testers=j?.workers?.test?.length?j.workers.test:[{key:'tester',title:'Тестировщик',status:''}];
+  tier(...testers.map(w=>card(3,w.key,w.title,[],undefined,w.status)));
+  const critics=j?.workers?.critic?.length?j.workers.critic:Object.keys(t.roles).filter(k=>!['lead','developer','tester'].includes(k)).map(k=>({key:k,title:names[k]??k,status:''}));
+  tier(...critics.map(w=>card(4,w.key,w.title,[],undefined,w.status)));
   tier(card(5,'github',j?.improvement&&!j.improvement.auto_merge?'Локальный коммит':j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR и слияние'));
   connect();
 }
@@ -171,32 +175,46 @@ function compact(t:Team,j?:Job){
   const stages=['plan','develop','check','test','critic','publish'];
   const active=j?j.stage==='assess'?0:j.stage==='merge'?5:['merged','ready'].includes(j.state)?6:stages.indexOf(j.stage):-1;
   const parts=j?.adaptation?.parts??[];
+  const a=j?.adaptation;
+  const devStatus=(i:number)=>{
+    if(!a)return undefined;
+    if(a.completed?.includes(i)||(!a.completed?.length&&i<(a.current??0)))return 'passed';
+    if(j?.state==='running'&&a.failed?.includes(i))return 'failed';
+    if(j?.state==='running'&&a.running?.includes(i))return 'running';
+  };
   const devs=parts.length?parts.map((_,i)=>{
     const n=parts.length===1?2:i+1;
-    return {key:'developer#'+n,name:'Разработчик '+n,invited:n>1};
-  }):[{key:'developer',name:'Разработчик',invited:false}];
-  const rows:[number,{key:string;name:string;invited:boolean}[]][]=[
+    return {key:'developer#'+n,name:'Разработчик '+n,invited:n>1,status:devStatus(i)};
+  }):[{key:'developer',name:'Разработчик',invited:false,status:devStatus(0)}];
+  const wExec=(stage:string,def:{key:string;name:string;invited?:boolean;status?:string}[]):{key:string;name:string;invited:boolean;status?:string}[]=>
+    j?.workers?.[stage]?.length?j.workers[stage].map(w=>({key:w.key,name:w.title,invited:false,status:w.status})):def.map(w=>({key:w.key,name:w.name,invited:w.invited??false,status:w.status}));
+  const rows:[number,{key:string;name:string;invited:boolean;status?:string}[]][]=[
     [0,[{key:'lead',name:'Руководитель',invited:false}]],
     [1,devs],
-    [2,[{key:'system',name:'Проверки',invited:false}]],
-    [3,[{key:'tester',name:'Тестировщик',invited:false}]],
-    [4,Object.keys(t.roles).filter(k=>!['lead','developer','tester'].includes(k)).map(k=>({key:k,name:names[k]??k,invited:false}))],
+    [2,wExec('check',[{key:'system',name:'Проверки'}])],
+    [3,wExec('test',[{key:'tester',name:'Тестировщик'}])],
+    [4,wExec('critic',Object.keys(t.roles).filter(k=>!['lead','developer','tester'].includes(k)).map(k=>({key:k,name:names[k]??k})))],
     [5,[{key:'github',name:'GitHub',invited:false}]],
   ];
   for(const [i,execs] of rows){
-    let state=i<active?'passed':i===active?(j?.state==='running'?'active':'hold'):'';
-    if(j?.state==='skipped'&&i===0)state='passed';
-    const box=node('div','','cstage'+(state?' '+state:''));
+    const box=node('div','','cstage');
+    const stagePassed=i<active||j?.state==='skipped'&&i===0;
+    const stageActive=i===active&&j?.state==='running';
+    const stageHold=i===active&&j?.state!=='running';
     for(const ex of execs){
       const btn=document.createElement('button');
       btn.type='button';
-      btn.className='cexec';
+      let cls='',status='Ожидает';
+      if(ex.status==='passed'||stagePassed){cls='passed';status='✓ Готово'}
+      else if(ex.status==='failed'||stageHold){cls='hold';status=ex.status==='failed'?'Повторная попытка':label(j!)}
+      else if(ex.status==='running'&&j?.state==='running'||stageActive){cls='active';status='● В работе'}
+      btn.className='cexec '+cls;
       btn.append(node('span',ex.name));
       if(ex.invited)btn.append(node('em','Приглашён'));
+      btn.append(node('small',status));
       btn.onclick=e=>{e.stopPropagation();selected=ex.key;openFullscreen()};
       box.append(btn);
     }
-    box.append(node('small',state==='passed'?'✓ Готово':state==='hold'?label(j!):state==='active'?'● В работе':'Ожидает'));
     box.onclick=()=>{selected=execs[0].key;openFullscreen()};
     flow.append(box);
   }
