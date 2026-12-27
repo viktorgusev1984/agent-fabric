@@ -372,7 +372,7 @@ function paint(animate:boolean|Frame=false){
   info.replaceChildren();
   if(design){
     info.append(node('p','Выберите роль, чтобы посмотреть её обязанности. Пунктир показывает путь возврата на доработку.'));
-    if(btn('editDesign').disabled)info.append(node('small','Редактирование доступно после завершения открытой задачи.'));
+    if(btn('editDesign').disabled)info.append(node('small','Редактирование доступно после завершения всех открытых задач.'));
   }else if(j&&frame){
     const title=frame.kind==='rework'?'Возврат · '+(labels[frame.from??'']??''):
       frame.kind==='experience'?'Применён опыт команды':label(frame);
@@ -500,7 +500,6 @@ function conversation(t:Team,j?:Job){
   const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
   el('candidate').hidden=!j?.patch;
   el('candidate').querySelector('pre')!.textContent=j?.patch??'';
-  input('message').placeholder=newJob?'Опишите требования для новой задачи…':'Уточните требования к текущей задаче…';
   el('stop').hidden=newJob;el('resume').hidden=j?.state!=='paused';
   const link=el('pr') as HTMLAnchorElement;link.hidden=!j?.url;
   if(j?.url){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
@@ -514,28 +513,36 @@ function conversation(t:Team,j?:Job){
     return article;
   }));
   if(end)feed.scrollTop=feed.scrollHeight;
-  const open=t.jobs.filter(x=>!['merged','stopped'].includes(x.state));
-  const projects=t.projects?.filter(p=>!open.some(x=>x.project===p.id));
-  const picker=select('destination');
+  const intent=select('intent'),picker=select('destination');
   const scope=JSON.stringify([t.id,j?.id,newJob]);
-  const previous=picker.dataset.scope===scope?picker.value:'';
+  const same=picker.dataset.scope===scope;
+  const previous=same?picker.value:'';
   picker.dataset.scope=scope;
-  el('projectField').hidden=!projects?.length;
+  if(!same)intent.value=newJob?'start':'message';
+  const projects=t.projects;
+  const canStart=projects?projects.length>0:t.id===projectOwner;
+  el('intentField').hidden=newJob||!canStart;
+  if(!canStart)intent.value='message';
+  el('send').hidden=Boolean(j?.improvement||newJob&&!canStart);
   picker.replaceChildren(...(projects??[]).map(p=>new Option(p.id+' · '+p.repository+' · '+p.base,p.id)));
-  picker.required=Boolean(newJob&&projects?.length);
-  if(projects?.length&&(!newJob||projects.length>1))picker.prepend(new Option(newJob?'Выберите проект':'Уточнить текущую задачу','',true,true));
+  if(projects&&projects.length>1)picker.prepend(new Option('Выберите проект','',true,true));
   if(projects?.some(p=>p.id===previous))picker.value=previous;
-  picker.disabled=!projects?.length;
-  el('send').hidden=Boolean(j?.improvement||!newJob&&['publish','merge'].includes(j!.stage)&&!projects?.length||newJob&&(projects?!projects.length:open.length>0));
   const choose=()=>{
+    const start=intent.value==='start';
+    picker.disabled=!start||!projects?.length;
+    picker.required=!picker.disabled;
+    el('projectField').hidden=picker.disabled;
     const target=projects?.find(p=>p.id===picker.value);
-    const start=newJob||!!target;
+    const locked=!start&&!!j&&['publish','merge'].includes(j.stage);
+    input('message').placeholder=start?'Опишите требования для новой задачи…':'Уточните требования к текущей задаче…';
     el('categoryLabel').hidden=!start;
     el('submit').textContent=start?'Поставить задачу':'Уточнить';
-    btn('submit').disabled=picker.required&&!target||!start&&['publish','merge'].includes(j!.stage);
-    el('consent').textContent=start?'Передать требования и нужные файлы '+(t.lead_model?'моделям '+t.model.model+' и '+t.lead_model:'модели')+', открыть PR и автоматически слить в '+(target??t).repository+' · '+(target??t).base:'Команда пересмотрит критерии с учётом сообщения.';
+    btn('submit').disabled=picker.required&&!target||locked;
+    el('consent').textContent=locked?'При публикации уточнения недоступны.':!start?'Команда пересмотрит критерии с учётом сообщения.':
+      picker.required&&!target?'Выберите проект для новой задачи.':
+      'Передать требования и нужные файлы '+(t.lead_model?'моделям '+t.model.model+' и '+t.lead_model:'модели')+', открыть PR и автоматически слить в '+(target??t).repository+' · '+(target??t).base;
   };
-  picker.onchange=choose;
+  intent.onchange=picker.onchange=choose;
   choose();
 
 }
@@ -625,6 +632,8 @@ el('diagram').addEventListener('click',e=>{
   if(timer&&e.target instanceof Element&&e.target.closest('#loop,[data-formula]'))step(cursor);
 });
 initAnalytics();
+let projectOwner:string|undefined;
+const repositoryKey=(name:string)=>name.toLowerCase().replace(/\.git$/,'');
 async function refresh(){
   const ticket=++epoch;
   try{
@@ -649,6 +658,13 @@ async function refresh(){
     if(ticket!==epoch)return;
     const overviewChanged=!el('overview').hidden&&JSON.stringify(teams)!==JSON.stringify(data.teams);
     teams=data.teams;
+    const previousOwner=projectOwner;
+    const target=data.target;
+    projectOwner=target?[...data.teams].reverse().find(x=>repositoryKey(x.repository)===repositoryKey(target.repository)&&x.base===target.base)?.id:undefined;
+    const free=!!target&&!projectOwner;
+    el('new').hidden=el('clone').hidden=!free;
+    if(target)btn('clone').title='Клонировать в '+target.repository+' · '+target.base;
+    if(!free)creating=false;
     const setup=creating||!t;
     const entering=el('workspace').hidden;
     if(setup){pause();recording=undefined;mode='current'}
@@ -661,13 +677,13 @@ async function refresh(){
     el('background').replaceChildren(...(t?.improvements??[]).map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
     el('create').hidden=!setup;
     el('target').textContent=data.target?[data.target.repository,data.target.base,data.target.paths.join(', ')].join(' · '):'Серверу требуется FABRIC_DEVELOPMENT_FILE с настройками проекта.';
-    (el('build') as HTMLButtonElement).disabled=!data.target||busy;
+    (el('build') as HTMLButtonElement).disabled=!free||busy;
     if(!setup){
       if(team?.id!==t.id||job?.id!==j?.id)input('message').value='';
       el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,(x.project?x.project+' · ':'')+label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
       const changed=entering||job?.id!==j?.id||team?.id!==t.id;
-      const update=job!==j||changed||JSON.stringify(team?.projects)!==JSON.stringify(t.projects)||JSON.stringify(team?.jobs)!==JSON.stringify(t.jobs)||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
+      const update=job!==j||changed||previousOwner!==projectOwner||JSON.stringify(team?.projects)!==JSON.stringify(t.projects)||JSON.stringify(team?.jobs)!==JSON.stringify(t.jobs)||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
       const experience=JSON.stringify(team?.experience)!==JSON.stringify(t.experience);
       const last=job?.timeline?.at(-1)?.seq;
       if(update){el('title').textContent=t.title;conversation(t,j)}
@@ -710,8 +726,8 @@ el('send').onsubmit=e=>{
   e.preventDefault();
   const message=input('message').value;
   const project=select('destination').value||undefined;
-  if(project||!job||['merged','stopped'].includes(job.state))void send('start',{team:team!.id,message,project,category:select("category").value});
-  else void send('message',{job:job.id,rev:job.rev,message});
+  if(select('intent').value==='start')void send('start',{team:team!.id,message,project,category:select("category").value});
+  else if(job)void send('message',{job:job.id,rev:job.rev,message});
 };
 for(const name of ['stop','resume'])el(name).onclick=()=>job&&void send(name,{job:job.id,rev:job.rev});
 el('clone').onclick=()=>team&&void send('clone',{team:team.id});

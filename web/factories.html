@@ -373,6 +373,7 @@
         <div id="badges" class="badges"></div>
         <div id="feed" role="log"></div>
         <form id="send">
+          <label id="intentField" hidden>Действие<select id="intent"><option value="message">Уточнить текущую задачу</option><option value="start">Новая задача</option></select></label>
           <label id="projectField" hidden>Проект <select id="destination"></select></label>
           <label id="categoryLabel">Тип задачи<select id="category"><option value="general">Без категории</option><option value="feature">Новая функция</option><option value="fix">Исправление</option><option value="test">Тесты</option><option value="docs">Документация</option></select></label>
           <textarea id="message" rows="3" placeholder="Напишите требования или уточните задачу…" aria-label="Сообщение" required></textarea>
