@@ -9,7 +9,7 @@ const input=(id:string)=>el(id) as HTMLTextAreaElement;
 const names:Record<string,string>={lead:'Руководитель',tester:'Тестировщик',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
 const labels:Record<string,string>={assess:'Оценка улучшения',ready:'Локальный коммит',skipped:'Изменений не требуется',merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'};
 const label=(j:Summary)=>labels[j.state]??labels[j.stage];
-let job:Job|undefined,team:Team|undefined,creating=false,busy=false,epoch=0;
+let job:Job|undefined,team:Team|undefined,creating=false,busy=false,epoch=0,expanded=false,diagramAnchor:ChildNode|null=null,lastFocus:HTMLElement|null=null,lastScrollY=0;
 function node(tag:string,text:string,cls=''){
   const n=document.createElement(tag); n.textContent=text; n.className=cls; return n;
 }
@@ -20,7 +20,7 @@ async function request<T>(path:string,body?:object):Promise<T>{
   return data;
 }
 function item(id:string,title:string,note:string,current:boolean){
-  const button=node('button',title);button.append(node('small',note));
+  const button=node('button','');button.append(node('span',title,'title'),node('small',note));
   button.setAttribute('aria-current',String(current));
   button.onclick=()=>{creating=false;location.hash=id;void refresh()};
   return button;
@@ -158,6 +158,76 @@ function diagram(t:Team,j?:Job){
   renderGraph(t,j);
   el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
 }
+function compact(t:Team,j?:Job){
+  el('cTitle').textContent=t.title;
+  el('cState').textContent=j?label(j):'Готова к работе';
+  const source=el('cSourceJob') as HTMLAnchorElement;
+  source.hidden=!j?.improvement;
+  if(j?.improvement){source.href='#'+j.improvement.source;source.textContent='← Исходная задача'}
+  const nameEl=el('cTaskName');
+  nameEl.hidden=!j?.title;nameEl.textContent=j?.title??'';
+  const flow=el('compactFlow');
+  flow.replaceChildren();
+  const stages=['plan','develop','check','test','critic','publish'];
+  const active=j?j.stage==='assess'?0:j.stage==='merge'?5:['merged','ready'].includes(j.state)?6:stages.indexOf(j.stage):-1;
+  const parts=j?.adaptation?.parts??[];
+  const devs=parts.length?parts.map((_,i)=>{
+    const n=parts.length===1?2:i+1;
+    return {key:'developer#'+n,name:'Разработчик '+n,invited:n>1};
+  }):[{key:'developer',name:'Разработчик',invited:false}];
+  const rows:[number,{key:string;name:string;invited:boolean}[]][]=[
+    [0,[{key:'lead',name:'Руководитель',invited:false}]],
+    [1,devs],
+    [2,[{key:'system',name:'Проверки',invited:false}]],
+    [3,[{key:'tester',name:'Тестировщик',invited:false}]],
+    [4,Object.keys(t.roles).filter(k=>!['lead','developer','tester'].includes(k)).map(k=>({key:k,name:names[k]??k,invited:false}))],
+    [5,[{key:'github',name:'GitHub',invited:false}]],
+  ];
+  for(const [i,execs] of rows){
+    let state=i<active?'passed':i===active?(j?.state==='running'?'active':'hold'):'';
+    if(j?.state==='skipped'&&i===0)state='passed';
+    const box=node('div','','cstage'+(state?' '+state:''));
+    for(const ex of execs){
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.className='cexec';
+      btn.append(node('span',ex.name));
+      if(ex.invited)btn.append(node('em','Приглашён'));
+      btn.onclick=e=>{e.stopPropagation();selected=ex.key;openFullscreen()};
+      box.append(btn);
+    }
+    box.append(node('small',state==='passed'?'✓ Готово':state==='hold'?label(j!):state==='active'?'● В работе':'Ожидает'));
+    box.onclick=()=>{selected=execs[0].key;openFullscreen()};
+    flow.append(box);
+  }
+}
+function openFullscreen(){
+  if(expanded||!team)return;
+  expanded=true;
+  lastFocus=document.activeElement as HTMLElement|null;
+  lastScrollY=window.scrollY;
+  el('compact').hidden=true;
+  const diagram=el('diagram');
+  diagramAnchor=diagram.nextSibling;
+  el('expandedSlot').appendChild(diagram);
+  diagram.hidden=false;
+  (el('expanded') as HTMLDialogElement).showModal();
+  renderGraph(team,job);
+  requestAnimationFrame(connect);
+}
+function closeFullscreen(){
+  if(!expanded)return;
+  expanded=false;
+  const diagram=el('diagram');
+  (el('expanded') as HTMLDialogElement).close();
+  diagram.hidden=true;
+  if(diagramAnchor&&diagramAnchor.parentNode)diagramAnchor.parentNode.insertBefore(diagram,diagramAnchor);
+  else (el('edit') as HTMLElement).after(diagram);
+  diagramAnchor=null;
+  el('compact').hidden=false;
+  if(lastFocus&&lastFocus.isConnected)lastFocus.focus({preventScroll:true});
+  window.scrollTo(0,lastScrollY);
+}
 function conversation(t:Team,j?:Job){
   const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
   el('candidate').hidden=!j?.patch;
@@ -166,7 +236,7 @@ function conversation(t:Team,j?:Job){
   el('stop').hidden=newJob;el('resume').hidden=j?.state!=='paused';
   const link=el('pr') as HTMLAnchorElement;link.hidden=!j?.url;
   if(j?.url){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
-  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,...j.files,(j.merged||j.head)?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]));
+  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,...j.files,(j.merged||j.head)?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]),...(j?.improvement?[node('span',j.improvement.auto_merge?'Автослияние в GitHub включено':'Только локальный коммит')]:[]));
   const feed=el('feed');
   const end=feed.scrollHeight-feed.clientHeight-feed.scrollTop<35||job?.id!==j?.id;
   feed.replaceChildren(...(j?.history??[]).map(e=>{
@@ -264,7 +334,9 @@ async function refresh(){
     if(setup||editing&&team?.id!==t.id)closeEdit();
     el('teams').replaceChildren(...data.teams.map(x=>item(x.id,x.title,x.jobs.length?label(x.jobs[0]):x.repository,!setup&&x.id===t.id)));
     if(!data.teams.length)el('teams').textContent='Пока нет фабрик';
-    el('jobsCard').hidden=el('diagram').hidden=el('conversation').hidden=setup;
+    el('jobsCard').hidden=el('conversation').hidden=setup;
+    el('compact').hidden=setup||expanded;
+    el('diagram').hidden=setup||!expanded;
     el('backgroundCard').hidden=setup||!t?.improvements?.length;
     el('background').replaceChildren(...(t?.improvements??[]).map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
     el('create').hidden=!setup;
@@ -274,7 +346,7 @@ async function refresh(){
       if(team?.id!==t.id||job?.id!==j?.id)input('message').value='';
       el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
-      if(job!==j||team?.id!==t.id||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles)){diagram(t,j);conversation(t,j)}
+      if(job!==j||team?.id!==t.id||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles)){compact(t,j);diagram(t,j);conversation(t,j)}
       else if(JSON.stringify(team?.experience)!==JSON.stringify(t.experience))staffing(t,j);
       team=t;job=j;
     }
@@ -311,6 +383,9 @@ el('send').onsubmit=e=>{
 };
 for(const name of ['stop','resume'])el(name).onclick=()=>job&&void send(name,{job:job.id,rev:job.rev});
 el('clone').onclick=()=>team&&void send('clone',{team:team.id});
+el('expand').onclick=()=>openFullscreen();
+el('collapse').onclick=()=>closeFullscreen();
+el('expanded').addEventListener('cancel',e=>{e.preventDefault();closeFullscreen()});
 async function init(){
   const [profiles,agents]=await Promise.all([
     request<{default:string;clients:{client:string;model:string}[]}>('agents/clients'),
