@@ -122,6 +122,28 @@ fn review_reason(j: &Job) -> Option<&str> {
         .filter(|event| event["role"] != "system" && event["kind"] == "rework")
         .find_map(|event| event["text"].as_str()?.strip_prefix("На доработку. "))
 }
+
+// The re-planning message keeps both the current edit diagnostic and the
+// original review note recovered by review_reason, without duplicating a
+// note that the diagnostic already contains.
+fn replanning_feedback(
+    feedback: &str,
+    changed: &str,
+    untouched: &[String],
+    review: Option<&str>,
+) -> String {
+    let mut message = format!(
+        "Команда повторно сдала отклонённую версию без изменений. Пересмотри распределение работы. Изменены файлы {}. Без правок {}. Замечание проверки — {}",
+        changed,
+        untouched.join(", "),
+        feedback
+    );
+    if let Some(review) = review.filter(|review| !feedback.contains(*review)) {
+        message.push_str(&format!(" Исходное замечание проверки — {review}."));
+    }
+    message
+}
+
 fn develop(
     t: &Team,
     j: &mut Job,
@@ -320,11 +342,11 @@ fn develop(
             .filter(|file| !changed.lines().any(|line| line == *file))
             .cloned()
             .collect();
-        j.feedback = format!(
-            "Команда повторно сдала отклонённую версию без изменений. Пересмотри распределение работы. Изменены файлы {}. Без правок {}. Замечание проверки — {}",
-            changed.lines().collect::<Vec<_>>().join(", "),
-            untouched.join(", "),
-            j.feedback
+        j.feedback = replanning_feedback(
+            &j.feedback,
+            &changed.lines().collect::<Vec<_>>().join(", "),
+            &untouched,
+            review_feedback.as_deref(),
         );
         j.log(
             "lead",
@@ -787,6 +809,55 @@ mod tests {
         );
         job.history.push(json!({"role":"github","text":"PR обновлён"}));
         assert_eq!(review_reason(&job), None);
+    }
+
+    #[test]
+    fn replanning_keeps_edit_diagnostic_and_recovered_review_note() {
+        let mut job = sample_job();
+        job.history.push(
+            json!({"role":"tester","kind":"rework","text":"На доработку. review note"}),
+        );
+        job.history.push(
+            json!({"role":"system","kind":"rework","text":"На доработку. edit error"}),
+        );
+        let review = review_reason(&job);
+        assert_eq!(review, Some("review note"));
+        let message = replanning_feedback("system — edit error", "first.rs", &[], review);
+        assert!(message.contains("system — edit error"));
+        assert!(message.contains("review note"));
+        assert!(message.contains("Замечание проверки —"));
+        assert!(message.contains("Исходное замечание проверки —"));
+    }
+
+    #[test]
+    fn replanning_does_not_duplicate_included_review_note() {
+        let feedback = "system — edit error. review note";
+        let message = replanning_feedback(feedback, "", &[], Some("review note"));
+        assert_eq!(message.matches("review note").count(), 1);
+    }
+
+    #[test]
+    fn replanning_adds_note_that_matches_a_file_name() {
+        let message = replanning_feedback("system — edit error", "TODO.md", &[], Some("TODO"));
+        assert!(message.contains("TODO.md"));
+        assert!(message.contains("Исходное замечание проверки — TODO."));
+    }
+
+    #[test]
+    fn owner_or_github_event_keeps_old_review_note_out_of_replanning() {
+        for role in ["owner", "github"] {
+            let mut job = sample_job();
+            job.history.push(
+                json!({"role":"tester","kind":"rework","text":"На доработку. review note"}),
+            );
+            job.history.push(json!({"role":role,"text":"Событие"}));
+            let review = review_reason(&job);
+            assert_eq!(review, None);
+            let message = replanning_feedback("system — edit error", "", &[], review);
+            assert!(message.contains("system — edit error"));
+            assert!(!message.contains("review note"));
+            assert!(!message.contains("Исходное замечание проверки —"));
+        }
     }
     fn sample_job() -> Job {
         serde_json::from_value(json!({
