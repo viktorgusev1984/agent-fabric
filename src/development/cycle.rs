@@ -82,6 +82,26 @@ fn accepted(v: &V, count: usize) -> Result<bool> {
     );
     Ok(a.iter().all(|x| x == true))
 }
+fn rejected_reason(v: &V) -> Result<String> {
+    let a = list(&v["verdicts"])?;
+    let reason = text(&v["reason"])?;
+    let failed: Vec<usize> = a
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.as_bool() != Some(true))
+        .map(|(i, _)| i + 1)
+        .collect();
+    if failed.is_empty() {
+        Ok(reason.to_string())
+    } else {
+        let numbers = failed
+            .iter()
+            .map(|i| format!("№{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!("Не выполнены критерии {numbers}. {reason}"))
+    }
+}
 fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -> Result<()> {
     let a = &mut j.adaptation;
     if a.completed.is_empty() && a.current > 0 {
@@ -357,7 +377,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                     json!({"patch":diff,"check_exit":0,"check_output":j.tests}),
                 )?;
                 if !accepted(&v, j.requirements.len())? {
-                    j.rework(role, text(&v["reason"])?);
+                    j.rework(role, &rejected_reason(&v)?);
                     return Ok(());
                 }
                 j.log(role, text(&v["reason"])?);
@@ -403,5 +423,13 @@ mod tests {
             assert!(accepted(&json!({"verdicts":values,"reason":"checked"}), 2).is_err());
         }
         assert!(!accepted(&json!({"verdicts":[true,false],"reason":"missing"}), 2).unwrap());
+    }
+    #[test]
+    fn rework_reason_names_failed_criteria() {
+        let v = json!({"verdicts":[true,false,true,false],"reason":"missing tests"});
+        let s = rejected_reason(&v).unwrap();
+        assert!(s.contains("№2") && s.contains("№4") && s.contains("missing tests"));
+        let all = json!({"verdicts":[true,true],"reason":"all good"});
+        assert_eq!(rejected_reason(&all).unwrap(), "all good");
     }
 }
