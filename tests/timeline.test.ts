@@ -83,3 +83,32 @@ test('four visual phases keep all workers and the actual rejecting reviewer',()=
   const retry={...frame,kind:'workers',seq:4};
   assert.ok(handoffRows(roles,atFrame({...source,timeline:[prev,reject,retry]},retry))[4].every(c=>!c.state));
 });
+
+test('develop stage with two running parts renders two active developer cards and invites only the second',()=>{
+  const parts=[['a.ts','c.ts'],['b.ts']];
+  const source={...job,state:'running',stage:'develop',completed:[],running:[0,1],failed:[],
+    adaptation:{parts,current:0,running:[0,1]}};
+  const rows=graph(roles,source);
+  assert.equal(rows[1].length,2);
+  assert.deepEqual(rows[1].map(c=>c.state),['active','active']);
+  assert.ok(!rows[1][0].invited);
+  assert.equal(rows[1][1].invited,true);
+  assert.deepEqual(rows[1].map(c=>c.files),[['a.ts','c.ts'],['b.ts']]);
+});
+
+test('test stage renders two separate tester cards with distinct passed and running states',()=>{
+  const parts=[['a.ts','c.ts'],['b.ts']];
+  const source={...job,state:'running',stage:'test',completed:[],running:[],failed:[],
+    adaptation:{parts,current:0},
+    workers:{test:[
+      {key:'tester#1',title:'Тестировщик 1',status:'passed'},
+      {key:'tester#2',title:'Тестировщик 2',status:'running'}
+    ]}};
+  const rows=graph(roles,source);
+  assert.equal(rows[3].length,2);
+  assert.deepEqual(rows[3].map(c=>c.key),['tester#1','tester#2']);
+  assert.deepEqual(rows[3].map(c=>c.title),['Тестировщик 1','Тестировщик 2']);
+  assert.equal(rows[3][0].state,'passed');
+  assert.equal(rows[3][1].state,'active');
+  assert.deepEqual(rows[3].map(c=>c.files),[['a.ts','c.ts'],['b.ts']]);
+});
