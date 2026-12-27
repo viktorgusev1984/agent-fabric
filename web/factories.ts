@@ -1,13 +1,13 @@
 type Summary={id:string;state:string;stage:string;title:string;rev:number};
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
-type Job=Summary & {adaptation?:{current:number;completed?:number[];running?:number[];failed?:number[];parts:string[][];setbacks:number};team:string;iteration:number;history:{parts?:string[][];role:string;text:string;iteration:number;time:string}[];url:string|null;pr:number;merged:string;files:string[]};
-type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string};jobs:Summary[]};
+type Job=Summary & {improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];adaptation?:{current:number;completed?:number[];running?:number[];failed?:number[];parts:string[][];setbacks:number};team:string;iteration:number;history:{parts?:string[][];role:string;text:string;iteration:number;time:string}[];url:string|null;pr:number;merged:string;files:string[]};
+type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string};jobs:Summary[];improvements?:Summary[]};
 type Index={target:{repository:string;base:string;paths:string[]}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
 const names:Record<string,string>={lead:'Руководитель',tester:'Тестировщик',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
-const labels:Record<string,string>={merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'};
+const labels:Record<string,string>={assess:'Оценка улучшения',ready:'Локальный коммит',skipped:'Изменений не требуется',merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'};
 const label=(j:Summary)=>labels[j.state]??labels[j.stage];
 let job:Job|undefined,team:Team|undefined,creating=false,busy=false,epoch=0;
 function node(tag:string,text:string,cls=''){
@@ -32,7 +32,13 @@ function staffing(t:Team,j?:Job){
   const events=history.filter(e=>e.parts||e.role==='lead'&&/Назначил разработчиков|подключил помощь|Разделил работу/.test(e.text));
   const hired=parts.length===1?1:Math.max(0,parts.length-1);
   const returns=history.filter(e=>e.text.startsWith('На доработку.')).length;
-  el('taskName').textContent=history.find(e=>e.role==='owner')?.text??'Состав фабрики';
+  const source=el('sourceJob') as HTMLAnchorElement;
+  source.hidden=!j?.improvement;
+  if(j?.improvement){
+    source.href='#'+j.improvement.source;
+    source.textContent='← Исходная задача';
+  }
+  el('taskName').textContent=j?.improvement?'В фоне · '+j.messages[0]:history.find(e=>e.role==='owner')?.text??'Состав фабрики';
   el('progress').textContent='Приглашено сейчас — '+hired+(parts.length?' · Готово частей '+a!.current+' из '+parts.length:'');
   el('loop').textContent='↶ Возвратов на доработку — '+returns;
   el('appointments').hidden=!events.length;
@@ -91,7 +97,7 @@ function renderGraph(t:Team,j?:Job){
   flow.replaceChildren(svg);
   detail.hidden=true;
   const stages=['plan','develop','check','test','critic','publish'];
-  const active=j?j.stage==='merge'?5:j.state==='merged'?6:stages.indexOf(j.stage):-1;
+  const active=j?j.stage==='assess'?0:j.stage==='merge'?5:['merged','ready'].includes(j.state)?6:stages.indexOf(j.stage):-1;
   const parts=j?.adaptation?.parts??[],a=j?.adaptation;
   const tier=(...cards:HTMLElement[])=>{
     const row=node('div','','tier');
@@ -132,7 +138,7 @@ function renderGraph(t:Team,j?:Job){
   tier(card(2,'system','Общие проверки'));
   tier(card(3,'tester','Тестировщик'));
   tier(...Object.keys(t.roles).filter(k=>!['lead','developer','tester'].includes(k)).map(k=>card(4,k,names[k]??k)));
-  tier(card(5,'github',j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR и слияние'));
+  tier(card(5,'github',j?.improvement&&!j.improvement.auto_merge?'Локальный коммит':j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR и слияние'));
   connect();
 }
 function diagram(t:Team,j?:Job){
@@ -144,12 +150,14 @@ function diagram(t:Team,j?:Job){
   el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
 }
 function conversation(t:Team,j?:Job){
-  const newJob=!j||['merged','stopped'].includes(j.state);
+  const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
+  el('candidate').hidden=!j?.patch;
+  el('candidate').querySelector('pre')!.textContent=j?.patch??'';
   input('message').placeholder=newJob?'Опишите требования для новой задачи…':'Уточните требования к текущей задаче…';
   el('stop').hidden=newJob;el('resume').hidden=j?.state!=='paused';
   const link=el('pr') as HTMLAnchorElement;link.hidden=!j?.url;
   if(j?.url){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
-  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,...j.files,j.merged?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]));
+  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,...j.files,(j.merged||j.head)?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]));
   const feed=el('feed');
   const end=feed.scrollHeight-feed.clientHeight-feed.scrollTop<35||job?.id!==j?.id;
   feed.replaceChildren(...(j?.history??[]).map(e=>{
@@ -158,7 +166,7 @@ function conversation(t:Team,j?:Job){
     return article;
   }));
   if(end)feed.scrollTop=feed.scrollHeight;
-  el('send').hidden=Boolean(!newJob&&['publish','merge'].includes(j!.stage)||newJob&&t.jobs.some(x=>!['merged','stopped'].includes(x.state)));
+  el('send').hidden=Boolean(j?.improvement||!newJob&&['publish','merge'].includes(j!.stage)||newJob&&t.jobs.some(x=>!['merged','stopped'].includes(x.state)));
   el('submit').textContent=newJob?'Поставить задачу':'Уточнить';
   el('consent').textContent=newJob?'Передать требования и нужные файлы модели, открыть PR и автоматически слить в '+t.repository+' · '+t.base:'Команда пересмотрит критерии с учётом сообщения.';
 }
@@ -239,8 +247,8 @@ async function refresh(){
     const data=await request<Index>('factories');
     if(ticket!==epoch)return;
     const id=location.hash.slice(1);
-    const t=data.teams.find(x=>x.id===id||x.jobs.some(j=>j.id===id))??data.teams[0];
-    const current=t?.jobs.find(j=>j.id===id)??t?.jobs[0];
+    const t=data.teams.find(x=>x.id===id||x.improvements?.some(j=>j.id===id)||x.jobs.some(j=>j.id===id))??data.teams[0];
+    const current=t?.jobs.find(j=>j.id===id)??t?.improvements?.find(j=>j.id===id)??t?.jobs[0];
     const j=current?(job?.id===current.id&&job.rev===current.rev?job:await request<Job>('factories/'+current.id)):undefined;
     if(ticket!==epoch)return;
     const setup=creating||!t;
@@ -248,6 +256,8 @@ async function refresh(){
     el('teams').replaceChildren(...data.teams.map(x=>item(x.id,x.title,x.jobs.length?label(x.jobs[0]):x.repository,!setup&&x.id===t.id)));
     if(!data.teams.length)el('teams').textContent='Пока нет фабрик';
     el('jobsCard').hidden=el('diagram').hidden=el('conversation').hidden=setup;
+    el('backgroundCard').hidden=setup||!t?.improvements?.length;
+    el('background').replaceChildren(...(t?.improvements??[]).map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
     el('create').hidden=!setup;
     el('target').textContent=data.target?[data.target.repository,data.target.base,data.target.paths.join(', ')].join(' · '):'Серверу требуется FABRIC_DEVELOPMENT_FILE с настройками проекта.';
     (el('build') as HTMLButtonElement).disabled=!data.target||busy;

@@ -21,6 +21,7 @@ impl Job {
     }
     pub(super) fn setback(&mut self) -> bool {
         self.adaptation.setbacks += 1;
+        self.setbacks_total += 1;
         let hired = self.adaptation.parts.is_empty()
             && self.adaptation.setbacks >= 2
             && self.adaptation.plan(&self.files, false);
@@ -267,6 +268,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
         )
     };
     match j.stage {
+        Assess => maintenance::assess(t, j, w)?,
         Plan => {
             let inventory = w.inventory()?;
             let learned: Vec<_> = j
@@ -371,8 +373,20 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Res
                 args.extend(["-m", "Implement reviewed development task"]);
                 j.head = w.git(&args, "")?.trim().into();
                 j.updated_base = false;
+                if j.improvement.as_ref().is_some_and(|s| !s.auto_merge) {
+                    j.patch = Some(diff);
+                }
                 j.stage = Publish;
             }
+        }
+        Publish if j.improvement.as_ref().is_some_and(|s| !s.auto_merge) => {
+            w.git(&["update-ref", "refs/heads/improvement", &j.head], "")?;
+            j.stage = Done;
+            j.state = "ready".into();
+            j.log(
+                "system",
+                "Проверенный коммит сохранён в локальной ветке improvement.",
+            );
         }
         Publish => w.publish(j)?,
         Merge => w.merge(j)?,

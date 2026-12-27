@@ -21,10 +21,10 @@
     #diagram > .row + p {margin:6px 0 14px}
     #taskName {font-size:16px;margin:20px 0 8px;white-space:pre-line}
     #progress {font-size:13px;color:var(--muted)}
-    .flow {position:relative;display:grid;gap:26px;margin-top:12px;padding:16px 27px 16px 12px;border:1px solid var(--line);border-radius:14px;background:radial-gradient(#dce3f0 .8px,transparent 1px) 0 0/14px 14px,#f8faff}
-    .flow svg {position:absolute;width:100%;height:100%;pointer-events:none;stroke:#8da1c1;fill:none;stroke-width:1.6}
+    .task-map {position:relative;display:grid;gap:26px;margin-top:12px;padding:16px 27px 16px 12px;border:1px solid var(--line);border-radius:14px;background:radial-gradient(#dce3f0 .8px,transparent 1px) 0 0/14px 14px,#f8faff}
+    .task-map svg {position:absolute;width:100%;height:100%;pointer-events:none;stroke:#8da1c1;fill:none;stroke-width:1.6}
     .canvas {overflow-x:auto}
-    .flow {min-width:max-content}
+    .task-map {min-width:max-content}
     .tier {position:relative;display:flex;justify-content:center;gap:8px;min-width:max-content}
     .tier button {width:clamp(124px,12vw,165px)}
     .tier:has(> :only-child) button {width:205px}
@@ -72,7 +72,7 @@
   <p id="error" role="alert"></p>
   <div class="layout">
     <aside><div class="card"><h2>Фабрики</h2><div class="items" id="teams"></div></div>
-      <div id="jobsCard" class="card"><h2>Задачи</h2><div class="items" id="jobs"></div></div></aside>
+      <div id="jobsCard" class="card"><h2>Задачи</h2><div class="items" id="jobs"></div></div><div class="card" id="backgroundCard" hidden><h2>Улучшения в фоне</h2><div class="items" id="background"></div></div></aside>
     <div class="stack">
       <form class="card" id="create" hidden>
         <h2>Соберите команду по описанию</h2>
@@ -93,9 +93,9 @@
       <section id="diagram" class="card" hidden>
         <div class="row"><h2 class="fill" id="title"></h2><strong id="state" role="status" aria-live="polite"></strong></div>
         <p id="repo"></p><div class="row"><button id="clone" class="primary">Клонировать фабрику</button><button id="editBtn">Редактировать фабрику</button></div>
-        <h3 id="taskName"></h3>
+        <a class="link" id="sourceJob" hidden></a><h3 id="taskName"></h3>
         <div class="row"><span id="progress" role="status"></span><span id="loop"></span></div>
-        <div class="canvas"><div id="flow" class="flow" aria-label="Схема задачи"></div></div>
+        <div class="canvas"><div id="flow" class="task-map" aria-label="Схема задачи"></div></div>
         <div id="detail" hidden></div>
         <details id="appointments"><summary>История назначений</summary><div id="hires"></div></details>
         <div id="experience"></div>
@@ -103,6 +103,7 @@
       </section>
       <section class="card stack" id="conversation" hidden>
         <div class="row"><h2 class="fill">Задача</h2><a id="pr" class="link" target="_blank" rel="noopener noreferrer"></a><button id="stop" class="danger">Остановить</button><button id="resume">Продолжить</button></div>
+        <details id="candidate" hidden><summary>Посмотреть проверенные изменения</summary><pre style="overflow:auto;max-height:450px"></pre></details>
         <div id="badges" class="badges"></div>
         <div id="feed" role="log"></div>
         <form id="send">

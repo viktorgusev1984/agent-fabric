@@ -17,6 +17,7 @@ const read = (path: string) => readFileSync(path, 'utf8');
 const checks = () => ({ suite: JSON.parse(read(sample('checks'))) });
 const env: NodeJS.ProcessEnv = { ...process.env, FABRIC_LLM_MODEL: '', FABRIC_LLM_API_KEY: '', FABRIC_LLM_BASE_URL: '' };
 delete env.FABRIC_DEVELOPMENT_FILE;
+delete env.FABRIC_MAINTENANCE_FILE;
 delete env.FABRIC_GENERATION_PROFILE;
 delete env.FABRIC_CLIENTS_FILE;
 delete env.FABRIC_GENERATION_REPAIRS;
@@ -518,6 +519,7 @@ async function developmentFixture(t:TestContext) {
   Object.assign(settings, {
     HOME:dir, PATH:dir+':'+process.env.PATH, GIT_CONFIG_NOSYSTEM:'1',
     GIT_CONFIG_GLOBAL:join(dir,'gitconfig'), GIT_ALLOW_PROTOCOL:'file',
+    FABRIC_MAINTENANCE_FILE:join(dir,'maintenance.json'),
     FABRIC_DEVELOPMENT_FILE:join(dir,'policy.json')
   });
   writeFileSync(settings.GIT_CONFIG_GLOBAL!, `[user]
@@ -571,8 +573,84 @@ else if(method==='POST' && path==='pulls'){
     }
     assert.fail('timeout waiting for '+id);
   }
-  return {answers,calls,request,mcp,git,until};
+  return {answers,calls,request,mcp,git,until,db,
+    enable:(team:string,files=['extra.ts'])=>writeFileSync(settings.FABRIC_MAINTENANCE_FILE!,JSON.stringify({team,files}))};
 }
+
+test('stopping an in-flight batch discards late results and cannot publish',async t=>{
+  const {answers,request,git,until,calls}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const files=['index.ts','extra.ts'];
+  let release!:()=>void;
+  const barrier=new Promise<void>(resolve=>{release=resolve});
+  const delayed=async()=>{
+    await barrier;
+    return JSON.stringify({ready:true});
+  };
+  answers.push(JSON.stringify({criteria:['one'],files,split:true}),delayed,delayed);
+  const job=await request('api/factories/start',{team:team.id,message:'change'});
+  const running=await until(job.id,j=>j.adaptation.running?.length===2&&calls.length===4);
+  const stopped=await request('api/factories/stop',{job:job.id,rev:running.rev});
+  release();
+  answers.push(JSON.stringify({question:'hold'}));
+  const next=await request('api/factories/start',{team:team.id,message:'another'});
+  await until(next.id,j=>j.state==='paused');
+  assert.equal(stopped.state,'stopped');
+  assert.deepEqual(stopped.adaptation.running,[]);
+  assert.deepEqual(await request('api/factories/'+job.id),stopped);
+  assert.equal(git('branch','--list','factory/'+job.id),'');
+});
+
+test('maintenance evaluates only aggregate signals while the source job continues and keeps its reviewed commit local',async t=>{
+  const {answers,request,git,until,enable,db}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  enable(team.id);
+  let release!:()=>void;
+  const barrier=new Promise<void>(resolve=>{release=resolve});
+  let attempts=0;
+  const assessments:any[]=[];
+  const answer=async(data:any)=>{
+    if(data.factory_source){
+      assessments.push(data);
+      await barrier;
+      return JSON.stringify({improve:true,reason:'narrow fix',objective:'improve extra.ts'});
+    }
+    const main=data.task.owner_messages[0]==='local-only task';
+    const path=main?'index.ts':'extra.ts';
+    if(data.specialist==='lead')return JSON.stringify({criteria:['one'],files:[path]});
+    if(data.specialist.startsWith('developer')){
+      const old=main?(++attempts<=2?'missing':'initial'):'untouched';
+      return JSON.stringify({summary:'done',edits:[{path,old,new:'fixed'}]});
+    }
+    return JSON.stringify({verdicts:[true],reason:'ok'});
+  };
+  answers.push(...Array(16).fill(answer));
+  const job=await request('api/factories/start',{team:team.id,message:'local-only task'});
+  const done=await until(job.id,j=>j.state==='merged');
+  const list=(await request('api/factories')).teams[0];
+  assert.equal(list.jobs.length,1);
+  assert.equal(list.improvements.length,1);
+  const background=list.improvements[0];
+  assert.equal(background.stage,'assess');
+  assert.equal(assessments.length,1);
+  assert.equal(assessments[0].metrics.setbacks,2);
+  assert.deepEqual(assessments[0].factory_source,{'extra.ts':'untouched'});
+  assert.ok(!JSON.stringify(assessments).includes('local-only'));
+  release();
+  const ready=await until(background.id,j=>j.state==='ready');
+  assert.equal(ready.improvement.source,job.id);
+  assert.match(ready.patch,/\+fixed/);
+  assert.ok(!JSON.stringify(ready).includes('local-only'));
+  assert.equal(git('show',done.merged+':extra.ts'),'untouched');
+  assert.equal(git('branch','--list','factory/'+ready.id),'');
+  const local=(...args:string[])=>execFileSync('git',args,{cwd:join(db,'development',ready.id),encoding:'utf8'}).trim();
+  assert.equal(local('show','improvement:extra.ts'),'fixed');
+  assert.equal(local('show','improvement:index.ts'),'initial');
+  assert.equal(local('rev-parse','improvement'),ready.head);
+  await request('api/factories/resume',{job:ready.id,rev:ready.rev},409);
+});
 
 test('factory delegates after repeated failures and learns independently for the next job',async t=>{
   const {answers,calls,request,mcp,git,until}=await developmentFixture(t);

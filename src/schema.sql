@@ -102,3 +102,9 @@ CREATE TABLE IF NOT EXISTS dev_jobs(
   rev INTEGER NOT NULL,state TEXT NOT NULL,doc BLOB NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS dev_active ON dev_jobs(team) WHERE state NOT IN ('merged','stopped');
+CREATE TABLE IF NOT EXISTS dev_improvements(
+  id TEXT PRIMARY KEY,team TEXT NOT NULL REFERENCES dev_teams(id),
+  source TEXT NOT NULL UNIQUE REFERENCES dev_jobs(id), created INTEGER NOT NULL,
+  rev INTEGER NOT NULL,state TEXT NOT NULL,doc BLOB NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS dev_improving ON dev_improvements(team) WHERE state IN ('running','paused');

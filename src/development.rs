@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 mod adaptation;
 mod cycle;
 mod delivery;
+mod maintenance;
 mod workspace;
 use workspace::Workspace;
 
@@ -52,6 +53,7 @@ struct Team {
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Debug)]
 #[serde(rename_all = "snake_case")]
 enum Stage {
+    Assess,
     Plan,
     Develop,
     Check,
@@ -63,6 +65,12 @@ enum Stage {
 }
 #[derive(Serialize, Deserialize)]
 struct Job {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    improvement: Option<maintenance::Signal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patch: Option<String>,
+    #[serde(default)]
+    setbacks_total: usize,
     id: String,
     #[serde(default)]
     policy: String,
@@ -90,6 +98,38 @@ struct Job {
     after: i64,
 }
 impl Job {
+    fn new(f: &Factory, t: &Team, p: &Policy, message: String) -> Result<Self> {
+        Ok(Self {
+            improvement: None,
+            patch: None,
+            setbacks_total: 0,
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            adaptation: adaptation::Adaptation {
+                experience: adaptation::Experience::load(f, &t.id),
+                ..Default::default()
+            },
+            team: t.id.clone(),
+            policy: binding(p)?,
+            updated_base: false,
+            rev: 0,
+            state: "running".into(),
+            stage: Stage::Plan,
+            iteration: 0,
+            messages: vec![message],
+            requirements: vec![],
+            files: vec![],
+            history: vec![],
+            tree: String::new(),
+            base: String::new(),
+            head: String::new(),
+            pr: None,
+            merged: String::new(),
+            feedback: String::new(),
+            tests: String::new(),
+            after: 0,
+            retries: 0,
+        })
+    }
     fn log(&mut self, role: &str, message: &str) {
         self.history
             .push(json!({"role":role,"text":message,"time":now(),"iteration":self.iteration}));
@@ -123,7 +163,17 @@ impl Job {
     fn persist(&mut self, db: &Connection) -> Result<()> {
         self.rev += 1;
         let doc = serde_json::to_vec(self)?;
-        if self.rev == 1 {
+        if let Some(signal) = &self.improvement {
+            if self.rev == 1 {
+                db.execute("INSERT INTO dev_improvements(id,team,source,created,rev,state,doc) VALUES(?,?,?,?,?,?,?)",params![self.id,self.team,signal.source,Utc::now().timestamp(),self.rev,self.state,doc])?;
+            } else if db.execute(
+                "UPDATE dev_improvements SET rev=?,state=?,doc=? WHERE id=? AND rev=?",
+                params![self.rev, self.state, doc, self.id, self.rev - 1],
+            )? != 1
+            {
+                return Err(conflict("Улучшение уже обновлено"));
+            }
+        } else if self.rev == 1 {
             db.execute(
                 "INSERT INTO dev_jobs(id,team,rev,state,doc) VALUES(?,?,?,?,?)",
                 params![self.id, self.team, self.rev, self.state, doc],
@@ -147,7 +197,7 @@ fn team(db: &Connection, id: &str) -> Result<Team> {
 }
 fn job(db: &Connection, id: &str) -> Result<Job> {
     let data: Vec<u8> = db
-        .query_row("SELECT doc FROM dev_jobs WHERE id=?", [id], |r| r.get(0))
+        .query_row("SELECT doc FROM dev_jobs WHERE id=?1 UNION ALL SELECT doc FROM dev_improvements WHERE id=?1", [id], |r| r.get(0))
         .optional()?
         .ok_or_else(|| absent("Нет такой задачи"))?;
     Ok(serde_json::from_slice(&data)?)
@@ -287,7 +337,16 @@ pub fn list_all(f: &Factory) -> Result<V> {
             let j = job(&db, &id?)?;
             jobs.push(json!({"id":j.id,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
         }
+        let mut improvements = vec![];
+        for id in db
+            .prepare("SELECT id FROM dev_improvements WHERE team=? ORDER BY rowid DESC LIMIT 20")?
+            .query_map([&t.id], |r| r.get::<_, String>(0))?
+        {
+            let j = job(&db, &id?)?;
+            improvements.push(json!({"id":j.id,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
+        }
         let mut v = json!(t);
+        v["improvements"] = improvements.into();
         v.as_object_mut().unwrap().remove("prompt");
         v["jobs"] = jobs.into();
         v["experience"] = json!(adaptation::Experience::load(f, &t.id));
@@ -324,36 +383,12 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
                 "У фабрики есть открытая задача. Дополните её или остановите",
             ));
         }
-        Job {
-            id: uuid::Uuid::new_v4().simple().to_string(),
-            adaptation: adaptation::Adaptation {
-                experience: adaptation::Experience::load(f, &t.id),
-                ..Default::default()
-            },
-            team: t.id,
-            policy: binding(&p)?,
-            updated_base: false,
-            rev: 0,
-            state: "running".into(),
-            stage: Stage::Plan,
-            iteration: 0,
-            messages: vec![message(b)?],
-            requirements: vec![],
-            files: vec![],
-            history: vec![],
-            tree: String::new(),
-            base: String::new(),
-            head: String::new(),
-            pr: None,
-            merged: String::new(),
-            feedback: String::new(),
-            tests: String::new(),
-            after: 0,
-            retries: 0,
-        }
+        Job::new(f, &t, &p, message(b)?)?
     } else {
         let mut j = job(&tx, text(&b["job"])?)?;
-        if b["rev"] != j.rev || matches!(j.state.as_str(), "merged" | "stopped") {
+        if b["rev"] != j.rev
+            || matches!(j.state.as_str(), "merged" | "stopped" | "ready" | "skipped")
+        {
             return Err(conflict("Обновите состояние задачи"));
         }
         match action {
@@ -366,10 +401,15 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
                 )
             }
             "resume" if j.state == "paused" => {
+                if let Some(signal) = &mut j.improvement {
+                    signal.limit = j.iteration + 3;
+                }
                 j.state = "running".into();
                 j.log("lead", "Продолжаю с сохранённого этапа.")
             }
-            "message" if !matches!(j.stage, Stage::Merge | Stage::Publish) => {
+            "message"
+                if j.improvement.is_none() && !matches!(j.stage, Stage::Merge | Stage::Publish) =>
+            {
                 j.messages.push(message(b)?);
                 j.feedback.clear();
                 j.adaptation.reset();
@@ -400,27 +440,38 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
 
 // A single server owns worker.lock. Model calls and tests never hold SQLite locks.
 // Publication is serialized with owner actions using a dedicated short-lived lock.
-fn lock(f: &Factory) -> Result<fs::File> {
+fn lock(f: &Factory, background: bool) -> Result<fs::File> {
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(f.root.join("dev-release.lock"))?;
+        .open(f.root.join(if background {
+            "dev-improvement.lock"
+        } else {
+            "dev-release.lock"
+        }))?;
     file.lock()?;
     Ok(file)
 }
 pub fn submit(f: &Factory, action: &str, b: &V) -> Result<V> {
     let _guard = if matches!(action, "stop" | "resume" | "message") {
-        Some(lock(f)?)
+        Some(lock(
+            f,
+            job(&f.db()?, text(&b["job"])?)?.improvement.is_some(),
+        )?)
     } else {
         None
     };
     command(f, action, b)
 }
-fn tick(f: &Factory) -> Result<bool> {
+fn tick(f: &Factory, background: bool) -> Result<bool> {
     let db = f.db()?;
     let mut next = None;
     for id in db
-        .prepare("SELECT id FROM dev_jobs WHERE state='running' ORDER BY rowid")?
+        .prepare(if background {
+            "SELECT id FROM dev_improvements WHERE state='running' ORDER BY rowid"
+        } else {
+            "SELECT id FROM dev_jobs WHERE state='running' ORDER BY rowid"
+        })?
         .query_map([], |r| r.get::<_, String>(0))?
     {
         let j = job(&db, &id?)?;
@@ -431,7 +482,7 @@ fn tick(f: &Factory) -> Result<bool> {
     }
     let Some(mut j) = next else { return Ok(false) };
     let _guard = if matches!(j.stage, Stage::Publish | Stage::Merge) {
-        Some(lock(f)?)
+        Some(lock(f, background)?)
     } else {
         None
     };
@@ -440,12 +491,20 @@ fn tick(f: &Factory) -> Result<bool> {
     }
     let t = team(&db, &j.team)?;
     let result = (|| -> Result<()> {
-        let p = policy()?;
+        let mut p = policy()?;
         ensure!(
             binding(&p)? == j.policy
                 && harness::select(t.model["client"].as_str().or(Some("http")))? == t.model,
             "Изменилась конфигурация фабрики"
         );
+        if let Some(signal) = &j.improvement {
+            signal.restrict(&t, &mut p)?;
+            if j.stage == Stage::Develop && j.iteration >= signal.limit {
+                j.state = "paused".into();
+                j.log("system", "Лимит фоновых попыток исчерпан.");
+                return Ok(());
+            }
+        }
         let w = Workspace::open(f, &p, &j.id)?;
         let stage = j.stage;
         let result = cycle::step(&t, &mut j, &w, &db);
@@ -488,15 +547,22 @@ fn tick(f: &Factory) -> Result<bool> {
         }
     }
     if job(&db, &j.id)?.rev == j.rev {
-        j.save(&db)?
+        j.save(&db)?;
+        if !background && let Err(e) = maintenance::schedule(f, &db, &t, &j) {
+            eprintln!("Фоновое улучшение — {e}");
+        }
     }
     Ok(true)
 }
 pub fn worker(f: Factory) {
     adaptation::background(f.clone());
+    run_queue(f.clone(), true);
+    run_queue(f, false);
+}
+fn run_queue(f: Factory, background: bool) {
     std::thread::spawn(move || {
         loop {
-            match tick(&f) {
+            match tick(&f, background) {
                 Ok(true) => continue,
                 Ok(false) => (),
                 Err(e) => eprintln!("Фабрика разработки — {e}"),
