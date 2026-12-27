@@ -22,9 +22,12 @@ impl Job {
     pub(super) fn setback(&mut self) -> bool {
         self.adaptation.setbacks += 1;
         self.setbacks_total += 1;
-        let hired = self.adaptation.parts.is_empty()
-            && self.adaptation.setbacks >= 2
-            && self.adaptation.plan(&self.files, false);
+        let can_hire = self.adaptation.parts.is_empty() && self.adaptation.setbacks >= 2;
+        let hired = if can_hire {
+            self.adaptation.plan(&self.files, false)
+        } else {
+            false
+        };
         if hired {
             self.appointment(&format!(
                 "После повторных затруднений подключил помощь. Назначений — {}.",
@@ -41,6 +44,9 @@ impl Job {
         self.stage = Develop;
         self.feedback = reason.to_owned();
         self.log(role, &format!("На доработку. {reason}"));
+        if hired {
+            self.adaptation.switches = 0;
+        }
         self.after = if hired {
             0
         } else {
@@ -431,5 +437,42 @@ mod tests {
         assert!(s.contains("№2") && s.contains("№4") && s.contains("missing tests"));
         let all = json!({"verdicts":[true,true],"reason":"all good"});
         assert_eq!(rejected_reason(&all).unwrap(), "all good");
+    }
+    #[test]
+    fn setback_plans_only_when_can_hire() {
+        let mut job: Job = serde_json::from_value(json!({
+            "id": "test",
+            "team": "team",
+            "state": "active",
+            "stage": "develop",
+            "tree": "",
+            "base": "",
+            "head": "",
+            "merged": "",
+            "feedback": "",
+            "tests": "",
+            "rev": 0,
+            "iteration": 0,
+            "retries": 0,
+            "after": 0,
+            "messages": [],
+            "requirements": [],
+            "files": [
+                "src/main.rs",
+                "src/lib.rs",
+                "src/job.rs",
+                "src/workspace.rs",
+                "src/team.rs",
+                "src/model.rs"
+            ],
+            "history": [{"role": "user", "content": "build the factory"}],
+            "pr": null
+        }))
+        .unwrap();
+        assert!(!job.setback());
+        assert!(job.adaptation.parts.is_empty());
+        assert!(job.setback());
+        assert!(!job.adaptation.parts.is_empty());
+        assert!(!job.setback());
     }
 }
