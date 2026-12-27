@@ -1,0 +1,244 @@
+// Inputs include cache reads. An unreported counter stays unknown, even if
+// another counter for that operation (e.g. total_tokens) was reported.
+import type { Job, Operation } from './timeline.js';
+export type Sample = Operation & {
+  iteration?: number;
+  time: string;
+  seq: number | null;
+  stage: string;
+  rework: boolean;
+};
+export type Report = {
+  id: string;
+  state: string;
+  rev: number;
+  started: string | null;
+  last: string | null;
+  category: string;
+  version: string | null;
+  partial: boolean;
+  ops: Sample[];
+  returns: number;
+  retries: number;
+  iterations: number;
+};
+export const closed = (r: Report) => ['stopped', 'merged', 'ready', 'skipped'].includes(r.state);
+export const accepted = (r: Report) => r.state === 'merged' || r.state === 'ready';
+export const categories: Record<string, string> = {
+  general: 'Без категории',
+  feature: 'Новая функция',
+  fix: 'Исправление',
+  test: 'Тесты',
+  docs: 'Документация',
+  improvement: 'Фоновое улучшение',
+};
+export const category = (r: Report) => categories[r.category] ?? categories.general;
+export function projection(j: Job, replay: boolean): Report {
+  const frames = j.timeline ?? [],
+    report = j.usage;
+  const ops = report
+    ? report.ops.filter((x) => !replay || (x.seq != null && x.seq <= j.rev))
+    : frames.flatMap((f) =>
+        (f.operations ?? []).map((o) => ({
+          ...o,
+          time: f.time,
+          iteration: f.iteration,
+          seq: f.seq,
+          stage: o.stage ?? f.from ?? f.stage,
+          rework: o.rework ?? false,
+        })),
+      );
+  return {
+    id: j.id,
+    state: j.state,
+    rev: j.rev,
+    started: report?.started ?? (frames[0]?.kind === 'start' ? frames[0].time : null),
+    last: frames.at(-1)?.time ?? null,
+    category: report?.category ?? '',
+    version: report?.version ?? null,
+    partial: report?.partial ?? true,
+    ops,
+    iterations: j.iteration,
+    returns: j.history.filter((e) => e.kind === 'rework').length,
+    retries: replay ? 0 : (report?.retries ?? 0),
+  };
+}
+
+export function sum<T>(items: T[], pick: (x: T) => number) {
+  return items.reduce((v, x) => v + pick(x), 0);
+}
+export type Count = { value: number; missing: number; size: number };
+export function count<T>(items: T[], pick: (x: T) => number | null | undefined): Count {
+  let value = 0,
+    missing = 0;
+  for (const x of items) {
+    const n = pick(x);
+    if (n == null || !Number.isFinite(n)) missing++;
+    else value += n;
+  }
+  return { value, missing, size: items.length };
+}
+export function tokens(x: Sample) {
+  if (x.tokens != null) return x.tokens;
+  return x.input_tokens != null && x.output_tokens != null ? x.input_tokens + x.output_tokens : null;
+}
+export function totals(ops: Sample[]) {
+  const m = ops.filter((x) => x.name === 'model'),
+    fix = ops.filter((x) => x.rework);
+  return {
+    calls: m.length,
+    input: count(m, (x) => x.input_tokens),
+    cache: count(m, (x) => x.cached_tokens),
+    output: count(m, (x) => x.output_tokens),
+    total: count(m, tokens),
+    rework: count(
+      m.filter((x) => x.rework),
+      tokens,
+    ),
+    ci: sum(
+      ops.filter((x) => x.name === 'check'),
+      (x) => x.elapsed_us,
+    ),
+    ciFix: sum(
+      fix.filter((x) => x.name === 'check'),
+      (x) => x.elapsed_us,
+    ),
+    time: sum(ops, (x) => x.elapsed_us),
+    cpu: count(
+      ops.filter((x) => x.name !== 'check'),
+      (x) => x.cpu_us,
+    ),
+    failed: ops.filter((x) => !x.ok).length,
+  };
+}
+export function elapsed(r: Report, end?: number) {
+  const a = Date.parse(r.started ?? ''),
+    b = end ?? Date.parse(r.last ?? '');
+  return Number.isFinite(a) && Number.isFinite(b) && b >= a ? b - a : null;
+}
+export function percentile(values: number[], q: number) {
+  if (!values.length) return null;
+  return [...values].sort((a, b) => a - b)[Math.ceil(values.length * q) - 1];
+}
+export const flat = (jobs: Report[]) => jobs.flatMap((j) => j.ops);
+export function metrics(jobs: Report[]) {
+  const done = jobs.filter(closed),
+    n = done.length,
+    ok = done.filter(accepted).length;
+  const duration = done.map((j) => elapsed(j)).filter((v): v is number => v != null);
+  const known = done.filter((j) => !j.partial),
+    calls = known.map((r) => totals(r.ops));
+  // A per-job average must not include partially observed jobs as cheap runs.
+  function mean(k: 'input' | 'output' | 'total') {
+    const complete = calls.filter((t) => !t[k].missing);
+    return {
+      value: complete.length ? sum(complete, (x) => x[k].value) / complete.length : null,
+      n: complete.length,
+    };
+  }
+  const combined = totals(flat(jobs)),
+    acceptedUsage = totals(flat(done)).total;
+  const first = known.filter(
+    (r) => accepted(r) && !r.returns && !r.retries && !r.ops.some((o) => !o.ok),
+  ).length;
+  return {
+    ...combined,
+    n,
+    ok,
+    timed: duration.length,
+    known: known.length,
+    median: percentile(duration, 0.5),
+    p90: percentile(duration, 0.9),
+    perOk:
+      ok && (acceptedUsage.size === 0 || acceptedUsage.missing < acceptedUsage.size)
+        ? acceptedUsage.value / ok
+        : null,
+    incomplete: !!acceptedUsage.missing || known.length !== n,
+    avgIn: mean('input'),
+    avgOut: mean('output'),
+    avg: mean('total'),
+    success: n ? (100 * ok) / n : null,
+    first: known.length ? (100 * first) / known.length : null,
+    returned: known.length ? (100 * known.filter((x) => x.returns > 0).length) / known.length : null,
+  };
+}
+
+// A rate is fixed to micro-rubles per unit. Quantities use micro-units too
+// (tokens per million, microseconds per second). Round once on display.
+export const units = [
+  ['Вход без кэша', 'млн токенов', 200],
+  ['Чтение из кэша', 'млн токенов', 50],
+  ['Выход', 'млн токенов', 500],
+  ['Проверка проекта', 'с', 0.02],
+  ['CPU потока вне проверки', 'ядро·с', 0],
+  ['Вызов модели', 'вызов', 0],
+  ['GPU', 'GPU·с', 0],
+  ['GitHub API', 'вызов', 0],
+] as const;
+export const defaults = units.map((u) => Number(u[2]));
+export function quantities(ops: Sample[]) {
+  const m = ops.filter((o) => o.name === 'model'),
+    s = totals(ops);
+  return [
+    count(m, (x) =>
+      x.input_tokens != null && x.cached_tokens != null ? x.input_tokens - x.cached_tokens : null,
+    ),
+    s.cache,
+    s.output,
+    count(
+      ops.filter((o) => o.name === 'check'),
+      (x) => x.elapsed_us,
+    ),
+    s.cpu,
+    count(m, () => 1_000_000),
+    count(m, () => null),
+    count(
+      ops.filter((o) => o.name === 'github'),
+      () => 1_000_000,
+    ),
+  ];
+}
+export function estimate(ops: Sample[], rates: number[]) {
+  const q = quantities(ops);
+  // An unsplit input needs no cache measurement when the two rates match.
+  if (rates[0] === rates[1]) {
+    q[0] = totals(ops).input;
+    q[1] = { value: 0, missing: 0, size: 0 };
+  }
+  let raw = 0n,
+    partial = false;
+  q.forEach((v, i) => {
+    if (!rates[i]) return;
+    partial ||= !!v.missing;
+    raw += BigInt(v.value) * BigInt(Math.round(rates[i] * 1_000_000));
+  });
+  return { kopecks: Number((raw + 5_000_000_000n) / 10_000_000_000n), partial };
+}
+
+export const day = 86400000;
+export type Interval = { start: number; end: number; jobs: Report[] };
+export function selectPeriod(all: Report[], start: number, end: number, activity: boolean) {
+  const fits = (v: string | null) => {
+    const d = Date.parse(v ?? '');
+    return d >= start && d < end;
+  };
+  if (!activity) return all.filter((j) => closed(j) && fits(j.last));
+  return all.map((j) => ({ ...j, ops: j.ops.filter((op) => fits(op.time)) })).filter((j) => j.ops.length > 0);
+}
+// UTC calendar buckets, including empty intervals. The right edge is exclusive.
+export function series(all: Report[], start: number, end: number, activity: boolean): Interval[] {
+  const days = (end - start) / day,
+    months = days > 168,
+    interval = days <= 21 ? day : 7 * day;
+  const out: Interval[] = [];
+  for (let d = start; d < end; ) {
+    const date = new Date(d),
+      next = months
+        ? Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + (days > 730 ? 3 : 1), 1)
+        : d + interval;
+    const stop = Math.min(end, next);
+    out.push({ start: d, end: stop, jobs: selectPeriod(all, d, stop, activity) });
+    d = stop;
+  }
+  return out;
+}

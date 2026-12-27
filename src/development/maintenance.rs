@@ -118,14 +118,14 @@ pub(super) fn schedule(f: &Factory, db: &Connection, t: &Team, j: &Job) -> Resul
     next.save(db)
 }
 
-pub(super) fn assess(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
+pub(super) fn assess(t: &Team, j: &mut Job, w: &Workspace, meter: analytics::Meter) -> Result<()> {
     let signal = j.improvement.as_ref().context("Нет сигнала")?;
     let files = w.read(&w.policy.paths)?;
     ensure!(
         files.values().all(|v| !v.is_empty()),
         "Нужны существующие исходники фабрики"
     );
-    let (answer, op) = timeline::measure("lead", "model", || {
+    let (answer, op) = meter.measure("lead", "model", || {
         cycle::ask(
             &t.model,
             r#"As lead, assess the development factory's own implementation after repeated setbacks. The metrics alone do not prove a bug. Inspect the supplied source for one concrete, small reliability improvement related to those symptoms (for instance actionable diagnostics for rework, missing retry context or incorrect state tracking). Do not solve the original user's task. Preserve all safeguards, limits, approvals, and required tests. Never change permissions, commands, delivery, or credentials. If there is no supported improvement return {"improve":false,"reason":"..."}. Otherwise return {"improve":true,"reason":"evidence in code","objective":"one specific, independently testable change to existing code, include paths and constraints"}."#,

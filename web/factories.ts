@@ -1,3 +1,5 @@
+import {badge,initAnalytics,openStats,renderTask} from './analytics.js';
+import {projection,type Report} from './metrics.js';
 import {atFrame,column,phase,handoffRows,graph,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
 import type {Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
@@ -239,14 +241,21 @@ function draw(rows:Card[][],compact:boolean,j?:Job){
       button.dataset.id=id;
       button.className=(compact?'cexec ':'')+c.state;
       button.setAttribute('aria-pressed',String(!compact&&selected===id));
-      const key=JSON.stringify([c,i===5?j?.state:i===0?j?.stage:null]);
+      const usage=compact?'':badge(j,c.key);
+      const key=JSON.stringify([usage,c,i===5?j?.state:i===0?j?.stage:null]);
       if(button.dataset.view!==key){
         button.dataset.view=key;
         if(compact){
           button.replaceChildren(node('span',c.title));
           if(c.invited)button.append(node('em','Приглашён'));
           button.append(node('small',c.status));
-        }else contents(button,c,i,j);
+        }else {
+          contents(button,c,i,j);
+          if(usage){
+            (button.querySelector('small')??button).append(node('b',usage,'nodeUsage'));
+            button.setAttribute('aria-label',[c.title,c.status,usage].join(' · '));
+          }
+        }
       }
       button.onclick=()=>{
         selected=compact||selected!==id?id:'';
@@ -267,8 +276,10 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   if(!c){selected='';box.replaceChildren();return}
   const role=c.key.split('#')[0];
   const events=j?.history.filter(e=>e.role===c.key)??[];
-  const calls=(j?.timeline??[]).flatMap(f=>(f.operations??[])
-    .filter(op=>op.role===c.key).map(op=>({op,time:f.time,iteration:f.iteration})));
+  const calls=j?.usage?j.usage.ops.filter(op=>op.role===c.key)
+    .map(op=>({op,time:op.time,iteration:op.iteration??'—'})):
+    (j?.timeline??[]).flatMap(f=>(f.operations??[])
+      .filter(op=>op.role===c.key).map(op=>({op,time:f.time,iteration:f.iteration})));
   const key=JSON.stringify([selected,t.id,j?.id,mode,c,events.length,calls.at(-1),t.roles[role]]);
   if(box.dataset.key===key&&box.childElementCount)return;
   box.dataset.key=key;
@@ -282,13 +293,14 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   const operations=node('div','');operations.id='operations';
   for(const {op,time,iteration} of calls.reverse()){
     const entry=node('details','');
-    const name=op.name==='model'?'Запрос модели':op.name==='diff'?'Проверка патча':'Проверка проекта';
+    const name=op.name==='model'?'Запрос модели':op.name==='diff'?'Проверка патча':op.name==='github'?'GitHub API':'Проверка проекта';
     const result=op.ok?(op.name==='model'?'Ответ получен':'Пройдено'):'Ошибка';
     const ms=(op.elapsed_us/1000).toLocaleString('ru',{maximumFractionDigits:2});
     entry.append(node('summary',new Date(time).toLocaleTimeString('ru')+' · '+name+' · '+ms+' мс'),
       node('p','Итерация '+iteration+' · '+result));
     if(op.name==='model'){
-      entry.append(node('p','Токены · '+(op.tokens??'нет данных')+' · Стоимость (cost_micros) · '+(op.cost_micros??'нет данных')));
+      entry.append(node('p','Токены · '+(op.tokens??'нет данных')+' · вход '+(op.input_tokens??'—')+
+        ' · из кэша '+(op.cached_tokens??'—')+' · выход '+(op.output_tokens??'—')));
     }
     operations.append(entry);
   }
@@ -302,6 +314,7 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   box.append(operations);
 }
 function compact(t:Team,j?:Job){
+  renderTask(j,t.id,true);
   el('cTitle').textContent=t.title;
   el('cState').textContent=j?label(j):'Готова к работе';
   const source=el('cSourceJob') as HTMLAnchorElement;
@@ -316,6 +329,7 @@ function paint(animate:boolean|Frame=false){
   const events=source?.timeline??[],index=replay?cursor:events.length-1;
   const frame=events[index],prev=events[index-1];
   const j=replay&&source&&frame?atFrame(source,frame):source;
+  if(j&&replay&&source?.usage)j.usage=projection({...j,usage:source.usage},true);
   const roles=j?.role_keys?.length?j.role_keys:Object.keys(t.roles);
   const recent=events.slice(0,index+1).filter(e=>e.kind==='rework').at(-1);
   feedbackOrigin=recent?.from&&column(recent.from)>=1?column(recent.from):4;
@@ -340,6 +354,7 @@ function paint(animate:boolean|Frame=false){
   el('taskDetails').hidden=design;
   el('mapTask').textContent=design?'Маршрут задачи':j?.messages[0]?.slice(0,100)??'Фоновая задача';
   staffing(t,j);
+  renderTask(j,t.id,false,replay);
   const used=j?.history.some(e=>e.kind==='experience');
   el('applied').hidden=!used;
   el('experience').hidden=replay;
@@ -443,7 +458,7 @@ function overview(show:boolean){
   const overview=el('overview');
   overview.hidden=!show;el('expandedSlot').hidden=show;
   btn('allTeams').setAttribute('aria-pressed',String(show));
-  el('mapTools').hidden=show;
+  el('mapTools').hidden=show;el('fullStats').hidden=show;
   if(!show){paint();return}
   pause();
   overview.replaceChildren(...teams.map(t=>{
@@ -491,6 +506,7 @@ function closeFullscreen(){
 }
 function conversation(t:Team,j?:Job){
   const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
+  el('categoryLabel').hidden=!newJob;
   el('candidate').hidden=!j?.patch;
   el('candidate').querySelector('pre')!.textContent=j?.patch??'';
   input('message').placeholder=newJob?'Опишите требования для новой задачи…':'Уточните требования к текущей задаче…';
@@ -582,17 +598,45 @@ async function saveEdit(){
   }catch(e){err.textContent=String(e)}
   finally{busy=false;buttons.forEach(b=>b.disabled=false);await refresh()}
 }
+let linked:{team:string;id:string}|undefined;
+function showStatistics(){
+  if(!team)return;
+  if(timer)step(cursor);else pause();
+  const t=team;
+  openStats(t,id=>{
+    linked={team:t.id,id};
+    if(expanded)closeFullscreen();
+    creating=false;
+    history.replaceState(null,'','#'+id);
+    void refresh().then(()=>{if(job?.id===id)openFullscreen()});
+  });
+}
+btn('statistics').onclick=btn('fullStats').onclick=showStatistics;
+el('diagram').addEventListener('click',e=>{
+  if(timer&&e.target instanceof Element&&e.target.closest('#loop,[data-formula]'))step(cursor);
+});
+initAnalytics();
 async function refresh(){
   const ticket=++epoch;
   try{
     const data=await request<Index>('factories');
     if(ticket!==epoch)return;
     const id=location.hash.slice(1);
-    const t=data.teams.find(x=>x.id===id||x.improvements?.some(j=>j.id===id)||x.jobs.some(j=>j.id===id))??data.teams[0];
+    const t=data.teams.find(x=>x.id===id||(linked?.id===id&&x.id===linked.team)||x.improvements?.some(j=>j.id===id)||x.jobs.some(j=>j.id===id))??data.teams[0];
     const pinned=expanded&&recording?.team===t?.id?recording?.id:undefined;
-    const current=t?.jobs.find(j=>j.id===id)??t?.improvements?.find(j=>j.id===id)??
+    const historical=linked?.id===id&&linked.team===t?.id?{id,rev:-1,measurements:undefined}:undefined;
+    const current=t?.jobs.find(j=>j.id===id)??t?.improvements?.find(j=>j.id===id)??historical??
       t?.jobs.find(j=>j.id===pinned)??t?.jobs[0];
-    const j=current?(job?.id===current.id&&job.rev===current.rev?job:await request<Job>('factories/'+current.id)):undefined;
+    let j=job;
+    if(!current)j=undefined;
+    else if(!j||j.id!==current.id||(current.rev>=0&&(j.rev!==current.rev||!j.usage||current.measurements!==j.measurements))){
+      const path='factories/'+encodeURIComponent(current.id);
+      const [updated,usage]=await Promise.all([request<Job>(path),request<Report>(path+'/usage').catch(()=>undefined)]);
+      // Job and usage reads may straddle a concurrent worker checkpoint.
+      if(updated.rev===usage?.rev)updated.usage=usage;
+      updated.measurements=current.measurements;
+      j=updated;
+    }
     if(ticket!==epoch)return;
     const overviewChanged=!el('overview').hidden&&JSON.stringify(teams)!==JSON.stringify(data.teams);
     teams=data.teams;
@@ -655,7 +699,7 @@ el('edit').onsubmit=e=>{e.preventDefault();void saveEdit()};
 el('send').onsubmit=e=>{
   e.preventDefault();
   const message=input('message').value;
-  if(!job||['merged','stopped'].includes(job.state))void send('start',{team:team!.id,message});
+  if(!job||['merged','stopped'].includes(job.state))void send('start',{team:team!.id,message,category:select('category').value});
   else void send('message',{job:job.id,rev:job.rev,message});
 };
 for(const name of ['stop','resume'])el(name).onclick=()=>job&&void send(name,{job:job.id,rev:job.rev});
