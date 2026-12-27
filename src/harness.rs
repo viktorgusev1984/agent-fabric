@@ -226,6 +226,31 @@ pub fn report_usage(result: &V, calls: u64) {
 }
 
 pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) -> Result<String> {
+    inference(config, messages, object, timeout, false)
+}
+
+pub fn development_request(config: &V, messages: &V) -> Result<String> {
+    let profiles = std::env::var("FABRIC_DEVELOPMENT_AUTO_EDIT").unwrap_or_default();
+    if development_auto_edit(config, &profiles) {
+        return inference(config, messages, true, Duration::from_secs(120), true);
+    }
+    provider::request(config, messages, true, false)
+}
+
+fn development_auto_edit(config: &V, profiles: &str) -> bool {
+    config["kind"] == "qwen-code"
+        && config["client"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && profiles.split(',').any(|name| name.trim() == id))
+}
+
+fn inference(
+    config: &V,
+    messages: &V,
+    object: bool,
+    timeout: Duration,
+    auto_edit: bool,
+) -> Result<String> {
     let start = std::time::Instant::now();
     let dir = tempfile::tempdir()?;
     outbound::messages(messages)?;
@@ -261,6 +286,11 @@ pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) 
             cmd.args(["--sandbox", s]);
         }
         cmd.arg("--safe-mode");
+        // This preference never enables tools. The coordinator still owns
+        // the index and independently validates every proposed edit.
+        if auto_edit {
+            cmd.args(["--approval-mode", "auto-edit"]);
+        }
         if let Some(auth) = &c.auth_type {
             cmd.args(["--auth-type", auth]);
         } else {
@@ -468,6 +498,19 @@ mod tests {
             .is_err()
         );
         assert!(answer_for(json!([{"type":"system","model":"other"},reply,result])).is_err());
+    }
+    #[test]
+    fn auto_edit_is_scoped_to_named_development_clients() {
+        let client = json!({"kind":"qwen-code","client":"work"});
+        assert!(development_auto_edit(&client, "one, work"));
+        for profiles in ["", "*", "work-extra", "other"] {
+            assert!(!development_auto_edit(&client, profiles));
+        }
+        assert!(!development_auto_edit(
+            &json!({"kind":"codex","client":"work"}),
+            "work"
+        ));
+        assert!(!development_auto_edit(&V::Null, "work"));
     }
     #[test]
     fn reject_tools_and_incomplete_turns() {
