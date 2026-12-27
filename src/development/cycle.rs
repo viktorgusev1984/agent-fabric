@@ -111,6 +111,17 @@ fn rejected_reason(v: &V) -> Result<String> {
         Ok(format!("Не выполнены критерии {numbers}. {reason}"))
     }
 }
+// The latest review rework reason for the rejected tree, ignoring later
+// ordinary messages, system edit diagnostics and anything after an owner
+// or github boundary event.
+fn review_reason(j: &Job) -> Option<&str> {
+    j.history
+        .iter()
+        .rev()
+        .take_while(|event| event["role"] != "owner" && event["role"] != "github")
+        .filter(|event| event["role"] != "system" && event["kind"] == "rework")
+        .find_map(|event| event["text"].as_str()?.strip_prefix("На доработку. "))
+}
 fn develop(
     t: &Team,
     j: &mut Job,
@@ -119,6 +130,13 @@ fn develop(
     request: &V,
     meter: analytics::Meter,
 ) -> Result<()> {
+    let review_feedback: Option<String> = if !j.adaptation.rejected_tree.is_empty() {
+        review_reason(j)
+            .filter(|reason| !j.feedback.contains(*reason))
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let a = &mut j.adaptation;
     if a.completed.is_empty() && a.current > 0 {
         // Sequential jobs saved by an earlier release completed a prefix.
@@ -139,16 +157,7 @@ fn develop(
         let mut context = json!({"files":w.read(files)?,"feedback":j.feedback});
         // A failed edit has its own diagnostic. Do not lose the reason
         // the checked tree was rejected when retrying that edit.
-        if !a.rejected_tree.is_empty()
-            && let Some(reason) = j
-                .history
-                .iter()
-                .rev()
-                .take_while(|event| event["role"] != "owner" && event["role"] != "github")
-                .filter(|event| event["role"] != "system")
-                .find_map(|event| event["text"].as_str()?.strip_prefix("На доработку. "))
-            && !j.feedback.contains(reason)
-        {
+        if let Some(reason) = &review_feedback {
             context["review_feedback"] = json!(reason);
         }
         if !a.rejected_tree.is_empty() || a.setbacks > 0 {
@@ -742,6 +751,42 @@ mod tests {
         assert!(s.contains("№2") && s.contains("№4") && s.contains("missing tests"));
         let all = json!({"verdicts":[true,true],"reason":"all good"});
         assert_eq!(rejected_reason(&all).unwrap(), "all good");
+    }
+    #[test]
+    fn later_ordinary_message_does_not_replace_review_feedback() {
+        let mut job = sample_job();
+        job.history.push(
+            json!({"role":"tester","kind":"rework","text":"На доработку. review note"}),
+        );
+        job.history.push(json!({"role":"developer","text":"На доработку. ordinary note"}));
+        assert_eq!(review_reason(&job), Some("review note"));
+    }
+    #[test]
+    fn system_edit_error_does_not_displace_review_feedback() {
+        let mut job = sample_job();
+        job.history.push(
+            json!({"role":"tester","kind":"rework","text":"На доработку. review note"}),
+        );
+        job.history.push(
+            json!({"role":"system","kind":"rework","text":"На доработку. edit error"}),
+        );
+        assert_eq!(review_reason(&job), Some("review note"));
+    }
+    #[test]
+    fn owner_or_github_event_blocks_review_feedback_restore() {
+        let mut job = sample_job();
+        job.history.push(
+            json!({"role":"tester","kind":"rework","text":"На доработку. review note"}),
+        );
+        job.history.push(json!({"role":"owner","text":"Новая постановка задачи"}));
+        assert_eq!(review_reason(&job), None);
+
+        let mut job = sample_job();
+        job.history.push(
+            json!({"role":"tester","kind":"rework","text":"На доработку. review note"}),
+        );
+        job.history.push(json!({"role":"github","text":"PR обновлён"}));
+        assert_eq!(review_reason(&job), None);
     }
     fn sample_job() -> Job {
         serde_json::from_value(json!({
