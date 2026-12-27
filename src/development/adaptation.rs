@@ -36,7 +36,11 @@ impl Experience {
 #[serde(default)]
 pub(super) struct Adaptation {
     pub(super) parts: Vec<Vec<String>>,
+    // current remains the completed count for existing clients and learning.
     pub(super) current: usize,
+    pub(super) completed: Vec<usize>,
+    pub(super) running: Vec<usize>,
+    pub(super) failed: Vec<usize>,
     pub(super) setbacks: usize,
     pub(super) experience: Experience,
     pub(super) switches: usize,
@@ -45,9 +49,15 @@ pub(super) struct Adaptation {
     pub(super) rejected_tree: String,
 }
 impl Adaptation {
+    pub(super) fn restart(&mut self) {
+        self.current = 0;
+        self.completed.clear();
+        self.running.clear();
+        self.failed.clear();
+    }
     pub(super) fn reset(&mut self) {
         self.parts.clear();
-        self.current = 0;
+        self.restart();
         self.setbacks = 0;
         self.switches = 0;
         self.delegated_after_stall = false;
@@ -82,7 +92,7 @@ impl Adaptation {
             "набор путей групп должен в точности совпадать с выбранными файлами"
         );
         self.parts = groups;
-        self.current = 0;
+        self.restart();
         self.delegated_after_stall = false;
         Ok(())
     }
@@ -104,18 +114,18 @@ impl Adaptation {
             self.delegated_after_stall = self.setbacks >= 2 || self.switches >= 3;
             let chunk = files.len().div_ceil(4);
             self.parts = files.chunks(chunk).map(|c| c.to_vec()).collect();
-            self.current = 0;
+            self.restart();
         }
         split
     }
 
     /// '#' cannot collide with a permanent specialist's identifier.
-    pub(super) fn role(&self) -> String {
+    pub(super) fn role(&self, index: usize) -> String {
         if self.parts.is_empty() {
             return "developer".to_string();
         }
         let base = if self.parts.len() == 1 { 2 } else { 1 };
-        format!("developer#{}", base + self.current)
+        format!("developer#{}", base + index)
     }
 }
 
@@ -279,7 +289,7 @@ mod tests {
         a.reset();
         a.setbacks = 2;
         assert!(a.plan(&paths[..1], false));
-        assert_eq!(a.role(), "developer#2");
+        assert_eq!(a.role(0), "developer#2");
         assert!(a.delegated_after_stall);
         a.reset();
         a.switches = 3;

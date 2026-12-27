@@ -18,21 +18,30 @@
     [aria-current=true] {border-color:var(--blue);background:#eff3ff}
     label {display:grid;gap:6px;min-width:0}
     textarea {border:1px solid #cfd7e5;border-radius:10px;padding:13px;font:inherit;width:100%;resize:vertical;color:inherit}
-    .flow {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:18px;margin-top:18px}
-    .node {position:relative;display:grid;gap:8px;align-content:start;border:1px solid var(--line);border-radius:11px;padding:12px 9px;background:#f8fafc;font-size:13px}
-    .node span {font-weight:650}
-    .node:not(:last-child)::after {content:"→";position:absolute;left:100%;width:18px;text-align:center;top:36%;color:#7486a1}
-    .node.active {background:#eef1ff;color:#2548c9;border-color:var(--blue);box-shadow:0 0 0 3px #3857dc17}
-    .node.passed {background:var(--pale);color:#08634b;border-color:#bbe4d7}
-    .node.hold {background:#fff5da;border-color:#e4ba60}
-    .loop {margin:0 23% 0 24%;border:1px dashed #91a0b7;border-top:0;border-radius:0 0 14px 14px;text-align:center;color:#596b87;padding:10px 4px;font-size:13px}
-    #work {margin:20px 0 0}
-    #work h3 {margin:0 0 10px;font-size:15px}
-    #assignments {list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr));gap:10px}
-    #assignments li {border-radius:10px;padding:12px;border:1px solid var(--line);font-size:13px;min-width:0}
-    #assignments .working {border-color:var(--blue);background:#eff3ff}
-    #assignments small {display:block;margin:4px 0 8px;color:#51658a}
-    #assignments .complete small {color:#08634b}
+    #diagram > .row + p {margin:6px 0 14px}
+    #taskName {font-size:16px;margin:20px 0 8px;white-space:pre-line}
+    #progress {font-size:13px;color:var(--muted)}
+    .task-map {position:relative;display:grid;gap:26px;margin-top:12px;padding:16px 27px 16px 12px;border:1px solid var(--line);border-radius:14px;background:radial-gradient(#dce3f0 .8px,transparent 1px) 0 0/14px 14px,#f8faff}
+    .task-map svg {position:absolute;width:100%;height:100%;pointer-events:none;stroke:#8da1c1;fill:none;stroke-width:1.6}
+    .canvas {overflow-x:auto}
+    .task-map {min-width:max-content}
+    .tier {position:relative;display:flex;justify-content:center;gap:8px;min-width:max-content}
+    .tier button {width:clamp(124px,12vw,165px)}
+    .tier:has(> :only-child) button {width:205px}
+    .tier button {flex:none;max-width:245px;min-width:0;display:grid;align-content:start;justify-items:start;text-align:left;gap:3px;padding:9px 11px;overflow-wrap:anywhere;box-shadow:0 2px 4px #16254a09}
+    .tier small {font-size:12px}
+    .tier .active {border-color:var(--blue);box-shadow:0 0 0 3px #3857dc17}
+    .active small {color:var(--blue)}
+    .tier .passed {border-color:#9dd6c5}
+    .passed small {color:#067354}
+    .tier .hold {background:#fff7e5;border-color:#deb255}
+    .tier em {font-weight:600;font-style:normal;font-size:11px;color:#6641be;background:#f1ebff;border-radius:4px;padding:1px 6px}
+    .tier span {max-width:100%;font-size:12px;color:#526682;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .tier button[aria-pressed=true] {outline:2px solid var(--blue)}
+    #detail {margin-top:8px;background:#eff3ff;border-radius:10px;padding:12px}
+    #detail p,#appointments p {margin-top:5px;white-space:pre-line}
+    #appointments {margin:10px 0}
+    #loop {color:#93510a;font-size:13px;margin-left:auto}
     #experience {padding:12px 0;border-top:1px solid var(--line);font-size:14px;margin-top:18px}
     #experience p {margin:6px 0}
     .badges {display:flex;gap:8px;flex-wrap:wrap}
@@ -53,8 +62,7 @@
     input {border:1px solid #cfd7e5;border-radius:10px;padding:12px;font:inherit;width:100%;color:inherit}
     #briefs p {margin-top:8px}
     details summary {cursor:pointer;color:var(--blue)}
-    @media(max-width:1000px){.flow{grid-template-columns:repeat(3,1fr)}.node:nth-child(3)::after{content:""}.loop{margin:0 10%}}
-    @media(max-width:760px){.layout{grid-template-columns:minmax(0,1fr)}.card{padding:14px}.node{padding:9px 5px;font-size:12px}.wrap{width:93%}.flow{gap:12px}.node:not(:last-child)::after{width:12px}.mast .wrap{gap:12px}}
+    @media(max-width:760px){.layout{grid-template-columns:minmax(0,1fr)}.card{padding:14px}.wrap{width:93%}.mast .wrap{gap:12px}.tier button{padding:7px}.items{max-height:180px;overflow:auto}}
   </style>
 </head>
 <body>
@@ -64,7 +72,7 @@
   <p id="error" role="alert"></p>
   <div class="layout">
     <aside><div class="card"><h2>Фабрики</h2><div class="items" id="teams"></div></div>
-      <div id="jobsCard" class="card"><h2>Задачи</h2><div class="items" id="jobs"></div></div></aside>
+      <div id="jobsCard" class="card"><h2>Задачи</h2><div class="items" id="jobs"></div></div><div class="card" id="backgroundCard" hidden><h2>Улучшения в фоне</h2><div class="items" id="background"></div></div></aside>
     <div class="stack">
       <form class="card" id="create" hidden>
         <h2>Соберите команду по описанию</h2>
@@ -85,17 +93,17 @@
       <section id="diagram" class="card" hidden>
         <div class="row"><h2 class="fill" id="title"></h2><strong id="state" role="status" aria-live="polite"></strong></div>
         <p id="repo"></p><div class="row"><button id="clone" class="primary">Клонировать фабрику</button><button id="editBtn">Редактировать фабрику</button></div>
-        <div id="flow" class="flow" aria-label="Схема фабрики"></div>
-        <div class="loop" id="loop">↶ Возврат на доработку</div>
-        <section id="work" hidden>
-          <h3 id="progress"></h3>
-          <ol id="assignments" aria-label="Назначения разработчиков"></ol>
-        </section>
+        <a class="link" id="sourceJob" hidden></a><h3 id="taskName"></h3>
+        <div class="row"><span id="progress" role="status"></span><span id="loop"></span></div>
+        <div class="canvas"><div id="flow" class="task-map" aria-label="Схема задачи"></div></div>
+        <div id="detail" hidden></div>
+        <details id="appointments"><summary>История назначений</summary><div id="hires"></div></details>
         <div id="experience"></div>
         <details><summary>Обязанности специалистов</summary><div id="briefs"></div></details>
       </section>
       <section class="card stack" id="conversation" hidden>
         <div class="row"><h2 class="fill">Задача</h2><a id="pr" class="link" target="_blank" rel="noopener noreferrer"></a><button id="stop" class="danger">Остановить</button><button id="resume">Продолжить</button></div>
+        <details id="candidate" hidden><summary>Посмотреть проверенные изменения</summary><pre style="overflow:auto;max-height:450px"></pre></details>
         <div id="badges" class="badges"></div>
         <div id="feed" role="log"></div>
         <form id="send">

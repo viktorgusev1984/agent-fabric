@@ -15,19 +15,21 @@ pub fn ask(model: &V, rule: &str, data: &V) -> Result<V> {
     Ok(v)
 }
 impl Job {
+    fn appointment(&mut self, message: &str) {
+        self.log("lead", message);
+        self.history.last_mut().unwrap()["parts"] = json!(self.adaptation.parts);
+    }
     pub(super) fn setback(&mut self) -> bool {
         self.adaptation.setbacks += 1;
+        self.setbacks_total += 1;
         let hired = self.adaptation.parts.is_empty()
             && self.adaptation.setbacks >= 2
             && self.adaptation.plan(&self.files, false);
         if hired {
-            self.log(
-                "lead",
-                &format!(
-                    "После повторных затруднений подключил помощь. Назначений — {}.",
-                    self.adaptation.parts.len()
-                ),
-            );
+            self.appointment(&format!(
+                "После повторных затруднений подключил помощь. Назначений — {}.",
+                self.adaptation.parts.len()
+            ));
         }
         hired
     }
@@ -47,7 +49,7 @@ impl Job {
         if !self.adaptation.parts.is_empty()
             && self.adaptation.current >= self.adaptation.parts.len()
         {
-            self.adaptation.current = 0;
+            self.adaptation.restart();
         }
     }
 }
@@ -80,7 +82,194 @@ fn accepted(v: &V, count: usize) -> Result<bool> {
     );
     Ok(a.iter().all(|x| x == true))
 }
-pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
+fn rejected_reason(v: &V) -> Result<String> {
+    let a = list(&v["verdicts"])?;
+    let reason = text(&v["reason"])?;
+    let failed: Vec<usize> = a
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.as_bool() != Some(true))
+        .map(|(i, _)| i + 1)
+        .collect();
+    if failed.is_empty() {
+        Ok(reason.to_string())
+    } else {
+        let numbers = failed
+            .iter()
+            .map(|i| format!("№{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!("Не выполнены критерии {numbers}. {reason}"))
+    }
+}
+fn develop(t: &Team, j: &mut Job, w: &Workspace, db: &Connection, request: &V) -> Result<()> {
+    let a = &mut j.adaptation;
+    if a.completed.is_empty() && a.current > 0 {
+        // Sequential jobs saved by an earlier release completed a prefix.
+        a.completed.extend(0..a.current);
+    }
+    let split = !a.parts.is_empty();
+    let mut requests = vec![];
+    for i in 0..a.parts.len().max(1) {
+        if a.completed.contains(&i) {
+            continue;
+        }
+        let files = if split { &a.parts[i] } else { &j.files };
+        let role = a.role(i);
+        let mut context = json!({"files":w.read(files)?,"feedback":j.feedback});
+        if !a.rejected_tree.is_empty() || a.setbacks > 0 {
+            let changed = w.git(&["diff", "--cached", "--name-only", &j.base, "--"], "")?;
+            context["unchanged_assigned_files"] = json!(
+                files
+                    .iter()
+                    .filter(|file| !changed.lines().any(|line| line == *file))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let instruction = if split {
+            context["assignment"] = json!({"part":i+1,"your_files":files,"plan":a.parts});
+            "Implement ONLY the assigned part using the provided files. Other developers handle the other parts. Do not request or edit files outside this assignment."
+        } else {
+            "Implement the task now. If needed first request different files with {\"files\":[\"...\"]}."
+        };
+        requests.push((i,
+                format!(
+                    r#"{instruction} Resolve feedback. Return {{"summary":"...","edits":[{{"path":"...","old":"unique exact substring","new":"replacement"}}]}}. Edits applied sequentially. Use short precise literal anchors, no ellipses, old empty only for new empty files. No unrelated changes, do not disable tests. Verify each of your files against the criteria using its current content. Return {{"ready":true}} only when no edit is needed in any assigned file."#
+                ),
+                json!({"specialist":role,"brief":t.roles["developer"],"task":request,"context":context}),
+            ));
+    }
+    if !requests.is_empty() {
+        j.iteration += 1;
+        if split {
+            j.adaptation.running = requests.iter().map(|r| r.0).collect();
+            j.adaptation.failed.clear();
+            j.save(db)?;
+        }
+        // Only model I/O runs concurrently. One coordinator owns the index and
+        // persists accepted trees with compare-and-swap on the job revision.
+        let mut errors = vec![];
+        let mut unavailable = false;
+        std::thread::scope(|scope| -> Result<()> {
+            let (send, recv) = std::sync::mpsc::channel();
+            for (i, instruction, payload) in requests {
+                let sender = send.clone();
+                scope.spawn(move || {
+                    let _ = sender.send((i, ask(&t.model, &instruction, &payload)));
+                });
+            }
+            drop(send);
+            for (i, response) in recv {
+                let role = j.adaptation.role(i);
+                j.adaptation.running.retain(|p| *p != i);
+                unavailable |= response.is_err();
+                let result = response.and_then(|v| -> Result<()> {
+                    if v.get("files").is_some() {
+                        ensure!(!split, "Нельзя менять границы назначенной части");
+                        let paths = unique_paths(&v["files"])?;
+                        w.read(&paths)?;
+                        ensure!(paths != j.files, "Повторный запрос тех же файлов");
+                        j.adaptation.switches += 1;
+                        if j.adaptation.switches >= 3 {
+                            let mut combined = j.files.clone();
+                            for path in paths {
+                                if !combined.contains(&path) {
+                                    combined.push(path);
+                                }
+                            }
+                            ensure!(combined.len() <= 24, "Слишком много запрошенных файлов");
+                            w.read(&combined)?;
+                            j.files = combined;
+                            j.adaptation.plan(&j.files, true);
+                            j.appointment(
+                                "Разделил работу из-за повторных переключений между файлами.",
+                            );
+                        } else {
+                            j.files = paths;
+                            j.log(&role, "Уточнил набор файлов.");
+                        }
+                        return Ok(());
+                    }
+
+                    let files = if split {
+                        &j.adaptation.parts[i]
+                    } else {
+                        &j.files
+                    };
+                    let summary =
+                        if v["ready"] == true && v["edits"].as_array().is_none_or(Vec::is_empty) {
+                            "Часть проверена, правки не нужны."
+                        } else {
+                            let summary = text(&v["summary"])?;
+                            j.tree = w.edit(files, &v["edits"])?;
+                            summary
+                        };
+                    j.adaptation.switches = 0;
+                    j.log(&role, summary);
+                    if split {
+                        j.adaptation.completed.push(i);
+                        j.adaptation.current = j.adaptation.completed.len();
+                    }
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    w.git(&["read-tree", &j.tree], "")?;
+                    if split {
+                        j.adaptation.failed.push(i);
+                    }
+                    errors.push(format!("{role} — {e}"));
+                }
+                if split && !j.adaptation.running.is_empty() {
+                    j.save(db)?;
+                }
+            }
+            Ok(())
+        })?;
+        if !errors.is_empty() {
+            if unavailable {
+                j.feedback = errors.join("\n");
+                bail!("{}", j.feedback)
+            }
+            j.rework("system", &errors.join("\n"));
+            return Ok(());
+        }
+        if !split && j.adaptation.switches > 0 {
+            return Ok(());
+        }
+    }
+    if let Err(e) = w.diff(&j.base) {
+        j.adaptation.restart();
+        return Err(e);
+    }
+
+    if j.tree == j.adaptation.rejected_tree {
+        let changed = w.git(&["diff", "--cached", "--name-only", &j.base, "--"], "")?;
+        let untouched: Vec<_> = j
+            .files
+            .iter()
+            .filter(|file| !changed.lines().any(|line| line == *file))
+            .cloned()
+            .collect();
+        j.feedback = format!(
+            "Команда повторно сдала отклонённую версию без изменений. Пересмотри распределение работы. Изменены файлы {}. Без правок {}. Замечание проверки — {}",
+            changed.lines().collect::<Vec<_>>().join(", "),
+            untouched.join(", "),
+            j.feedback
+        );
+        j.log(
+            "lead",
+            "После возврата изменений нет. Пересматриваю распределение работы.",
+        );
+        j.adaptation.reset();
+        j.stage = Plan;
+        return Ok(());
+    }
+
+    j.stage = Check;
+    Ok(())
+}
+
+pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Result<()> {
     if j.base.is_empty() {
         j.base = w.fetch()?;
         j.tree = j.base.clone();
@@ -99,6 +288,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
         )
     };
     match j.stage {
+        Assess => maintenance::assess(t, j, w)?,
         Plan => {
             let inventory = w.inventory()?;
             let learned: Vec<_> = j
@@ -110,7 +300,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
                 .collect();
             let v = ask_role(
                 "lead",
-                r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide staffing yourself. Each developer sees only their own files and earlier summaries. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
+                r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide staffing yourself. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
                 json!({"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":w.policy.paths,"previous_error":j.feedback}),
             )?;
             if let Some(q) = v["question"].as_str() {
@@ -143,13 +333,10 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
                 None
             };
             if let Some(reason) = reason {
-                j.log(
-                    "lead",
-                    &format!(
-                        "Назначил разработчиков по частям ({reason}). Количество частей — {}.",
-                        j.adaptation.parts.len()
-                    ),
-                );
+                j.appointment(&format!(
+                    "Назначил разработчиков по частям ({reason}). Количество частей — {}.",
+                    j.adaptation.parts.len()
+                ));
             }
             j.feedback.clear();
             j.files = paths;
@@ -160,135 +347,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
             );
             j.stage = Develop;
         }
-        Develop => {
-            j.iteration += 1;
-            let a = &j.adaptation;
-            let split = !a.parts.is_empty();
-            let files = if split {
-                a.parts.get(a.current).context("Нет текущего назначения")?
-            } else {
-                &j.files
-            };
-            let role = a.role();
-            let mut context = json!({"files":w.read(files)?,"feedback":j.feedback});
-            if !a.rejected_tree.is_empty() || a.setbacks > 0 {
-                let changed = w.git(&["diff", "--cached", "--name-only", &j.base, "--"], "")?;
-                context["unchanged_assigned_files"] = json!(
-                    files
-                        .iter()
-                        .filter(|file| !changed.lines().any(|line| line == *file))
-                        .collect::<Vec<_>>()
-                );
-            }
-            let instruction = if split {
-                let summaries: Vec<_> = j
-                    .history
-                    .iter()
-                    .rev()
-                    .filter(|e| {
-                        e["role"]
-                            .as_str()
-                            .is_some_and(|id| id.starts_with("developer#"))
-                    })
-                    .take(a.current)
-                    .map(|e| {
-                        e["text"]
-                            .as_str()
-                            .unwrap_or("")
-                            .chars()
-                            .take(500)
-                            .collect::<String>()
-                    })
-                    .collect();
-                context["assignment"] = json!({"part":a.current+1,"your_files":files,"plan":a.parts,"previous_summaries_newest_first":summaries});
-                "Implement ONLY the assigned part using the provided files. Other developers handle the other parts. Do not request or edit files outside this assignment."
-            } else {
-                "Implement the task now. If needed first request different files with {\"files\":[\"...\"]}."
-            };
-            let v = ask(
-                &t.model,
-                &format!(
-                    r#"{instruction} Resolve feedback. Return {{"summary":"...","edits":[{{"path":"...","old":"unique exact substring","new":"replacement"}}]}}. Edits applied sequentially. Use short precise literal anchors, no ellipses, old empty only for new empty files. No unrelated changes, do not disable tests. Verify each of your files against the criteria using its current content. Return {{"ready":true}} only when no edit is needed in any assigned file."#
-                ),
-                &json!({"specialist":role,"brief":t.roles["developer"],"task":request,"context":context}),
-            )?;
-            if v.get("files").is_some() {
-                ensure!(!split, "Нельзя менять границы назначенной части");
-                let paths = unique_paths(&v["files"])?;
-                w.read(&paths)?;
-                ensure!(paths != j.files, "Повторный запрос тех же файлов");
-                j.adaptation.switches += 1;
-                if j.adaptation.switches >= 3 {
-                    let mut combined = j.files.clone();
-                    for path in paths {
-                        if !combined.contains(&path) {
-                            combined.push(path);
-                        }
-                    }
-                    ensure!(combined.len() <= 24, "Слишком много запрошенных файлов");
-                    w.read(&combined)?;
-                    j.files = combined;
-                    j.adaptation.plan(&j.files, true);
-                    j.log(
-                        "lead",
-                        "Разделил работу из-за повторных переключений между файлами.",
-                    );
-                } else {
-                    j.files = paths;
-                    j.log(&role, "Уточнил набор файлов.");
-                }
-                return Ok(());
-            }
-            let last = !split || a.current + 1 == a.parts.len();
-            let (summary, tree) =
-                if v["ready"] == true && v["edits"].as_array().is_none_or(Vec::is_empty) {
-                    ("Часть проверена, правки не нужны.", j.tree.clone())
-                } else {
-                    let summary = text(&v["summary"])?;
-                    let tree = match w.edit(files, &v["edits"]) {
-                        Ok(tree) => tree,
-                        Err(e) => {
-                            j.rework("system", &e.to_string());
-                            return Ok(());
-                        }
-                    };
-                    (summary, tree)
-                };
-            if last {
-                w.diff(&j.base)?;
-                if tree == j.adaptation.rejected_tree {
-                    let changed = w.git(&["diff", "--cached", "--name-only", &j.base, "--"], "")?;
-                    let untouched: Vec<_> = j
-                        .files
-                        .iter()
-                        .filter(|file| !changed.lines().any(|line| line == *file))
-                        .cloned()
-                        .collect();
-                    j.feedback = format!(
-                        "Команда повторно сдала отклонённую версию без изменений. Пересмотри распределение работы. Изменены файлы {}. Без правок {}. Замечание проверки — {}",
-                        changed.lines().collect::<Vec<_>>().join(", "),
-                        untouched.join(", "),
-                        j.feedback
-                    );
-                    j.log(
-                        "lead",
-                        "После возврата изменений нет. Пересматриваю распределение работы.",
-                    );
-                    j.adaptation.reset();
-                    j.stage = Plan;
-                    return Ok(());
-                }
-            }
-            j.tree = tree;
-            j.adaptation.switches = 0;
-            if split {
-                j.adaptation.current += 1;
-            }
-            j.log(&role, summary);
-            if last {
-                j.stage = Check;
-            }
-        }
+        Develop => develop(t, j, w, db, &request)?,
         Check => {
             let (ok, s) = w.check()?;
             if !ok {
@@ -318,7 +377,7 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
                     json!({"patch":diff,"check_exit":0,"check_output":j.tests}),
                 )?;
                 if !accepted(&v, j.requirements.len())? {
-                    j.rework(role, text(&v["reason"])?);
+                    j.rework(role, &rejected_reason(&v)?);
                     return Ok(());
                 }
                 j.log(role, text(&v["reason"])?);
@@ -334,8 +393,20 @@ pub(super) fn step(t: &Team, j: &mut Job, w: &Workspace) -> Result<()> {
                 args.extend(["-m", "Implement reviewed development task"]);
                 j.head = w.git(&args, "")?.trim().into();
                 j.updated_base = false;
+                if j.improvement.as_ref().is_some_and(|s| !s.auto_merge) {
+                    j.patch = Some(diff);
+                }
                 j.stage = Publish;
             }
+        }
+        Publish if j.improvement.as_ref().is_some_and(|s| !s.auto_merge) => {
+            w.git(&["update-ref", "refs/heads/improvement", &j.head], "")?;
+            j.stage = Done;
+            j.state = "ready".into();
+            j.log(
+                "system",
+                "Проверенный коммит сохранён в локальной ветке improvement.",
+            );
         }
         Publish => w.publish(j)?,
         Merge => w.merge(j)?,
@@ -352,5 +423,13 @@ mod tests {
             assert!(accepted(&json!({"verdicts":values,"reason":"checked"}), 2).is_err());
         }
         assert!(!accepted(&json!({"verdicts":[true,false],"reason":"missing"}), 2).unwrap());
+    }
+    #[test]
+    fn rework_reason_names_failed_criteria() {
+        let v = json!({"verdicts":[true,false,true,false],"reason":"missing tests"});
+        let s = rejected_reason(&v).unwrap();
+        assert!(s.contains("№2") && s.contains("№4") && s.contains("missing tests"));
+        let all = json!({"verdicts":[true,true],"reason":"all good"});
+        assert_eq!(rejected_reason(&all).unwrap(), "all good");
     }
 }

@@ -1,13 +1,13 @@
 type Summary={id:string;state:string;stage:string;title:string;rev:number};
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
-type Job=Summary & {adaptation?:{current:number;parts:string[][];setbacks:number};team:string;iteration:number;history:{role:string;text:string;iteration:number;time:string}[];url:string|null;pr:number;merged:string;files:string[]};
-type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string};jobs:Summary[]};
+type Job=Summary & {improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];adaptation?:{current:number;completed?:number[];running?:number[];failed?:number[];parts:string[][];setbacks:number};team:string;iteration:number;history:{parts?:string[][];role:string;text:string;iteration:number;time:string}[];url:string|null;pr:number;merged:string;files:string[]};
+type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string};jobs:Summary[];improvements?:Summary[]};
 type Index={target:{repository:string;base:string;paths:string[]}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
 const names:Record<string,string>={lead:'Руководитель',tester:'Тестировщик',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
-const labels:Record<string,string>={merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'};
+const labels:Record<string,string>={assess:'Оценка улучшения',ready:'Локальный коммит',skipped:'Изменений не требуется',merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'};
 const label=(j:Summary)=>labels[j.state]??labels[j.stage];
 let job:Job|undefined,team:Team|undefined,creating=false,busy=false,epoch=0;
 function node(tag:string,text:string,cls=''){
@@ -28,20 +28,22 @@ function item(id:string,title:string,note:string,current:boolean){
 function staffing(t:Team,j?:Job){
   const a=j?.adaptation;
   const parts=a?.parts??[];
-  const done=a?.current??0;
-  el('work').hidden=!parts.length;
-  el('progress').textContent='Готово частей '+done+' из '+parts.length+' · Затруднений '+(a?.setbacks??0);
-  el('assignments').replaceChildren(...parts.map((files,i)=>{
-    const current=i===done;
-    const complete=i<done;
-    const active=current&&j?.state==='running';
-    const status=complete?'✓ Готово':j?.state==='stopped'?'Остановлено':active?'В работе':current?'Пауза':'Ожидает';
-    const li=node('li','',complete?'complete':active?'working':'');
-    const number=i+(parts.length===1?2:1);
-    li.append(node('strong','Разработчик '+number),node('small',status+(number>1?' · приглашён':'')));
-    for(const file of files)li.append(node('div',file));
-    return li;
-  }));
+  const history=j?.history??[];
+  const events=history.filter(e=>e.parts||e.role==='lead'&&/Назначил разработчиков|подключил помощь|Разделил работу/.test(e.text));
+  const hired=parts.length===1?1:Math.max(0,parts.length-1);
+  const returns=history.filter(e=>e.role!=='owner'&&e.text.startsWith('На доработку.')).length;
+  const source=el('sourceJob') as HTMLAnchorElement;
+  source.hidden=!j?.improvement;
+  if(j?.improvement){
+    source.href='#'+j.improvement.source;
+    source.textContent='← Исходная задача';
+  }
+  el('taskName').textContent=j?.improvement?'В фоне · '+j.messages[0]:history.find(e=>e.role==='owner')?.text??'Состав фабрики';
+  el('progress').textContent='Приглашено сейчас — '+hired+(parts.length?' · Готово частей '+a!.current+' из '+parts.length:'');
+  el('loop').textContent='↶ Возвратов на доработку — '+returns;
+  el('appointments').hidden=!events.length;
+  el('hires').replaceChildren(...events.map(e=>node('p',new Date(e.time).toLocaleString('ru')+' · '+e.text+
+    (e.parts??[]).map((files,i)=>'\nРазработчик '+(e.parts!.length===1?2:i+1)+' — '+files.join(', ')).join(''))));
   const e=t.experience;
   const box=el('experience');
   box.replaceChildren(node('strong','Фоновый анализ команды'));
@@ -58,30 +60,113 @@ function staffing(t:Team,j?:Job){
     box.append(details);
   }
 }
+let selected='';
+const svgNS='http://www.w3.org/2000/svg';
+function connect(){
+  const flow=el('flow'),svg=flow.querySelector('svg');
+  if(!svg||!flow.offsetWidth)return;
+  svg.replaceChildren();
+  const bounds=svg.getBoundingClientRect();
+  const rows=[...flow.querySelectorAll('.tier')].map(row=>[...row.children].map(c=>{
+    const b=c.getBoundingClientRect();
+    return {x:b.left+b.width/2-bounds.left,y:b.top-bounds.top,end:b.bottom-bounds.top,right:b.right-bounds.left};
+  }));
+  function line(d:string,loop=false){
+    const path=document.createElementNS(svgNS,'path');
+    path.setAttribute('d',d);
+    if(loop){path.setAttribute('stroke','#bf7625');path.setAttribute('stroke-dasharray','5 3')}
+    svg!.append(path);
+  }
+  for(let i=1;i<rows.length;i++){
+    const upper=rows[i-1],lower=rows[i];
+    const y=(upper[0].end+lower[0].y)/2;
+    const xs=upper.concat(lower).map(p=>p.x);
+    line('M'+Math.min(...xs)+' '+y+' H'+Math.max(...xs));
+    for(const p of upper)line('M'+p.x+' '+p.end+' V'+y);
+    for(const p of lower)line('M'+p.x+' '+y+' V'+p.y+' m-4 -5 l4 5 4 -5');
+  }
+  // Route feedback to the assignment junction, not to an arbitrary developer.
+  const x=bounds.width-12;
+  const junction=(rows[0][0].end+rows[1][0].y)/2;
+  for(const row of rows.slice(2,5)){
+    const reviewer=row.at(-1)!;
+    line('M'+reviewer.right+' '+(reviewer.y+16)+' H'+x,true);
+  }
+  line('M'+x+' '+(rows[4][0].y+16)+' V'+junction+' H'+rows[0][0].x+' m5 -4 l-5 4 5 4',true);
+}
+new ResizeObserver(connect).observe(el('flow'));
+function renderGraph(t:Team,j?:Job){
+  if(job?.id!==j?.id||team?.id!==t.id)selected='';
+  const flow=el('flow'),detail=el('detail');
+  const svg=document.createElementNS(svgNS,'svg');
+  svg.setAttribute('aria-hidden','true');
+  flow.replaceChildren(svg);
+  detail.hidden=true;
+  const stages=['plan','develop','check','test','critic','publish'];
+  const active=j?j.stage==='assess'?0:j.stage==='merge'?5:['merged','ready'].includes(j.state)?6:stages.indexOf(j.stage):-1;
+  const parts=j?.adaptation?.parts??[],a=j?.adaptation;
+  const tier=(...cards:HTMLElement[])=>{
+    const row=node('div','','tier');
+    row.append(...cards);flow.append(row);
+  };
+  function card(i:number,key:string,title:string,files:string[]=[],part?:number){
+    let state=i<active?'passed':i===active?(j?.state==='running'?'active':'hold'):'';
+    let status='';
+    if(j?.state==='skipped'&&i===0){state='passed';status='✓ Оценка завершена'}
+    if(part!==undefined&&i===active){
+      if(a?.completed?.includes(part)||(!a?.completed?.length&&part<(a?.current??0)))state='passed';
+      else if(j?.state==='running'&&a?.failed?.includes(part)){state='hold';status='Повторная попытка'}
+      else if(j?.state==='running'&&!a?.running?.includes(part))state='';
+    }
+    const button=document.createElement('button');
+    button.className=state;
+    button.setAttribute('aria-pressed',String(selected===key));
+    button.append(node('strong',title),node('small',status||(state==='passed'?'✓ Готово':state==='hold'?label(j!):state==='active'?'● В работе':'Ожидает')));
+    if(key.startsWith('developer#')&&key!=='developer#1')button.append(node('em','Приглашён'));
+    for(const file of files.slice(0,2))button.append(node('span',file));
+    if(files.length>2)button.append(node('small','Ещё '+(files.length-2)));
+    if(selected===key){
+      const last=j?.history.filter(e=>e.role===key).at(-1);
+      const brief=t.roles[key.split('#')[0]];
+      detail.replaceChildren(node('strong',title));
+      const appointment=part===undefined?undefined:j?.history.filter(e=>e.parts).at(-1);
+      const reason=appointment&&new Date(appointment.time).toLocaleTimeString('ru')+' · '+appointment.text;
+      for(const text of [brief,reason,files.join('\n'),last&&new Date(last.time).toLocaleTimeString('ru')+' · '+last.text])if(text)detail.append(node('p',text));
+      detail.hidden=false;
+    }
+    button.onclick=()=>{selected=selected===key?'':key;renderGraph(t,j);flow.querySelectorAll('button')[index]?.focus({preventScroll:true})};
+    const index=count++;
+    return button;
+  }
+  let count=0;
+  tier(card(0,'lead','Руководитель'));
+  tier(...(parts.length?parts.map((files,i)=>{
+    const n=parts.length===1?2:i+1;
+    return card(1,'developer#'+n,'Разработчик '+n,files,i);
+  }):[card(1,'developer','Разработчик',j?.files)]));
+  tier(card(2,'system','Общие проверки'));
+  tier(card(3,'tester','Тестировщик'));
+  tier(...Object.keys(t.roles).filter(k=>!['lead','developer','tester'].includes(k)).map(k=>card(4,k,names[k]??k)));
+  tier(card(5,'github',j?.improvement&&!j.improvement.auto_merge?'Локальный коммит':j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR и слияние'));
+  connect();
+}
 function diagram(t:Team,j?:Job){
   staffing(t,j);
   el('title').textContent=t.title;
   el('repo').textContent=[t.repository,t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
   el('state').textContent=j?label(j):'Готова к работе';
-  const stages=['plan','develop','check','test','critic','publish'];
-  const active=j?j.stage==='merge'?5:j.state==='merged'?6:stages.indexOf(j.stage):-1;
-  el('flow').replaceChildren(...['План','Разработка','Проверки','Тесты','Критика','GitHub'].map((name,i)=>{
-    const state=i<active?'passed':i===active?(j?.state==='running'?'active':'hold'):'';
-    const box=node('div','','node '+state);
-    box.append(node('small',state==='passed'?'✓ Пройдено':state==='hold'?label(j!):state==='active'?'В работе':'0'+(i+1)),node('span',name));
-    return box;
-  }));
-  const returns=j?.history.filter(e=>e.text.startsWith('На доработку.')).length??0;
-  el('loop').textContent='↶ Возврат на доработку · '+returns;
+  renderGraph(t,j);
   el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
 }
 function conversation(t:Team,j?:Job){
-  const newJob=!j||['merged','stopped'].includes(j.state);
+  const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
+  el('candidate').hidden=!j?.patch;
+  el('candidate').querySelector('pre')!.textContent=j?.patch??'';
   input('message').placeholder=newJob?'Опишите требования для новой задачи…':'Уточните требования к текущей задаче…';
   el('stop').hidden=newJob;el('resume').hidden=j?.state!=='paused';
   const link=el('pr') as HTMLAnchorElement;link.hidden=!j?.url;
   if(j?.url){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
-  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,...j.files,j.merged?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]));
+  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,...j.files,(j.merged||j.head)?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]));
   const feed=el('feed');
   const end=feed.scrollHeight-feed.clientHeight-feed.scrollTop<35||job?.id!==j?.id;
   feed.replaceChildren(...(j?.history??[]).map(e=>{
@@ -90,7 +175,7 @@ function conversation(t:Team,j?:Job){
     return article;
   }));
   if(end)feed.scrollTop=feed.scrollHeight;
-  el('send').hidden=Boolean(!newJob&&['publish','merge'].includes(j!.stage)||newJob&&t.jobs.some(x=>!['merged','stopped'].includes(x.state)));
+  el('send').hidden=Boolean(j?.improvement||!newJob&&['publish','merge'].includes(j!.stage)||newJob&&t.jobs.some(x=>!['merged','stopped'].includes(x.state)));
   el('submit').textContent=newJob?'Поставить задачу':'Уточнить';
   el('consent').textContent=newJob?'Передать требования и нужные файлы модели, открыть PR и автоматически слить в '+t.repository+' · '+t.base:'Команда пересмотрит критерии с учётом сообщения.';
 }
@@ -171,8 +256,8 @@ async function refresh(){
     const data=await request<Index>('factories');
     if(ticket!==epoch)return;
     const id=location.hash.slice(1);
-    const t=data.teams.find(x=>x.id===id||x.jobs.some(j=>j.id===id))??data.teams[0];
-    const current=t?.jobs.find(j=>j.id===id)??t?.jobs[0];
+    const t=data.teams.find(x=>x.id===id||x.improvements?.some(j=>j.id===id)||x.jobs.some(j=>j.id===id))??data.teams[0];
+    const current=t?.jobs.find(j=>j.id===id)??t?.improvements?.find(j=>j.id===id)??t?.jobs[0];
     const j=current?(job?.id===current.id&&job.rev===current.rev?job:await request<Job>('factories/'+current.id)):undefined;
     if(ticket!==epoch)return;
     const setup=creating||!t;
@@ -180,6 +265,8 @@ async function refresh(){
     el('teams').replaceChildren(...data.teams.map(x=>item(x.id,x.title,x.jobs.length?label(x.jobs[0]):x.repository,!setup&&x.id===t.id)));
     if(!data.teams.length)el('teams').textContent='Пока нет фабрик';
     el('jobsCard').hidden=el('diagram').hidden=el('conversation').hidden=setup;
+    el('backgroundCard').hidden=setup||!t?.improvements?.length;
+    el('background').replaceChildren(...(t?.improvements??[]).map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
     el('create').hidden=!setup;
     el('target').textContent=data.target?[data.target.repository,data.target.base,data.target.paths.join(', ')].join(' · '):'Серверу требуется FABRIC_DEVELOPMENT_FILE с настройками проекта.';
     (el('build') as HTMLButtonElement).disabled=!data.target||busy;
