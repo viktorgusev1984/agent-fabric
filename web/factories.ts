@@ -1,7 +1,7 @@
 import {atFrame,column,phase,handoffRows,graph,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
 import type {Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
-type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
+type Team={projects?:{id:string;repository:string;base:string}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
 type Index={target:{repository:string;base:string;paths:string[]}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
@@ -331,7 +331,7 @@ function paint(animate:boolean|Frame=false){
   btn('editDesign').disabled=t.jobs.some(x=>!['merged','stopped'].includes(x.state));
   el('player').hidden=!replay;
   el('title').textContent=t.title;
-  el('repo').textContent=[t.repository,t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
+  el('repo').textContent=[j?.target?.repository??t.repository,j?.target?.base??t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
   el('state').textContent=frame?.kind==='rework'?'На доработку':j?label(j):'Состав команды';
   el('jobRef').hidden=!j;
   el('jobRef').textContent=j?'#'+j.id.slice(0,6):'';
@@ -507,9 +507,29 @@ function conversation(t:Team,j?:Job){
     return article;
   }));
   if(end)feed.scrollTop=feed.scrollHeight;
-  el('send').hidden=Boolean(j?.improvement||!newJob&&['publish','merge'].includes(j!.stage)||newJob&&t.jobs.some(x=>!['merged','stopped'].includes(x.state)));
-  el('submit').textContent=newJob?'Поставить задачу':'Уточнить';
-  el('consent').textContent=newJob?'Передать требования и нужные файлы модели, открыть PR и автоматически слить в '+t.repository+' · '+t.base:'Команда пересмотрит критерии с учётом сообщения.';
+  const open=t.jobs.filter(x=>!['merged','stopped'].includes(x.state));
+  const projects=t.projects?.filter(p=>!open.some(x=>x.project===p.id));
+  const picker=select('destination');
+  const scope=JSON.stringify([t.id,j?.id,newJob]);
+  const previous=picker.dataset.scope===scope?picker.value:'';
+  picker.dataset.scope=scope;
+  el('projectField').hidden=!projects?.length;
+  picker.replaceChildren(...(projects??[]).map(p=>new Option(p.id+' · '+p.repository+' · '+p.base,p.id)));
+  picker.required=Boolean(newJob&&projects?.length);
+  if(projects?.length&&(!newJob||projects.length>1))picker.prepend(new Option(newJob?'Выберите проект':'Уточнить текущую задачу','',true,true));
+  if(projects?.some(p=>p.id===previous))picker.value=previous;
+  picker.disabled=!projects?.length;
+  el('send').hidden=Boolean(j?.improvement||!newJob&&['publish','merge'].includes(j!.stage)&&!projects?.length||newJob&&(projects?!projects.length:open.length>0));
+  const choose=()=>{
+    const target=projects?.find(p=>p.id===picker.value);
+    const start=newJob||!!target;
+    el('submit').textContent=start?'Поставить задачу':'Уточнить';
+    btn('submit').disabled=picker.required&&!target||!start&&['publish','merge'].includes(j!.stage);
+    el('consent').textContent=start?'Передать требования и нужные файлы модели, открыть PR и автоматически слить в '+(target??t).repository+' · '+(target??t).base:'Команда пересмотрит критерии с учётом сообщения.';
+  };
+  picker.onchange=choose;
+  choose();
+
 }
 const BASE=['lead','developer','tester','critic'];
 let editing=false;
@@ -611,10 +631,10 @@ async function refresh(){
     (el('build') as HTMLButtonElement).disabled=!data.target||busy;
     if(!setup){
       if(team?.id!==t.id||job?.id!==j?.id)input('message').value='';
-      el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
+      el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,(x.project?x.project+' · ':'')+label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
       const changed=job?.id!==j?.id||team?.id!==t.id;
-      const update=job!==j||changed||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
+      const update=job!==j||changed||JSON.stringify(team?.projects)!==JSON.stringify(t.projects)||JSON.stringify(team?.jobs)!==JSON.stringify(t.jobs)||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
       const experience=JSON.stringify(team?.experience)!==JSON.stringify(t.experience);
       const last=job?.timeline?.at(-1)?.seq;
       if(update){compact(t,j);conversation(t,j)}
@@ -655,7 +675,8 @@ el('edit').onsubmit=e=>{e.preventDefault();void saveEdit()};
 el('send').onsubmit=e=>{
   e.preventDefault();
   const message=input('message').value;
-  if(!job||['merged','stopped'].includes(job.state))void send('start',{team:team!.id,message});
+  const project=select('destination').value||undefined;
+  if(project||!job||['merged','stopped'].includes(job.state))void send('start',{team:team!.id,message,project});
   else void send('message',{job:job.id,rev:job.rev,message});
 };
 for(const name of ['stop','resume'])el(name).onclick=()=>job&&void send(name,{job:job.id,rev:job.rev});

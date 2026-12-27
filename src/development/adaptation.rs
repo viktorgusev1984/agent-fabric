@@ -159,17 +159,41 @@ fn refresh(f: &Factory, seen: &mut Option<i64>) -> Result<()> {
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for team in teams {
-        // Close the read cursor before analysis or filesystem access.
-        let docs = db
-            .prepare(
-                "SELECT doc FROM dev_jobs WHERE team=? AND state='merged'
-                      ORDER BY rowid DESC LIMIT 20",
-            )?
-            .query_map([&team], |row| row.get::<_, Vec<u8>>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let experience = evaluate(&docs);
-        if Experience::load(f, &team) != experience {
-            experience.save(f, &team)?;
+        // Retain the newest twenty outcomes independently for each pinned
+        // assignment. Equal repository paths do not imply shared experience.
+        #[derive(Deserialize)]
+        struct Assignment {
+            #[serde(default)]
+            project: Option<String>,
+            #[serde(default)]
+            policy: String,
+        }
+        let mut recent: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+        {
+            let mut query = db.prepare(
+                "SELECT doc FROM dev_jobs WHERE team=? AND state='merged' ORDER BY rowid DESC",
+            )?;
+            for row in query.query_map([&team], |row| row.get::<_, Vec<u8>>(0))? {
+                let doc = row?;
+                let Ok(assignment) = serde_json::from_slice::<Assignment>(&doc) else {
+                    continue;
+                };
+                if assignment.project.is_some() && assignment.policy.is_empty() {
+                    continue;
+                }
+                let scope =
+                    projects::scope(&team, assignment.project.as_deref(), &assignment.policy);
+                let docs = recent.entry(scope).or_default();
+                if docs.len() < 20 {
+                    docs.push(doc);
+                }
+            }
+        }
+        for (scope, docs) in recent {
+            let experience = evaluate(&docs);
+            if Experience::load(f, &scope) != experience {
+                experience.save(f, &scope)?;
+            }
         }
     }
     *seen = Some(count);
@@ -276,6 +300,41 @@ mod tests {
         refresh(&f, &mut seen)?;
         assert!(Experience::load(&f, "a").learned.is_empty());
         assert_eq!(next.parts.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn merged_experience_is_partitioned_even_for_identical_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let f = Factory::open(dir.path().into())?;
+        let db = f.db()?;
+        db.execute("INSERT INTO dev_teams VALUES(?,?)", params!["team", b"{}"])?;
+        let merged = json!({
+            "project":"first", "policy":"first-binding", "files":["a","b"],
+            "adaptation":{"parts":[["a"],["b"]],"current":2,"delegated_after_stall":true}
+        });
+        db.execute(
+            "INSERT INTO dev_jobs(id,team,rev,state,doc) VALUES('first','team',1,'merged',?)",
+            params![serde_json::to_vec(&merged)?],
+        )?;
+        for n in 0..21 {
+            let other = json!({
+                "project":"second", "policy":"second-binding", "files":["a","b"]
+            });
+            db.execute(
+                "INSERT INTO dev_jobs(id,team,rev,state,doc) VALUES(?,'team',1,'merged',?)",
+                params![format!("other{n}"), serde_json::to_vec(&other)?],
+            )?;
+        }
+        refresh(&f, &mut None)?;
+        let first = projects::scope("team", Some("first"), "first-binding");
+        let second = projects::scope("team", Some("second"), "second-binding");
+        let reassigned = projects::scope("team", Some("first"), "new-binding");
+        assert_eq!(Experience::load(&f, &first).learned, ["a", "b"]);
+        assert!(Experience::load(&f, &second).learned.is_empty());
+        assert_eq!(Experience::load(&f, &second).reviewed, 20);
+        assert_eq!(Experience::load(&f, &reassigned), Experience::default());
+        assert_eq!(Experience::load(&f, "team"), Experience::default());
         Ok(())
     }
 

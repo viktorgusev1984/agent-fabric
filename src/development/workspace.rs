@@ -84,11 +84,14 @@ impl<'a> Workspace<'a> {
         Ok(s)
     }
     pub fn fetch(&self) -> Result<String> {
+        self.fetch_depth(1)
+    }
+    pub(super) fn fetch_depth(&self, depth: usize) -> Result<String> {
         self.git(
             &[
                 "fetch",
                 "--no-tags",
-                "--depth=1",
+                &format!("--depth={depth}"),
                 &self.remote(),
                 &self.policy.base,
             ],

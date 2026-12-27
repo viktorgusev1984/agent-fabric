@@ -5,6 +5,7 @@ mod adaptation;
 mod cycle;
 mod delivery;
 mod maintenance;
+mod projects;
 mod timeline;
 mod workspace;
 
@@ -13,7 +14,7 @@ pub(super) static CHANGES: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
 use workspace::Workspace;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
     repository: String,
@@ -25,21 +26,39 @@ struct Policy {
     #[serde(default)]
     exclude: Vec<String>,
 }
+impl Policy {
+    // Older single-project files use exclude for arbitrary content markers,
+    // including absolute prefixes. Keep all markers for safe() and the binding.
+    // Only relative paths can participate in index path comparisons.
+    fn path_rules(&self) -> Self {
+        let mut rules = self.clone();
+        rules
+            .exclude
+            .retain(|s| workspace::valid(s.trim_end_matches('/')));
+        rules
+    }
+}
 fn policy() -> Result<Policy> {
     let file = std::env::var_os("FABRIC_DEVELOPMENT_FILE")
         .context("Настройте FABRIC_DEVELOPMENT_FILE для работы с GitHub")?;
     let p: Policy = serde_json::from_value(parse(&read_limited(fs::File::open(file)?, 65536)?)?)?;
+    validate_policy(&p.path_rules())?;
+    Ok(p)
+}
+fn validate_policy(p: &Policy) -> Result<()> {
     ensure!(
         re!(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]+$").is_match(&p.repository)
             && re!(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$").is_match(&p.base)
             && !p.paths.is_empty()
-            && p.paths
-                .iter()
-                .all(|s| workspace::valid(s.trim_end_matches('/')))
+            && p.paths.iter().chain(&p.exclude).all(|s| {
+                let path = s.strip_suffix('/').unwrap_or(s);
+                path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                    && workspace::valid(path)
+            })
             && p.check.first().is_some_and(|s| Path::new(s).is_absolute()),
         "Проверьте репозиторий, ветку, пути и проверку"
     );
-    Ok(p)
+    Ok(())
 }
 fn binding(p: &Policy) -> Result<String> {
     Ok(hash(&serde_json::to_value(p)?))
@@ -79,6 +98,10 @@ struct Job {
     id: String,
     #[serde(default)]
     policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resources: Option<Policy>,
     #[serde(default)]
     updated_base: bool,
     #[serde(default)]
@@ -112,17 +135,30 @@ struct Job {
 }
 impl Job {
     fn new(f: &Factory, t: &Team, p: &Policy, message: String) -> Result<Self> {
+        Self::pinned(f, t, p, None, message)
+    }
+    fn pinned(
+        f: &Factory,
+        t: &Team,
+        p: &Policy,
+        project: Option<String>,
+        message: String,
+    ) -> Result<Self> {
+        let digest = projects::digest(&t.id, project.as_deref(), p)?;
+        let scope = projects::scope(&t.id, project.as_deref(), &digest);
         Ok(Self {
             improvement: None,
             patch: None,
             setbacks_total: 0,
             id: uuid::Uuid::new_v4().simple().to_string(),
             adaptation: adaptation::Adaptation {
-                experience: adaptation::Experience::load(f, &t.id),
+                experience: adaptation::Experience::load(f, &scope),
                 ..Default::default()
             },
             team: t.id.clone(),
-            policy: binding(p)?,
+            policy: digest,
+            project,
+            resources: Some(p.clone()),
             updated_base: false,
             rev: 0,
             state: "running".into(),
@@ -159,13 +195,21 @@ impl Job {
             "after",
             "retries",
             "policy",
+            "resources",
             "updated_base",
         ] {
             v.as_object_mut().unwrap().remove(k);
         }
+        let repository = self
+            .resources
+            .as_ref()
+            .map_or(t.repository.as_str(), |p| p.repository.as_str());
+        if let Some(p) = &self.resources {
+            v["target"] = projects::public_target(p);
+        }
         v["url"] = self
             .pr
-            .map(|n| format!("https://github.com/{}/pull/{n}", t.repository))
+            .map(|n| format!("https://github.com/{repository}/pull/{n}"))
             .into();
         v
     }
@@ -211,10 +255,21 @@ impl Job {
                 return Err(conflict("Улучшение уже обновлено"));
             }
         } else if self.rev == 1 {
+            // Проверка доступности, миграция и вставка выполняются атомарно
+            // как через command, так и при прямом сохранении задачи.
+            let tx = if db.is_autocommit() {
+                Some(engine::transaction(db)?)
+            } else {
+                None
+            };
+            projects::ensure_available(db, &self.team, self.project.as_deref())?;
             db.execute(
                 "INSERT INTO dev_jobs(id,team,rev,state,doc) VALUES(?,?,?,?,?)",
                 params![self.id, self.team, self.rev, self.state, doc],
             )?;
+            if let Some(tx) = tx {
+                tx.commit()?;
+            }
         } else if db.execute(
             "UPDATE dev_jobs SET rev=?,state=?,doc=? WHERE id=? AND rev=?",
             params![self.rev, self.state, doc, self.id, self.rev - 1],
@@ -359,6 +414,7 @@ fn update(f: &Factory, b: &V) -> Result<V> {
     Ok(result)
 }
 pub fn list_all(f: &Factory) -> Result<V> {
+    let registry = projects::registry()?;
     let db = f.db()?;
     let mut teams = vec![];
     for id in db
@@ -372,7 +428,7 @@ pub fn list_all(f: &Factory) -> Result<V> {
             .query_map([&t.id], |r| r.get::<_, String>(0))?
         {
             let j = job(&db, &id?)?;
-            jobs.push(json!({"id":j.id,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
+            jobs.push(json!({"id":j.id,"project":j.project,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
         }
         let mut improvements = vec![];
         for id in db
@@ -386,12 +442,19 @@ pub fn list_all(f: &Factory) -> Result<V> {
         v["improvements"] = improvements.into();
         v.as_object_mut().unwrap().remove("prompt");
         v["jobs"] = jobs.into();
-        v["experience"] = json!(adaptation::Experience::load(f, &t.id));
+        if let Some(registry) = &registry {
+            v["projects"] = registry.catalog(&t.id);
+            v["experience"] = json!(adaptation::Experience::default());
+        } else {
+            v["experience"] = json!(adaptation::Experience::load(f, &t.id));
+        }
         teams.push(v);
     }
-    let target = policy()
-        .ok()
-        .map(|p| json!({"repository":p.repository,"base":p.base,"paths":p.paths}));
+    let target = if registry.is_none() {
+        policy().ok().map(|p| projects::public_target(&p))
+    } else {
+        None
+    };
     Ok(json!({"target":target,"teams":teams}))
 }
 pub fn status(f: &Factory, id: &str) -> Result<V> {
@@ -407,20 +470,10 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
     let tx = engine::transaction(&db)?;
     let mut j = if action == "start" {
         let t = team(&tx, text(&b["team"])?)?;
-        let p = policy()?;
-        ensure!(
-            t.repository == p.repository && t.base == p.base,
-            "Настройки изменились. Создайте новую фабрику"
-        );
-        if tx
-            .prepare("SELECT 1 FROM dev_jobs WHERE team=? AND state NOT IN ('merged','stopped')")?
-            .exists([&t.id])?
-        {
-            return Err(conflict(
-                "У фабрики есть открытая задача. Дополните её или остановите",
-            ));
-        }
-        Job::new(f, &t, &p, message(b)?)?
+        let registry = projects::registry()?;
+        let choice = b.get("project").map(text).transpose()?;
+        let (project, p) = projects::select(&t, registry.as_ref(), choice, policy)?;
+        Job::pinned(f, &t, &p, project, message(b)?)?
     } else {
         let mut j = job(&tx, text(&b["job"])?)?;
         if b["rev"] != j.rev
@@ -532,21 +585,29 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
     }
     let t = team(&db, &j.team)?;
     let result = (|| -> Result<()> {
-        let mut p = policy()?;
+        let p = projects::resolve(&t, &j)?;
         ensure!(
-            binding(&p)? == j.policy
-                && harness::select(t.model["client"].as_str().or(Some("http")))? == t.model,
+            harness::select(t.model["client"].as_str().or(Some("http")))? == t.model,
             "Изменилась конфигурация фабрики"
         );
         if let Some(signal) = &j.improvement {
-            signal.restrict(&t, &mut p)?;
             if j.stage == Stage::Develop && j.iteration >= signal.limit {
                 j.state = "paused".into();
                 j.log("system", "Лимит фоновых попыток исчерпан.");
                 return Ok(());
             }
         }
-        let w = Workspace::open(f, &p, &j.id)?;
+        let _destination = if matches!(j.stage, Stage::Publish | Stage::Merge) {
+            Some(projects::destination_lock(f, &p)?)
+        } else {
+            None
+        };
+        // The registry may have changed while waiting for another publisher.
+        if _destination.is_some() {
+            projects::revalidate(&t, &j, &p)?;
+        }
+        let workspace_id = projects::workspace_id(&j);
+        let w = Workspace::open(f, &p, &workspace_id)?;
         let stage = j.stage;
         let result = cycle::step(&t, &mut j, &w, &db);
         if let Err(e) = &result {
@@ -589,7 +650,10 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
     }
     if job(&db, &j.id)?.rev == j.rev {
         j.save(&db)?;
-        if !background && let Err(e) = maintenance::schedule(f, &db, &t, &j) {
+        if !background
+            && j.project.is_none()
+            && let Err(e) = maintenance::schedule(f, &db, &t, &j)
+        {
             eprintln!("Фоновое улучшение — {e}");
         }
     }
@@ -617,7 +681,7 @@ pub fn tools() -> V {
     for (name, description, required, optional) in [
         (
             "list",
-            "List development factories, configured repository and recent jobs.",
+            "List development factories, their read-only project catalogs, configured repository and recent jobs.",
             "",
             "",
         ),
@@ -641,9 +705,9 @@ pub fn tools() -> V {
         ),
         (
             "start",
-            "Start autonomous implementation of explicit owner requirements including GitHub PR and merge. Use the existing factory's team ID. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
+            "Start autonomous implementation of explicit owner requirements including GitHub PR and merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
-            "",
+            "project",
         ),
         (
             "status",
@@ -705,6 +769,38 @@ pub fn dispatch(f: &Factory, action: &str, b: &V) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_rejects_invalid_exclusions() {
+        let mut p = Policy {
+            repository: "owner/repo".into(),
+            base: "main".into(),
+            paths: vec!["src/".into()],
+            check: vec!["/bin/true".into()],
+            git_auth: false,
+            exclude: vec!["src/private/".into(), "src/local.rs".into()],
+        };
+        assert!(validate_policy(&p).is_ok());
+        for rule in [
+            "",
+            "/",
+            ".",
+            "./",
+            "/src/private",
+            "../private",
+            "src/../private",
+            "src/./private",
+            "src/.",
+            "src/./",
+            "src//private",
+            "src/private//",
+        ] {
+            p.exclude = vec![rule.into()];
+            assert!(validate_policy(&p).is_err(), "{rule:?}");
+        }
+        p.exclude.clear();
+        assert!(validate_policy(&p).is_ok());
+    }
 
     #[test]
     fn clone_keeps_roles_and_independence() {
@@ -797,6 +893,93 @@ mod tests {
             ("tester".into(), "проверяет".into()),
             ("critic".into(), "критикует".into()),
         ])
+    }
+    #[test]
+    fn active_job_index_is_migrated_per_project() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let f = Factory::open(dir.path().into())?;
+        let (db, t) = seed_team();
+        let p = Policy {
+            repository: t.repository.clone(),
+            base: t.base.clone(),
+            paths: vec!["src/".into()],
+            check: vec!["/bin/true".into()],
+            git_auth: false,
+            exclude: vec![],
+        };
+        let legacy_index = "CREATE UNIQUE INDEX IF NOT EXISTS one_active_job
+            ON dev_jobs(team) WHERE state NOT IN ('merged','stopped')";
+        db.execute_batch(legacy_index)?;
+        let unrelated_index =
+            "CREATE UNIQUE INDEX one_archived_job ON dev_jobs(team) WHERE state='archived'";
+        db.execute_batch(unrelated_index)?;
+        // Старая запись должна существовать до первого вызова миграции.
+        let mut legacy = Job::new(&f, &t, &p, "Обычная задача".into())?;
+        legacy.rev = 1;
+        let mut legacy_doc = serde_json::to_value(&legacy)?;
+        for key in ["project", "resources", "updated_base"] {
+            legacy_doc.as_object_mut().unwrap().remove(key);
+        }
+        db.execute(
+            "INSERT INTO dev_jobs(id,team,rev,state,doc) VALUES(?,?,?,?,?)",
+            params![
+                legacy.id,
+                legacy.team,
+                legacy.rev,
+                legacy.state,
+                serde_json::to_vec(&legacy_doc)?
+            ],
+        )?;
+        let mut first = Job::pinned(&f, &t, &p, Some("first".into()), "Первая".into())?;
+        let mut second = Job::pinned(&f, &t, &p, Some("second".into()), "Вторая".into())?;
+        let tx = engine::transaction(&db)?;
+        first
+            .save(&tx)
+            .context("Миграция индекса при запуске первого проекта")?;
+        tx.commit()?;
+        second
+            .save(&db)
+            .context("Запуск второго независимого проекта")?;
+        db.execute_batch(legacy_index)?;
+        first.state = "paused".into();
+        first.save(&db)?;
+        let mut duplicate = Job::pinned(&f, &t, &p, Some("first".into()), "Повтор".into())?;
+        assert!(duplicate.save(&db).is_err());
+        assert_eq!(duplicate.rev, 0);
+        let mut another_legacy = Job::new(&f, &t, &p, "Повтор без проекта".into())?;
+        assert!(another_legacy.save(&db).is_err());
+        assert_eq!(another_legacy.rev, 0);
+        legacy.state = "stopped".into();
+        legacy.save(&db)?;
+        another_legacy
+            .save(&db)
+            .context("Повторный запуск без проекта после остановки")?;
+        first.state = "stopped".into();
+        first.save(&db)?;
+        duplicate
+            .save(&db)
+            .context("Повторный запуск освобождённого проекта")?;
+        let active: i64 = db.query_row(
+            "SELECT count(*) FROM dev_jobs WHERE team=? AND state='running'",
+            [&t.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(active, 3);
+        let saved: Vec<u8> =
+            db.query_row("SELECT doc FROM dev_jobs WHERE id=?", [&second.id], |row| {
+                row.get(0)
+            })?;
+        let restored: Job = serde_json::from_slice(&saved)?;
+        assert_eq!(restored.project.as_deref(), Some("second"));
+        let unrelated_sql: String = db.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='one_archived_job'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(unrelated_sql, unrelated_index);
+        assert_eq!(restored.rev, 1);
+        assert_eq!(restored.state, "running");
+        Ok(())
     }
     #[test]
     fn update_team_in_place() {

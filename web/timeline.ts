@@ -11,8 +11,9 @@ export type Frame = Batch & {
   seq:number;time:string;from:string|null;stage:string;state:string;iteration:number;
   kind:string;history_len:number;parts:number;pr:number|null;workers:Workers;
 };
-export type Summary = {id:string;state:string;stage:string;title:string;rev:number};
+export type Summary = {id:string;project?:string;state:string;stage:string;title:string;rev:number};
 export type Job = Summary & {
+  target?:{repository:string;base:string};
   improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];
   adaptation?:Batch & {current:number;parts:string[][];setbacks:number};
   team:string;iteration:number;history:Log[];url:string|null;pr:number|null;merged:string;

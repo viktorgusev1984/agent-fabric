@@ -1,0 +1,937 @@
+use super::*;
+
+fn factory_team() -> Team {
+    Team {
+        id: "team".into(),
+        repository: "owner/base".into(),
+        base: "main".into(),
+        model: json!({}),
+        prompt: String::new(),
+        source: V::Null,
+        title: "Фабрика".into(),
+        roles: BTreeMap::new(),
+    }
+}
+
+fn assignment(repository: &str) -> Policy {
+    Policy {
+        repository: repository.into(),
+        base: "main".into(),
+        paths: vec!["src/".into(), "Cargo.toml".into()],
+        check: vec!["/usr/bin/true".into()],
+        git_auth: false,
+        exclude: vec!["src/private/".into()],
+    }
+}
+
+fn registry_with(first: &Policy, second: &Policy) -> Registry {
+    Registry::parse_document(&json!({"teams":{"team":{"first":first,"second":second}}}).to_string())
+        .unwrap()
+}
+
+fn no_legacy() -> Result<Policy> {
+    bail!("Резервное назначение недоступно")
+}
+
+#[test]
+fn selection_is_explicit_and_catalog_is_read_only() -> Result<()> {
+    let t = factory_team();
+    let p = assignment("owner/first");
+    let mut other = assignment("owner/second");
+    other.git_auth = true;
+    other.check.push("internal-option".into());
+    let mut registry = registry_with(&p, &other);
+    assert!(select(&t, Some(&registry), None, no_legacy).is_err());
+    for id in ["", "unknown", " first", "owner/first", "FIRST"] {
+        assert!(select(&t, Some(&registry), Some(id), no_legacy).is_err());
+    }
+    let (id, chosen) = select(&t, Some(&registry), Some("second"), no_legacy)?;
+    assert_eq!(id.as_deref(), Some("second"));
+    assert!(chosen == other);
+    let catalog = registry.catalog(&t.id);
+    assert_eq!(catalog.as_array().unwrap().len(), 2);
+    assert_eq!(catalog[0]["id"], "first");
+    assert_eq!(catalog[1]["repository"], "owner/second");
+    assert!(catalog[1].get("check").is_none());
+    assert!(catalog[1].get("git_auth").is_none());
+    assert!(catalog[1].get("exclude").is_none());
+    assert!(!catalog.to_string().contains("internal-option"));
+    assert_eq!(registry.catalog("another-team"), json!([]));
+    registry.teams.get_mut("team").unwrap().remove("second");
+    assert_eq!(
+        select(&t, Some(&registry), None, no_legacy)?.0.as_deref(),
+        Some("first")
+    );
+    registry.teams.clear();
+    assert!(select(&t, Some(&registry), None, || Ok(p.clone())).is_err());
+    assert!(select(&t, None, Some("first"), || Ok(p.clone())).is_err());
+    Ok(())
+}
+
+#[test]
+fn start_schema_accepts_only_an_identifier_not_routing_fields() -> Result<()> {
+    let specs = tools();
+    let start = list(&specs)?
+        .iter()
+        .find(|s| s["name"] == "factory_start")
+        .unwrap();
+    let schema = &start["inputSchema"];
+    let mut request = json!({"team":"team","message":"Задача","project":"first"});
+    server::validate(&request, schema)?;
+    for key in [
+        "repository",
+        "base",
+        "paths",
+        "check",
+        "git_auth",
+        "resources",
+    ] {
+        request[key] = json!("other");
+        assert!(server::validate(&request, schema).is_err());
+        request.as_object_mut().unwrap().remove(key);
+    }
+    request["project"] = json!({"id":"first"});
+    assert!(server::validate(&request, schema).is_err());
+    request.as_object_mut().unwrap().remove("project");
+    server::validate(&request, schema)?;
+    Ok(())
+}
+
+#[test]
+fn restored_job_requires_the_exact_live_assignment() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let t = factory_team();
+    let p = assignment("owner/first");
+    let registry = registry_with(&p, &p);
+    let mut j = Job::pinned(
+        &f,
+        &t,
+        &p,
+        Some("first".into()),
+        "Используй другой репозиторий и все пути".into(),
+    )?;
+    j.pr = Some(42);
+    let raw = serde_json::to_vec(&j)?;
+    let restored: Job = serde_json::from_slice(&raw)?;
+    assert_eq!(restored.project.as_deref(), Some("first"));
+    assert!(restored.resources.as_ref() == Some(&p));
+    assert!(authorize(&t, &restored, Some(&registry), no_legacy)? == p);
+    assert!(authorize(&t, &restored, None, || Ok(p.clone())).is_err());
+    let view = restored.view(&t);
+    assert_eq!(view["url"], "https://github.com/owner/first/pull/42");
+    assert_eq!(view["target"]["base"], "main");
+    assert!(view.get("resources").is_none());
+    assert!(view.get("policy").is_none());
+    for field in ["project", "resources", "policy"] {
+        let mut value: V = serde_json::from_slice(&raw)?;
+        value.as_object_mut().unwrap().remove(field);
+        let damaged: Job = serde_json::from_value(value)?;
+        assert!(authorize(&t, &damaged, Some(&registry), no_legacy).is_err());
+    }
+    let mut replaced: Job = serde_json::from_slice(&raw)?;
+    replaced.project = Some("second".into());
+    assert!(authorize(&t, &replaced, Some(&registry), no_legacy).is_err());
+    let mut revoked = registry_with(&p, &p);
+    revoked.teams.get_mut("team").unwrap().remove("first");
+    assert!(authorize(&t, &restored, Some(&revoked), no_legacy).is_err());
+    for field in [
+        "repository",
+        "base",
+        "paths",
+        "check",
+        "exclude",
+        "git_auth",
+    ] {
+        let mut changed = p.clone();
+        match field {
+            "repository" => changed.repository = "owner/other".into(),
+            "base" => changed.base = "release".into(),
+            "paths" => changed.paths.push("other/".into()),
+            "check" => changed.check.push("different".into()),
+            "exclude" => changed.exclude.clear(),
+            _ => changed.git_auth = true,
+        }
+        let current = registry_with(&changed, &p);
+        assert!(
+            authorize(&t, &restored, Some(&current), no_legacy).is_err(),
+            "{field}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_jobs_keep_the_original_policy_contract() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let t = factory_team();
+    let mut p = assignment("owner/base");
+    p.exclude.push("/private/example/".into());
+    let (project, selected) = select(&t, None, None, || Ok(p.clone()))?;
+    assert!(project.is_none() && selected == p);
+    let j = Job::new(&f, &t, &p, "Задача".into())?;
+    let mut old = serde_json::to_value(&j)?;
+    old.as_object_mut().unwrap().remove("resources");
+    let old: Job = serde_json::from_value(old)?;
+    assert_eq!(old.policy, binding(&p)?);
+    assert_eq!(workspace_id(&old), old.id);
+    assert!(authorize(&t, &old, None, || Ok(p.clone()))? == p);
+    let registered = registry_with(&p.path_rules(), &p.path_rules());
+    assert!(authorize(&t, &old, Some(&registered), no_legacy).is_err());
+    Ok(())
+}
+
+#[test]
+fn identical_destinations_do_not_combine_permissions_or_workspaces() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let t = factory_team();
+    let p = assignment("owner/shared");
+    let first = Job::pinned(&f, &t, &p, Some("first".into()), "Первая".into())?;
+    let mut second = Job::pinned(&f, &t, &p, Some("second".into()), "Вторая".into())?;
+    // Force the same job suffix to verify the project namespace independently.
+    second.id.clone_from(&first.id);
+    assert_ne!(first.policy, second.policy);
+    assert_ne!(workspace_id(&first), workspace_id(&second));
+    let first_workspace = Workspace::open(&f, &p, &workspace_id(&first))?;
+    let second_workspace = Workspace::open(&f, &p, &workspace_id(&second))?;
+    first_workspace.git(&["read-tree", "--empty"], "")?;
+    second_workspace.git(&["read-tree", "--empty"], "")?;
+    let first_tree = add_test_file(&first_workspace, "src/shared.rs", "fn first() {}\n")?;
+    assert!(second_workspace.git(&["ls-files"], "")?.trim().is_empty());
+    let second_tree = add_test_file(&second_workspace, "src/shared.rs", "fn second() {}\n")?;
+    assert_ne!(first_tree, second_tree);
+    assert_eq!(first_workspace.git(&["write-tree"], "")?.trim(), first_tree);
+    assert_eq!(
+        second_workspace.git(&["write-tree"], "")?.trim(),
+        second_tree
+    );
+    assert_ne!(
+        scope(&t.id, first.project.as_deref(), &first.policy),
+        scope(&t.id, second.project.as_deref(), &second.policy)
+    );
+    let mut restricted = p.clone();
+    restricted.paths = vec!["other/".into()];
+    let registry = registry_with(&p, &restricted);
+    assert!(authorize(&t, &first, Some(&registry), no_legacy)? == p);
+    assert!(authorize(&t, &second, Some(&registry), no_legacy).is_err());
+    assert!(check_paths(&p, ["other/file.rs"]).is_err());
+    assert!(check_paths(&restricted, ["src/file.rs"]).is_err());
+    assert_eq!(destination(&p), destination(&restricted));
+    let different = assignment("owner/different");
+    assert_ne!(destination(&p), destination(&different));
+    assert_ne!(
+        digest(&t.id, Some("first"), &p)?,
+        digest(&t.id, Some("first"), &different)?
+    );
+    Ok(())
+}
+
+#[test]
+fn paths_and_repository_urls_cannot_escape_the_assignment() -> Result<()> {
+    let p = assignment("owner/repo");
+    check_paths(&p, ["src/main.rs", "Cargo.toml"])?;
+    for path in [
+        "src2/main.rs",
+        "src/../other.rs",
+        "/src/main.rs",
+        "src/private/key.rs",
+        "Cargo.toml/other",
+        "other.rs",
+    ] {
+        assert!(check_paths(&p, [path]).is_err(), "{path}");
+    }
+    for repository in [
+        "https://example.invalid/owner/repo",
+        "owner/repo?redirect=other",
+        "owner/../repo",
+        "owner/repo.git",
+        "owner@host/repo",
+    ] {
+        let value = json!({"teams":{"team":{"first":assignment(repository)}}});
+        assert!(Registry::parse_document(&value.to_string()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_exclusions_are_rejected_before_assignment() -> Result<()> {
+    let mut p = assignment("owner/shared");
+    validate_policy(&p)?;
+    for rule in [
+        "",
+        "/",
+        "../private/",
+        "src/../private/",
+        "/src/private/",
+        "src//private/",
+        "src/private//",
+    ] {
+        p.exclude = vec!["src/private/".into(), rule.into()];
+        assert!(validate_policy(&p).is_err(), "{rule:?}");
+        let doc = json!({"teams":{"team":{"first":p}}});
+        assert!(
+            Registry::parse_document(&doc.to_string()).is_err(),
+            "{rule:?}"
+        );
+    }
+    Ok(())
+}
+
+fn configure_test_git(w: &Workspace) -> Result<()> {
+    w.git(&["config", "--local", "user.name", "Test"], "")?;
+    w.git(
+        &["config", "--local", "user.email", "test@example.invalid"],
+        "",
+    )?;
+    Ok(())
+}
+
+fn test_commit(w: &Workspace, tree: &str, parent: Option<&str>) -> Result<String> {
+    let mut args = vec!["commit-tree", tree];
+    if let Some(parent) = parent {
+        args.extend(["-p", parent]);
+    }
+    args.extend(["-m", "Проверка публикации"]);
+    Ok(w.git(&args, "")?.trim().to_owned())
+}
+
+fn empty_base(w: &Workspace) -> Result<String> {
+    w.git(&["read-tree", "--empty"], "")?;
+    let tree = w.git(&["write-tree"], "")?;
+    test_commit(w, tree.trim(), None)
+}
+
+fn add_test_file(w: &Workspace, path: &str, content: &str) -> Result<String> {
+    w.edit(
+        &[path.to_owned()],
+        &json!([{"path":path,"old":"","new":content}]),
+    )
+}
+
+#[test]
+fn delivery_rejects_a_different_commit_tree_even_for_an_allowed_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let t = factory_team();
+    let p = assignment("owner/shared");
+    let mut j = Job::pinned(&f, &t, &p, Some("first".into()), "Проверка".into())?;
+    let w = Workspace::open(&f, &p, &workspace_id(&j))?;
+    configure_test_git(&w)?;
+    j.base = empty_base(&w)?;
+    j.files = vec!["src/main.rs".into()];
+    j.tree = add_test_file(&w, &j.files[0], "fn checked() {}\n")?;
+    let checked = test_commit(&w, &j.tree, Some(&j.base))?;
+    w.git(&["read-tree", &j.base], "")?;
+    let replaced_tree = add_test_file(&w, &j.files[0], "fn unchecked() {}\n")?;
+    let replaced = test_commit(&w, &replaced_tree, Some(&j.base))?;
+    assert_ne!(j.tree, replaced_tree);
+    for stage in [Stage::Publish, Stage::Merge] {
+        j.stage = stage;
+        j.head.clone_from(&checked);
+        w.git(&["read-tree", &j.tree], "")?;
+        check_tree(&j, &w)?;
+        j.head.clone_from(&replaced);
+        // Индекс по-прежнему содержит только проверенные разрешённые изменения.
+        w.git(&["read-tree", &j.tree], "")?;
+        assert!(check_tree(&j, &w).is_err(), "{stage:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn competing_publications_lock_real_destination_and_recheck_base() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let p = assignment("Owner/Shared");
+    let mut competing = assignment("owner/shared");
+    competing.paths = vec!["different/".into()];
+    let guard = destination_lock(&f, &p)?;
+    let contender = fs::OpenOptions::new().append(true).open(
+        f.root
+            .join(format!("dev-destination-{}.lock", destination(&competing))),
+    )?;
+    assert!(contender.try_lock().is_err());
+    competing.base = "release".into();
+    assert_ne!(destination(&p), destination(&competing));
+    let other_branch = destination_lock(&f, &competing)?;
+    drop(other_branch);
+    drop(guard);
+    contender.lock()?;
+    expected_base("before", "before")?;
+    assert!(expected_base("before", "after").is_err());
+    assert!(expected_base("", "").is_err());
+    Ok(())
+}
+
+// Имитируем только транспорт HTTPS, не меняя URL в конфигурации Git.
+// Помощник обслуживает исключительно чтение назначенного репозитория.
+fn build_test_transport(dir: &std::path::Path) -> Result<()> {
+    let source = dir.join("transport.rs");
+    fs::write(
+        &source,
+        r#"use std::io::{self, BufRead, Write};
+use std::process::Command;
+
+fn main() {
+    let url = std::env::args().nth(2).unwrap();
+    assert!(matches!(url.as_str(),
+        "https://github.com/owner/base.git" | "https://github.com/owner/base"));
+    let mut input = io::stdin().lock().lines();
+    assert_eq!(input.next().unwrap().unwrap(), "capabilities");
+    println!("connect\n");
+    io::stdout().flush().unwrap();
+    let Some(command) = input.next() else { return };
+    let command = command.unwrap();
+    if command.is_empty() { return; }
+    assert_eq!(command, "connect git-upload-pack");
+    drop(input);
+    println!();
+    io::stdout().flush().unwrap();
+    let status = Command::new("git")
+        .arg("upload-pack")
+        .arg(std::env::var_os("PROJECT_TEST_ORIGIN").unwrap())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .status().unwrap();
+    assert!(status.success());
+}
+"#,
+    )?;
+    let status = std::process::Command::new("rustc")
+        .arg("--edition=2021")
+        .arg(&source)
+        .arg("-o")
+        .arg(dir.join("git-remote-https"))
+        .status()?;
+    ensure!(
+        status.success(),
+        "Не удалось собрать локальный транспорт Git"
+    );
+    Ok(())
+}
+
+// Отдельный процесс изолирует доверенную конфигурацию от параллельных тестов.
+#[test]
+fn publication_recovers_from_moved_base_and_keeps_jobs_independent() -> Result<()> {
+    if let Ok(mode) = std::env::var("PROJECT_TEST_PUBLICATION_MODE") {
+        return run_local_publications(&mode);
+    }
+    let transport = tempfile::tempdir()?;
+    build_test_transport(transport.path())?;
+    for mode in ["registry", "legacy", "rewrite"] {
+        let dir = tempfile::tempdir()?;
+        let p = assignment("owner/base");
+        let (key, document) = if mode == "legacy" {
+            ("FABRIC_DEVELOPMENT_FILE", json!(p))
+        } else {
+            (
+                "FABRIC_PROJECTS_FILE",
+                json!({"teams":{"team":{"first":p,"second":p}}}),
+            )
+        };
+        let config = dir.path().join("policy.json");
+        fs::write(&config, serde_json::to_vec(&document)?)?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .arg("publication_recovers_from_moved_base_and_keeps_jobs_independent")
+            .arg("--nocapture")
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_EXEC_PATH", transport.path())
+            .env("PROJECT_TEST_ORIGIN", dir.path().join("destination.git"))
+            .env("GIT_ALLOW_PROTOCOL", "file:https")
+            .env("https_proxy", "http://127.0.0.1:1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("PROJECT_TEST_PUBLICATION_MODE", mode)
+            .env(key, &config)
+            .output()?;
+        assert!(
+            output.status.success() && dir.path().join("completed").is_file(),
+            "{mode}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+fn local_delivery_check(t: &Team, j: &mut Job, w: &Workspace, db: &Connection) -> Result<()> {
+    assert_eq!(j.stage, Stage::Check);
+    let checked_tree = j.tree.clone();
+    cycle::step(t, j, w, db).context("Проверка патча и проекта перед публикацией")?;
+    assert_eq!(j.stage, Stage::Test);
+    assert_eq!(j.workers["check"][0]["status"], "passed");
+    assert_eq!(j.workers["check"][1]["status"], "passed");
+    // Не вызываем модель. При отсутствии дополнительных ревьюеров штатный
+    // этап Critic создаёт коммит из проверенного дерева и его родителей.
+    assert!(t.roles.is_empty());
+    j.stage = Stage::Critic;
+    cycle::step(t, j, w, db).context("Создание коммита из проверенного дерева")?;
+    assert_eq!(j.stage, Stage::Publish);
+    assert!(!j.updated_base);
+    assert_eq!(j.tree, checked_tree);
+    assert_eq!(
+        w.git(&["show", "-s", "--format=%T", &j.head, "--"], "")?
+            .trim(),
+        checked_tree
+    );
+    check_tree(j, w)?;
+    j.save(db)?;
+    Ok(())
+}
+
+fn init_test_remote(remote: &std::path::Path) -> Result<()> {
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--bare", "--quiet"])
+            .arg(remote)
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
+fn run_local_publications(mode: &str) -> Result<()> {
+    let legacy = mode == "legacy";
+    let root = std::env::current_dir()?;
+    let remote = root.join("destination.git");
+    init_test_remote(&remote)?;
+    let remote = remote.to_str().context("Нужен путь UTF-8")?;
+    let f = Factory::open(root.join("factory"))?;
+    let db = f.db()?;
+    let t = factory_team();
+    let p = assignment("owner/base");
+    db.execute(
+        "INSERT INTO dev_teams VALUES(?,?)",
+        params![t.id, serde_json::to_vec(&t)?],
+    )?;
+    let projects = if legacy {
+        vec![None]
+    } else {
+        vec![Some("first"), Some("second")]
+    };
+    let mut jobs = Vec::new();
+    // Сначала запускаем все задачи одной команды через штатный интерфейс.
+    // Ограничение активных задач должно учитывать проект уже при записи в БД.
+    for project in projects {
+        let mut request = json!({"team":t.id,"message":"Изменение"});
+        if let Some(id) = project {
+            request["project"] = json!(id);
+        }
+        ensure_available(&db, &t.id, project)?;
+        let started = dispatch(&f, "start", &request).with_context(|| {
+            format!("Не удалось запустить доступный проект {project:?} одной команды")
+        })?;
+        let j = job(&db, text(&started["id"])?)?;
+        assert_eq!(j.team, t.id);
+        assert_eq!(j.project.as_deref(), project);
+        assert!(resolve(&t, &j)? == p);
+        assert!(ensure_available(&db, &t.id, project).is_err());
+        assert!(dispatch(&f, "start", &request).is_err());
+        jobs.push(j);
+    }
+    let mut initial = String::new();
+    for (index, j) in jobs.iter_mut().enumerate() {
+        let w = Workspace::open(&f, &p, &workspace_id(j))?;
+        configure_test_git(&w)?;
+        w.git(&["config", "--local", "protocol.allow", "never"], "")?;
+        w.git(&["config", "--local", "protocol.file.allow", "always"], "")?;
+        w.git(&["config", "--local", "protocol.https.allow", "always"], "")?;
+        if index == 0 {
+            initial = empty_base(&w)?;
+            w.git(&["push", remote, &format!("{initial}:refs/heads/main")], "")?;
+        }
+        j.base = w.fetch()?;
+        assert_eq!(j.base, initial);
+        w.git(&["read-tree", &j.base], "")?;
+        j.files = vec![format!("src/change{index}.rs")];
+        // В штатном цикле до первой проверки уже выполнены Plan и Develop.
+        j.requirements = vec![format!("Добавить функцию change в {}", j.files[0])];
+        j.iteration = 1;
+        j.tree = add_test_file(&w, &j.files[0], "fn change() {}\n")?;
+        j.stage = Stage::Check;
+        local_delivery_check(&t, j, &w, &db)?;
+        j.tests = "Результат проверки прежней базы".into();
+        if legacy {
+            // Сохранённая задача прежней версии исчерпала попытки публикации.
+            j.resources = None;
+            j.state = "paused".into();
+            j.retries = 3;
+            j.after = i64::MAX;
+        }
+        j.save(&db)?;
+    }
+    // Все задачи проверены на одной базе. Внешний коммит делает её устаревшей.
+    // Внешний автор не должен менять индекс или объекты проверенных задач.
+    let external_id = uuid::Uuid::new_v4().simple().to_string();
+    let external = Workspace::open(&f, &p, &external_id)?;
+    configure_test_git(&external)?;
+    assert_eq!(external.fetch_depth(64)?, initial);
+    external.git(&["read-tree", &initial], "")?;
+    let external_tree = add_test_file(&external, "src/external.rs", "fn external() {}\n")?;
+    let mut current = test_commit(&external, &external_tree, Some(&initial))?;
+    if mode == "rewrite" {
+        // Чужой репозиторий продолжает исходную историю, а назначенный
+        // содержит то же дерево с совершенно новым корневым коммитом.
+        let foreign = root.join("foreign.git");
+        init_test_remote(&foreign)?;
+        let foreign = foreign.to_str().context("Нужен путь UTF-8")?;
+        external.git(
+            &["push", foreign, &format!("{current}:refs/heads/main")],
+            "",
+        )?;
+        let rewritten = test_commit(&external, &external_tree, None)?;
+        assert_ne!(rewritten, initial);
+        assert_ne!(rewritten, current);
+        external.git(
+            &["push", remote, &format!("+{rewritten}:refs/heads/main")],
+            "",
+        )?;
+
+        let pending = &jobs[1];
+        let w = Workspace::open(&f, &p, &workspace_id(pending))?;
+        let mut j = job(&db, &pending.id)?;
+        assert_eq!(j.stage, Stage::Publish);
+        let key = format!("url.{foreign}.insteadOf");
+        let urls = [
+            "https://github.com/owner/base.git",
+            "https://github.com/owner/base",
+        ];
+        for url in urls {
+            w.git(&["config", "--local", "--add", &key, url], "")?;
+        }
+        for url in urls {
+            assert_eq!(w.git(&["ls-remote", "--get-url", url], "")?.trim(), foreign);
+        }
+        let missing = format!("{current} missing");
+        let foreign_object = || -> Result<String> {
+            Ok(
+                w.git(&["cat-file", "--batch-check"], &format!("{current}\n"))?
+                    .trim()
+                    .to_owned(),
+            )
+        };
+        assert_eq!(foreign_object()?, missing);
+        {
+            let _guard = destination_lock(&f, &p)?;
+            assert!(cycle::step(&t, &mut j, &w, &db).is_err());
+        }
+        // Отказ после fetch недостаточен: чужой объект не должен быть получен.
+        assert_eq!(foreign_object()?, missing);
+        assert_eq!(j.stage, Stage::Publish);
+        assert_eq!(j.base, initial);
+        assert_eq!(j.head, pending.head);
+        assert!(j.pr.is_none() && j.merged.is_empty());
+        assert_eq!(job(&db, &j.id)?.rev, pending.rev);
+        w.git(&["config", "--local", "--unset-all", &key], "")?;
+
+        // Через тот же штатный этап Publish получаем переписанную базу.
+        let mut j = job(&db, &pending.id)?;
+        {
+            let _guard = destination_lock(&f, &p)?;
+            revalidate(&t, &j, &p)?;
+            cycle::step(&t, &mut j, &w, &db)?;
+        }
+        assert_eq!(j.base, rewritten);
+        assert!(matches!(
+            j.stage,
+            Stage::Plan | Stage::Develop | Stage::Check
+        ));
+        assert!(j.head.is_empty() || j.head == rewritten);
+        assert!(!j.updated_base);
+        assert!(j.tests.is_empty() && j.workers.is_empty());
+        assert!(j.pr.is_none() && j.merged.is_empty());
+        assert_eq!(foreign_object()?, missing);
+        j.save(&db)?;
+        let mut j = job(&db, &pending.id)?;
+        assert_eq!(j.base, rewritten);
+        assert!(j.head.is_empty() || j.head == rewritten);
+        assert!(!j.updated_base);
+        if j.stage != Stage::Check {
+            // Если история потребовала новой реализации, воспроизводим только
+            // работу модели. Проверку и создание коммита выполняет cycle::step.
+            j.files.clone_from(&pending.files);
+            j.requirements.clone_from(&pending.requirements);
+            w.git(&["read-tree", &j.base], "")?;
+            j.tree = add_test_file(&w, &j.files[0], "fn change() {}\n")?;
+            j.stage = Stage::Check;
+        }
+        local_delivery_check(&t, &mut j, &w, &db)?;
+        assert_eq!(
+            w.git(&["show", "-s", "--format=%P", &j.head, "--"], "")?
+                .trim(),
+            rewritten,
+            "Вытесненная история не должна возвращаться через старого родителя"
+        );
+        assert_eq!(
+            w.git(&["diff", "--name-only", &rewritten, &j.head, "--"], "")?
+                .trim(),
+            pending.files[0]
+        );
+        assert_eq!(
+            w.git(&["ls-remote", "--refs", remote], "")?.trim(),
+            format!("{rewritten}\trefs/heads/main")
+        );
+        let untouched = job(&db, &jobs[0].id)?;
+        assert_eq!(untouched.rev, jobs[0].rev);
+        assert_eq!(untouched.head, jobs[0].head);
+        assert_eq!(untouched.stage, Stage::Publish);
+        fs::write(root.join("completed"), b"ok")?;
+        return Ok(());
+    }
+    external.git(&["push", remote, &format!("{current}:refs/heads/main")], "")?;
+    let mut delivered = Vec::new();
+    for (index, pending) in jobs.iter().enumerate() {
+        if legacy {
+            let paused = job(&db, &pending.id)?;
+            assert_eq!(paused.state, "paused");
+            assert_eq!(paused.stage, Stage::Publish);
+            assert_eq!(paused.retries, 3);
+            dispatch(&f, "resume", &json!({"job":paused.id,"rev":paused.rev}))?;
+        }
+        let mut j = job(&db, &pending.id)?;
+        assert_eq!(j.stage, Stage::Publish);
+        assert_eq!(j.retries, 0);
+        assert_eq!(j.after, 0);
+        assert!(!j.tests.is_empty());
+        assert!(!j.workers.is_empty());
+        assert_eq!(j.state, "running");
+        assert_eq!(j.base, initial);
+        assert_eq!(j.head, pending.head);
+        assert!(j.pr.is_none() && j.merged.is_empty());
+        let w = Workspace::open(&f, &p, &workspace_id(&j))?;
+        assert_eq!(
+            w.git(&["show", "-s", "--format=%P", &j.head, "--"], "")?
+                .trim(),
+            initial,
+            "Проверенный кандидат должен продолжать исходную базу"
+        );
+        // Проверяем историю в полном репозитории назначения, не подменяя
+        // штатную загрузку базы в рабочем каталоге исполнителя.
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-C",
+                    remote,
+                    "merge-base",
+                    "--is-ancestor",
+                    &initial,
+                    &current
+                ])
+                .status()?
+                .success(),
+            "Независимая публикация должна продолжать исходную историю"
+        );
+        {
+            let _guard = destination_lock(&f, &p)?;
+            revalidate(&t, &j, &p)?;
+            // Смена базы не должна маскировать подмену публикуемого коммита.
+            let mut damaged = job(&db, &pending.id)?;
+            damaged.head.clone_from(&damaged.base);
+            assert!(cycle::step(&t, &mut damaged, &w, &db).is_err());
+            assert_eq!(damaged.stage, Stage::Publish);
+            assert_eq!(damaged.base, initial);
+            assert!(damaged.pr.is_none() && damaged.merged.is_empty());
+            assert_eq!(job(&db, &pending.id)?.rev, j.rev);
+            cycle::step(&t, &mut j, &w, &db)?;
+        }
+        assert_eq!(j.base, current);
+        assert_eq!(j.state, "running");
+        assert_eq!(
+            j.stage,
+            Stage::Check,
+            "Независимое изменение базы требует повторной проверки перенесённого патча без перепланирования; режим={mode}, задача={index}, неполная история={}, исходная база доступна как предок={}",
+            w.git(&["rev-parse", "--is-shallow-repository"], "")?.trim(),
+            w.git(&["merge-base", "--is-ancestor", &initial, &current], "")
+                .is_ok()
+        );
+        assert!(j.tests.is_empty() && j.workers.is_empty());
+        assert!(j.updated_base);
+        assert_eq!(j.head, pending.head);
+        assert_ne!(j.tree, pending.tree);
+        assert!(j.pr.is_none() && j.merged.is_empty());
+        assert_eq!(j.retries, 0);
+        assert_eq!(
+            w.git(&["ls-remote", "--refs", remote], "")?.trim(),
+            format!("{current}\trefs/heads/main")
+        );
+        j.save(&db)?;
+        let mut j = job(&db, &pending.id)?;
+        assert_eq!(j.base, current);
+        assert_eq!(j.project, pending.project);
+        assert_eq!(j.policy, pending.policy);
+        assert!(resolve(&t, &j)? == p);
+        assert_eq!(j.stage, Stage::Check);
+        assert!(j.updated_base);
+        assert!(j.tests.is_empty() && j.workers.is_empty());
+        assert_eq!(j.files, pending.files);
+        assert_eq!(j.requirements, pending.requirements);
+        // Проверяем перенесённое исполнителем дерево без ручного повторения правок.
+        assert_eq!(
+            w.git(&["diff", "--name-only", &current, &j.tree, "--"], "")?
+                .trim(),
+            pending.files[0]
+        );
+        assert!(
+            w.git(
+                &[
+                    "diff",
+                    "--name-only",
+                    &pending.tree,
+                    &j.tree,
+                    "--",
+                    &pending.files[0]
+                ],
+                "",
+            )?
+            .trim()
+            .is_empty(),
+            "Перенос на независимую новую базу не должен менять проверенное содержимое файла"
+        );
+        local_delivery_check(&t, &mut j, &w, &db)?;
+        assert_ne!(j.head, pending.head);
+        assert_eq!(
+            w.git(&["show", "-s", "--format=%P", &j.head, "--"], "")?
+                .trim(),
+            format!("{} {}", pending.head, current)
+        );
+        assert_eq!(
+            w.git(&["diff", "--name-only", &current, &j.head, "--"], "")?
+                .trim(),
+            pending.files[0]
+        );
+        // Локальная доставка вместо внешнего API: только fast-forward после повторной проверки.
+        {
+            let _guard = destination_lock(&f, &p)?;
+            revalidate(&t, &j, &p)?;
+            check_tree(&j, &w)?;
+            assert_eq!(w.fetch()?, j.base);
+            w.git(
+                &["push", remote, &format!("{}:refs/heads/main", j.head)],
+                "",
+            )?;
+            current = w.fetch()?;
+            assert_eq!(current, j.head);
+            assert_eq!(
+                w.git(&["show", "-s", "--format=%T", &current, "--"], "")?
+                    .trim(),
+                j.tree
+            );
+        }
+        // Квитанция локального транспорта относится только к доставленной задаче.
+        j.merged.clone_from(&current);
+        j.stage = Stage::Done;
+        j.state = "merged".into();
+        j.save(&db)?;
+        delivered.push(current.clone());
+        ensure_available(&db, &t.id, j.project.as_deref())?;
+        for other in &jobs[index + 1..] {
+            let saved = job(&db, &other.id)?;
+            assert_eq!(saved.rev, other.rev);
+            assert_eq!(saved.state, "running");
+            assert_eq!(saved.stage, Stage::Publish);
+            assert_eq!(saved.base, initial);
+            assert_eq!(saved.head, other.head);
+            assert_eq!(saved.tree, other.tree);
+            assert_eq!(saved.policy, other.policy);
+            assert_eq!(saved.project, other.project);
+            assert!(saved.pr.is_none() && saved.merged.is_empty());
+            assert!(ensure_available(&db, &t.id, saved.project.as_deref()).is_err());
+        }
+    }
+    assert_eq!(delivered.len(), jobs.len());
+    for (index, original) in jobs.iter().enumerate() {
+        let saved = job(&db, &original.id)?;
+        assert_eq!(saved.state, "merged");
+        assert_eq!(saved.merged, delivered[index]);
+        assert_eq!(saved.head, saved.merged);
+        assert_eq!(saved.project, original.project);
+    }
+    if !legacy {
+        assert_ne!(delivered[0], delivered[1]);
+    }
+    let final_workspace = Workspace::open(&f, &p, &workspace_id(jobs.last().unwrap()))?;
+    let files = final_workspace.git(&["ls-tree", "-r", "--name-only", &current], "")?;
+    assert!(files.lines().any(|path| path == "src/external.rs"));
+    for j in &jobs {
+        assert!(files.lines().any(|path| path == j.files[0]));
+    }
+    fs::write(root.join("completed"), b"ok")?;
+    Ok(())
+}
+
+#[test]
+fn project_migration_preserves_unrelated_partial_team_index() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE dev_jobs(id TEXT PRIMARY KEY, team TEXT, rev INTEGER, state TEXT, doc BLOB);
+         CREATE UNIQUE INDEX one_active_job ON dev_jobs(team)
+             WHERE state NOT IN ('merged','stopped');
+         CREATE UNIQUE INDEX one_stopped_job ON dev_jobs(team) WHERE state='stopped';",
+    )?;
+    let unrelated_index = || -> rusqlite::Result<String> {
+        db.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='one_stopped_job'",
+            [],
+            |row| row.get(0),
+        )
+    };
+    let original = unrelated_index()?;
+    let t = factory_team();
+    let p = assignment("owner/shared");
+    let mut first = Job::pinned(&f, &t, &p, Some("first".into()), "Первая".into())?;
+    let mut second = Job::pinned(&f, &t, &p, Some("second".into()), "Вторая".into())?;
+    ensure_available(&db, &t.id, first.project.as_deref())?;
+    first.save(&db)?;
+    ensure_available(&db, &t.id, second.project.as_deref())?;
+    second.save(&db)?;
+    assert_eq!(unrelated_index()?, original);
+    first.state = "stopped".into();
+    first.save(&db)?;
+    second.state = "stopped".into();
+    assert!(second.save(&db).is_err());
+    assert_eq!(unrelated_index()?, original);
+    Ok(())
+}
+
+#[test]
+fn active_job_exclusion_is_scoped_to_the_project() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE dev_jobs(team TEXT,state TEXT,doc BLOB)")?;
+    let doc = serde_json::to_vec(&json!({"project":"first","policy":"pinned"}))?;
+    db.execute(
+        "INSERT INTO dev_jobs VALUES('team','running',?)",
+        params![doc],
+    )?;
+    assert!(ensure_available(&db, "team", Some("first")).is_err());
+    ensure_available(&db, "team", None)?;
+    ensure_available(&db, "team", Some("second"))?;
+    // Старая запись без поля project занимает только собственную область.
+    let legacy = serde_json::to_vec(&json!({"policy":"legacy"}))?;
+    db.execute(
+        "INSERT INTO dev_jobs VALUES('team','paused',?)",
+        params![legacy],
+    )?;
+    assert!(ensure_available(&db, "team", None).is_err());
+    assert!(ensure_available(&db, "team", Some("first")).is_err());
+    ensure_available(&db, "team", Some("second"))?;
+    db.execute(
+        "UPDATE dev_jobs SET state='merged' WHERE state='running'",
+        [],
+    )?;
+    ensure_available(&db, "team", Some("first"))?;
+    assert!(ensure_available(&db, "team", None).is_err());
+    db.execute(
+        "UPDATE dev_jobs SET state='stopped' WHERE state='paused'",
+        [],
+    )?;
+    ensure_available(&db, "team", None)?;
+    Ok(())
+}
