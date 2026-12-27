@@ -676,10 +676,6 @@ test('baseline failure on the original tree never replaces post-change testing',
 test('parallel tests and independent reviews all have to finish before publishing',async t=>{
   const {answers,request,until,url}=await developmentFixture(t);
   await request('api/factories/watch/events',undefined,403,{origin:'https://other.invalid'});
-  const stream=await fetch(url+'api/factories/watch/events',{signal:AbortSignal.timeout(10000)});
-  assert.match(stream.headers.get('content-type')!,/text\/event-stream/);
-  const reader=stream.body!.getReader();
-  t.after(()=>reader.cancel().catch(()=>{}));
   answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review',auditor:'audit'}}));
   const team=await request('api/factories/create',{message:'build a software team'});
   const files=['index.ts','extra.ts'];
@@ -693,6 +689,11 @@ test('parallel tests and independent reviews all have to finish before publishin
     return {release,cb:async(d:any)=>{if(d.specialist===key)await gate;return pass}};
   });
   answers.push(edit,edit,stops[0].cb,stops[0].cb,stops[1].cb,stops[1].cb);
+  // Time the job notification independently of team creation.
+  const stream=await fetch(url+'api/factories/watch/events',{signal:AbortSignal.timeout(10000)});
+  assert.match(stream.headers.get('content-type')!,/text\/event-stream/);
+  const reader=stream.body!.getReader();
+  t.after(()=>reader.cancel().catch(()=>{}));
   const j=await request('api/factories/start',{team:team.id,message:'local-only work',category:'feature'});
   const notice=await reader.read();
   assert.match(new TextDecoder().decode(notice.value),/^data: ?refresh\n\n$/);
