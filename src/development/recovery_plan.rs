@@ -52,12 +52,21 @@ pub(super) struct RecoveryPlan {
 }
 
 impl RecoveryPlan {
-    // Older versions paused on valid replacements because the failed
-    // developers still owned their files. Retain the roster for the lead.
-    pub(super) fn resume_after_invalid_assignment(mut self) -> Option<Self> {
-        if self.attempts.last()?.strategy != "invalid"
-            || !self.temporary.iter().any(Worker::rejected)
-        {
+    // A client outage or an invalid assignment does not invalidate other
+    // proposals. Only an explicit resume renews the attempt budget.
+    pub(super) fn resume_after_failure(mut self) -> Option<Self> {
+        let last = self.attempts.last()?;
+        let transport = self.temporary.iter().any(|w| {
+            matches!(
+                w.outcome,
+                Outcome::Failed {
+                    kind: temporary_workers::FailureKind::Transport,
+                    ..
+                }
+            )
+        });
+        let invalid = last.strategy == "invalid" && self.temporary.iter().any(Worker::rejected);
+        if !invalid && !(transport && matches!(last.strategy.as_str(), "assign" | "rework")) {
             return None;
         }
         self.attempts.clear();
@@ -669,7 +678,7 @@ mod tests {
         plan.attempts.extend([invalid.clone(), invalid]);
         plan.pause_exhausted();
         let saved: RecoveryPlan = serde_json::from_value(json!(plan))?;
-        let mut plan = saved.resume_after_invalid_assignment().unwrap();
+        let mut plan = saved.resume_after_failure().unwrap();
         run(
             &mut plan,
             &team,
@@ -1114,6 +1123,37 @@ mod tests {
         );
         assert_ne!(plan.attempts[0].refusals, plan.attempts[1].refusals);
         assert_eq!(plan.attempts[0].refusals, plan.attempts[2].refusals);
+        Ok(())
+    }
+
+    #[test]
+    fn resume_after_transport_keeps_proposals_and_respects_lead_pause() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let decision = assign(vec![
+            assignment("developer", 1, "a.rs"),
+            assignment("developer", 2, "b.rs"),
+        ]);
+        plan.attempt(&team, &files, "Замечание", &mut |_, _, data| {
+            if data.get("assignment").is_none() {
+                return Ok(decision.clone());
+            }
+            if data["assignment"]["slot"] == 1 {
+                return Ok(json!({"summary":"fix","edits":[{"path":"a.rs","old":"a","new":"A"}]}));
+            }
+            bail!("Нет связи")
+        })?;
+        plan.pause_exhausted();
+        let mut saved: RecoveryPlan = serde_json::from_value(json!(plan))?;
+        let resumed = saved.clone().resume_after_failure().unwrap();
+        assert_eq!(json!(resumed.temporary), json!(plan.temporary));
+        assert!(matches!(
+            resumed.temporary[0].outcome,
+            Outcome::Proposed { .. }
+        ));
+        assert!(resumed.attempts.is_empty() && resumed.paused.is_none());
+        assert_eq!(resumed.history, plan.history);
+        saved.attempts[0].strategy = "pause".into();
+        assert!(saved.resume_after_failure().is_none());
         Ok(())
     }
 
