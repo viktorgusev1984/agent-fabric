@@ -120,3 +120,57 @@ test('replay has no future or detached charges, live includes both', () => {
   assert.deepEqual(projection(j, true).ops, [sample]);
   assert.equal(projection(j, false).ops.length, 3);
 });
+
+test('projection keeps the frame boundary in history and includes every op live', () => {
+  const who = (ops: { role?: string }[]) => ops.map((op) => op.role).sort();
+  const first = {
+    ...sample,
+    role: 'developer#1',
+    seq: 1,
+    time: iso(100),
+    tokens: 1000,
+    input_tokens: 800,
+    cached_tokens: 100,
+    output_tokens: 200,
+  };
+  const second = {
+    ...sample,
+    role: 'developer#2',
+    seq: 1,
+    time: iso(200),
+    tokens: 2000,
+    input_tokens: 1500,
+    cached_tokens: 300,
+    output_tokens: 500,
+  };
+  const later = {
+    ...sample,
+    role: 'critic',
+    seq: 2,
+    time: iso(300),
+    tokens: 3000,
+    input_tokens: 2500,
+    cached_tokens: 500,
+    output_tokens: 500,
+  };
+  const j = {
+    ...task,
+    rev: 1,
+    history: [],
+    usage: { ...task, ops: [first, second, later] },
+  };
+  const before = j.usage.ops.map((op) => ({ ...op }));
+
+  const historical = projection(j, true);
+  assert.equal(historical.ops.length, 2);
+  assert.deepEqual(who(historical.ops), ['developer#1', 'developer#2']);
+  assert.equal(totals(historical.ops).total.value, 3000);
+
+  const live = projection(j, false);
+  assert.equal(live.ops.length, 3);
+  assert.deepEqual(who(live.ops), ['critic', 'developer#1', 'developer#2']);
+  assert.equal(totals(live.ops).total.value, 6000);
+
+  assert.equal(j.rev, 1);
+  assert.deepEqual(j.usage.ops, before);
+});
