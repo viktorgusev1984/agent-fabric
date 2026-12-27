@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {atFrame,graph,liveHandoff,transition} from '../dist/timeline.js';
+import {atFrame,graph,handoffRows,phase,liveHandoff,transition} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
 const team=['a.ts','b.ts'].map(path=>[path]);
@@ -63,4 +63,23 @@ test('coalesced live updates animate a verified handoff once, never a synthetic 
   assert.equal(liveHandoff(stream,0),undefined);
   assert.equal(liveHandoff([...stream,{...batch,seq:4,stage:'check',kind:'stage'}],1),undefined);
   assert.equal(liveHandoff([...stream,{...batch,seq:4,state:'paused'}],1),undefined);
+});
+
+test('four visual phases keep all workers and the actual rejecting reviewer',()=>{
+  assert.deepEqual([0,1,2,3,4,5].map(phase),[0,1,2,2,2,3]);
+  const prev={...frame,stage:'critic',kind:'workers',workers:{critic:[
+    {key:'critic',title:'Критик',status:'passed'},
+    {key:'audit',title:'Аудитор',status:'failed'}
+  ]}};
+  const reject={...frame,seq:3,from:'critic',kind:'rework',running:[],completed:[]};
+  const source={...job,timeline:[prev,reject],history:[...job.history,{role:'audit',kind:'rework'}]};
+  const rows=handoffRows(roles,atFrame(source,reject));
+  assert.deepEqual(rows[4].map(c=>c.state),['passed','returned']);
+  assert.deepEqual(rows[1].map(c=>c.state),['hold','hold']);
+  assert.equal(rows[5][0].state,'');
+  assert.equal(prev.workers.critic[1].status,'failed');
+  const solo=handoffRows(roles,atFrame(source,{...reject,parts:0}));
+  assert.equal(solo[1][0].state,'hold');
+  const retry={...frame,kind:'workers',seq:4};
+  assert.ok(handoffRows(roles,atFrame({...source,timeline:[prev,reject,retry]},retry))[4].every(c=>!c.state));
 });

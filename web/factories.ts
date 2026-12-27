@@ -1,4 +1,4 @@
-import {atFrame,column,columns,graph,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
+import {atFrame,column,phase,handoffRows,graph,label,labels,liveHandoff,transition,type Card,type Frame,type Job} from './timeline.js';
 import type {Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type Team={experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
@@ -38,7 +38,10 @@ function staffing(t:Team,j?:Job){
   }
   el('taskName').textContent=j?.improvement?'В фоне · '+(j.messages[0]??'Оценка улучшения'):history.find(e=>e.role==='owner')?.text??'Состав фабрики';
   el('progress').textContent=parts.length?'Готово частей '+a!.current+' из '+parts.length+' · Приглашено '+hired:'';
-  el('loop').textContent='↶ Возвратов на доработку — '+returns;
+  const returning=j?.timeline?.at(-1)?.kind==='rework';
+  el('loop').classList.toggle('used',returns>0);
+  el('loop').textContent=returning?(verticalLayout.matches?'Возврат':'Вернули задачу разработчикам'):
+    returns?'На доработку · '+returns:'На доработку';
   el('appointments').hidden=!events.length;
   el('hires').replaceChildren(...events.map(e=>node('p',new Date(e.time).toLocaleString('ru')+' · '+e.text+
     (e.parts??[]).map((files,i)=>'\nРазработчик '+(e.parts!.length===1?2:i+1)+' — '+files.join(', ')).join(''))));
@@ -66,11 +69,12 @@ let teams:Team[]=[],recording:Job|undefined;
 const seek=el('seek') as HTMLInputElement;
 const btn=(id:string)=>el(id) as HTMLButtonElement;
 const svg=el('flow').querySelector('svg')!;
+const verticalLayout=matchMedia('(max-width:760px)');
 const motion=matchMedia('(prefers-reduced-motion: reduce)');
 let animation=0;
 function cancelMotion(){
   cancelAnimationFrame(animation);
-  svg.querySelectorAll('.moving').forEach(n=>n.remove());
+  svg.querySelectorAll('.moving,.halo').forEach(n=>n.remove());
 }
 function connect(frame?:Frame){
   if(!svg.clientWidth)return;
@@ -79,62 +83,109 @@ function connect(frame?:Frame){
   const route=frame&&transition(frame);
   const bounds=svg.getBoundingClientRect();
   const scale=svg.clientWidth/bounds.width;
-  const rows=[...el('flow').querySelectorAll<HTMLElement>('.tier')].map(row=>
-    [...row.querySelectorAll('button')].map(b=>{
-      const rect=b.getBoundingClientRect();
-      return {x:(rect.left-bounds.left)*scale,y:(rect.top+rect.height/2-bounds.top)*scale,
-        end:(rect.right-bounds.left)*scale};
-    }));
-  if(rows.length!==6||rows.some(r=>!r.length))return;
-  const markers:{path:SVGPathElement;dot:SVGCircleElement;length:number}[]=[];
-  function line(d:string,active=false,color='#3458dc',dashed=false){
-    const path=document.createElementNS(svg.namespaceURI!,'path') as SVGPathElement;
-    path.setAttribute('d',d);
-    path.setAttribute('stroke',active?color:dashed?'#bd722c':'#96aaca');
-    if(dashed)path.setAttribute('stroke-dasharray','5 5');
-    svg.append(path);
-    if(!active||motion.matches)return;
-    const dot=document.createElementNS('http://www.w3.org/2000/svg','circle');
-    dot.setAttribute('r','6');dot.setAttribute('fill',color);dot.setAttribute('stroke','white');
-    dot.classList.add('moving');dot.setAttribute('visibility','hidden');
-    if(!dashed)path.classList.add('moving');
-    svg.append(dot);
-    markers.push({path,dot,length:path.getTotalLength()});
+  const vertical=verticalLayout.matches;
+  const phases=[...el('flow').querySelectorAll<HTMLElement>('.phase')];
+  // Work in flow / cross-axis coordinates. On a phone the flow goes down.
+  const point=(u:number,v:number)=>vertical?v+' '+u:u+' '+v;
+  const rows=phases.map(group=>[...group.querySelectorAll(':scope > .tier > button,:scope > .check-panel')].map(b=>{
+    const rect=b.getBoundingClientRect();
+    const x=(rect.left-bounds.left)*scale,y=(rect.top-bounds.top)*scale;
+    return vertical?{start:y,end:y+rect.height*scale,mid:x+rect.width*scale/2,outer:x+rect.width*scale}:
+      {start:x,end:x+rect.width*scale,mid:y+rect.height*scale/2,outer:y+rect.height*scale};
+  }));
+  if(rows.some(r=>!r.length))return;
+  const ns='http://www.w3.org/2000/svg';
+  function dot(color:string,r:number){
+    const circle=document.createElementNS(ns,'circle');
+    circle.setAttribute('r',String(r));circle.setAttribute('fill',color);circle.setAttribute('stroke','white');
+    svg.append(circle);
+    return circle;
   }
-  const junction=(rows[0][0].end+rows[1][0].x)/2;
+  function line(d:string,color='#97acce',weight=1.8){
+    const path=document.createElementNS(ns,'path');
+    path.setAttribute('d',d);path.setAttribute('stroke',color);path.setAttribute('stroke-width',String(weight));
+    svg.append(path);
+    return path;
+  }
+  const markers:{path:SVGPathElement;length:number;tail:SVGPathElement;halo:SVGCircleElement;head:SVGCircleElement}[]=[];
+  function travel(d:string,color:string){
+    if(motion.matches)return;
+    const path=line(d,color,2),length=path.getTotalLength();
+    const tail=line(d,color,7),halo=dot(color,12),head=dot(color,6.5);
+    tail.setAttribute('opacity','.18');halo.setAttribute('opacity','.17');
+    for(const n of [path,tail,halo,head]){
+      n.classList.add(n===halo?'halo':'moving');n.setAttribute('visibility','hidden');
+    }
+    markers.push({path,length,tail,halo,head});
+  }
+  function arrow(u:number,v:number,sign=1,color='#97acce'){
+    const size=vertical?4:6;
+    line('M'+point(u-sign*size,v-size*.64)+' L'+point(u,v)+' L'+point(u-sign*size,v+size*.64),color,2);
+  }
+  const buses:number[]=[];
   for(let i=1;i<rows.length;i++){
-    const left=rows[i-1],right=rows[i],mid=(left[0].end+right[0].x)/2;
-    const ys=left.concat(right).map(p=>p.y);
-    line('M'+mid+' '+Math.min(...ys)+' V'+Math.max(...ys));
-    for(const p of left)line('M'+p.end+' '+p.y+' H'+mid);
-    for(const p of right)line('M'+mid+' '+p.y+' H'+(p.x-3)+' m-5 -4 l5 4 -5 4');
-    if(route?.from===i-1&&route.to===i){
-      // A shared junction represents the handoff, not a worker-to-worker assignment.
-      for(let k=0;k<Math.max(left.length,right.length);k++){
-        const a=left[k%left.length],b=right[k%right.length];
-        line('M'+a.end+' '+a.y+' H'+mid+' V'+b.y+' H'+(b.x-4),true,
-          route.kind==='experience'?'#7546c7':'#3458dc');
+    const left=rows[i-1],right=rows[i];
+    const mid=(Math.max(...left.map(p=>p.end))+Math.min(...right.map(p=>p.start)))/2;
+    buses.push(mid);
+    const ys=left.concat(right).map(p=>p.mid);
+    line('M'+point(mid,Math.min(...ys))+' L'+point(mid,Math.max(...ys)));
+    for(const a of left)line('M'+point(a.end,a.mid)+' L'+point(mid,a.mid));
+    for(const b of right){
+      line('M'+point(mid,b.mid)+' L'+point(b.start-4,b.mid));
+      arrow(b.start-4,b.mid);
+    }
+    if(i<3){
+      const cross=i===1?left[0].mid:right[0].mid;
+      const hub=dot('white',vertical?3:4.7);
+      hub.setAttribute('stroke',i===1&&el('loop').classList.contains('used')?'#b6530c':'#90a8ce');
+      hub.setAttribute('cx',String(vertical?cross:mid));hub.setAttribute('cy',String(vertical?mid:cross));
+    }
+    for(let k=0;k<Math.max(left.length,right.length);k++){
+      const a=left[k%left.length],b=right[k%right.length];
+      const d='M'+point(a.end,a.mid)+' L'+point(mid,a.mid)+' L'+point(mid,b.mid)+' L'+point(b.start-5,b.mid);
+      const busy=phases[i].querySelector('.active');
+      if(busy&&!motion.matches&&!el('flow').classList.contains('frozen')&&
+        (i!==1||phases[i].querySelectorAll('button')[k].classList.contains('active'))){
+        line(d,'#4166e8',2.4).classList.add('stream');
+      }
+      if(route&&phase(route.from)===i-1&&phase(route.to)===i)
+        travel(d,route.kind==='experience'?'#7546c7':'#3155e6');
+    }
+  }
+  const source=rows[phase(feedbackOrigin)].at(-1)!;
+  const edge=vertical?svg.clientWidth-9:svg.clientHeight-45;
+  const junction=buses[0],dest=rows[0][0].mid;
+  const u=(source.start+source.end)/2;
+  const d='M'+point(u,source.outer)+' L'+point(u,edge)+' L'+point(junction,edge)+' L'+point(junction,dest+7);
+  const used=el('loop').classList.contains('used');
+  const tint=used?'#bd570e':'#acbfdc';
+  line(d,tint,used?2.3:1.6).setAttribute('stroke-dasharray','5 7');
+  if(vertical){
+    const loop=el('loop');
+    loop.style.top=(junction+7)+'px';
+    loop.style.height=Math.max(0,u-junction-14)+'px';
+  }else{
+    el('loop').style.removeProperty('height');
+    el('loop').style.removeProperty('top');
+  }
+  const tip=point(junction,dest+7);
+  line('M'+point(junction-5,dest+14)+' L'+tip+' L'+point(junction+5,dest+14),tint);
+  if(route?.kind==='rework')travel(d,'#c15708');
+  if(!markers.length)return;
+  const startTime=performance.now(),duration=mode==='replay'?1120/Number(select('speed').value):950;
+  function tick(now:number){
+    const t=Math.min(1,Math.max(0,(now-startTime)/duration));
+    for(const {path,length,tail,halo,head} of markers){
+      const distance=length*t*t*(3-2*t);
+      const p=path.getPointAtLength(distance);
+      path.setAttribute('stroke-dasharray',distance+' '+(length+1));
+      tail.setAttribute('stroke-dasharray','0 '+Math.max(0,distance-38)+' '+Math.min(distance,38)+' '+(length+1));
+      for(const n of [path,tail,halo,head])n.setAttribute('visibility','visible');
+      for(const circle of [head,halo]){
+        circle.setAttribute('cx',String(p.x));circle.setAttribute('cy',String(p.y));
       }
     }
-  }
-  // The return arrow joins the assignment bus, including a rejected CI check.
-  const origin=route?.kind==='rework'?route.from:feedbackOrigin;
-  const start=rows[origin].at(-1)!;
-  const x=start.end+14,y=svg.clientHeight-46;
-  const dest=Math.max(...rows[1].map(p=>p.y));
-  line('M'+start.end+' '+start.y+' H'+x+' V'+y+' H'+junction+' V'+(dest+4),
-    route?.kind==='rework','#b6530c',true);
-  line('M'+(junction-4)+' '+(dest+10)+' l4 -6 4 6');
-  if(!markers.length)return;
-  const startTime=performance.now(),duration=mode==='replay'?940/Number(select('speed').value):850;
-  function tick(now:number){
-    const progress=Math.min(1,Math.max(0,(now-startTime)/duration));
-    for(const {path,dot,length} of markers){
-      const p=path.getPointAtLength(length*progress);
-      dot.setAttribute('cx',String(p.x));dot.setAttribute('cy',String(p.y));
-      dot.setAttribute('visibility','visible');
-    }
-    if(progress<1)animation=requestAnimationFrame(tick);
+    if(t<1)animation=requestAnimationFrame(tick);
     else cancelMotion();
   }
   animation=requestAnimationFrame(tick);
@@ -145,15 +196,39 @@ new ResizeObserver(()=>{
   if(geometry!==key){geometry=key;connect()}
 }).observe(el('flow'));
 motion.onchange=()=>connect();
+verticalLayout.onchange=()=>paint();
 
-function draw(rows:Card[][],compact:boolean){
+function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
+  const signal=node('span','','signal');
+  signal.setAttribute('aria-hidden','true');
+  if(phase(i)===2){
+    button.replaceChildren(signal,node('span',c.title));
+    button.setAttribute('aria-label',c.title+' · '+c.status);
+    button.title=c.title+' · '+c.status;
+    return;
+  }
+  const local=j?.improvement&&!j.improvement.auto_merge;
+  const title=i===5&&!local?'GitHub':c.title;
+  const sub=i===0?(j?.stage==='assess'?'Оценка улучшения':'План и критерии'):
+    i===5?(local?'Ветка improvement':j?.pr?'PR #'+j.pr:'Pull request'):
+    c.files.length?c.files[0]+(c.files.length>1?' +'+(c.files.length-1):''):
+    c.invited?'Приглашён':'Работа с кодом';
+  const status=c.state==='passed'?(i===0?'План готов':i===5&&j?label(j):'Готово'):c.status.replace(/^↶ /,'');
+  button.replaceChildren(node('strong',title),node('span',sub,'sub'),node('small',status));
+  if(i===1)button.prepend(signal);
+  if(c.invited){
+    button.setAttribute('aria-label',[title,'Приглашён',sub,status].join(' · '));
+  }
+  button.title=[title,c.invited?'Приглашён':'',...c.files,status].filter(Boolean).join(' · ');
+}
+function draw(rows:Card[][],compact:boolean,j?:Job){
   const root=el(compact?'compactFlow':'flow');
   rows.forEach((row,i)=>{
     const cls=compact?'cstage':'tier';
     let group=root.querySelectorAll<HTMLElement>('.'+cls)[i];
     if(!group){
       group=node('div','',cls);
-      if(!compact)group.append(node('small','0'+(i+1)+'  '+columns[i]));
+
       root.append(group);
     }
     const existing=new Map([...group.querySelectorAll('button')].map(b=>[b.dataset.id,b]));
@@ -164,13 +239,14 @@ function draw(rows:Card[][],compact:boolean){
       button.dataset.id=id;
       button.className=(compact?'cexec ':'')+c.state;
       button.setAttribute('aria-pressed',String(!compact&&selected===id));
-      const key=JSON.stringify(c);
+      const key=JSON.stringify([c,i===5?j?.state:i===0?j?.stage:null]);
       if(button.dataset.view!==key){
         button.dataset.view=key;
-        button.replaceChildren(node(compact?'span':'strong',c.title));
-        if(c.invited)button.append(node('em','Приглашён'));
-        if(!compact&&c.files.length)button.append(node('span',c.files[0]+(c.files.length>1?' +'+(c.files.length-1):'')));
-        button.append(node('small',c.status));
+        if(compact){
+          button.replaceChildren(node('span',c.title));
+          if(c.invited)button.append(node('em','Приглашён'));
+          button.append(node('small',c.status));
+        }else contents(button,c,i,j);
       }
       button.onclick=()=>{
         selected=compact||selected!==id?id:'';
@@ -178,7 +254,7 @@ function draw(rows:Card[][],compact:boolean){
         else paint();
         if(selected)el('detail').scrollIntoView({block:'nearest'});
       };
-      const target=group.children[k+(compact?0:1)];
+      const target=group.children[k];
       if(target!==button)group.insertBefore(button,target??null);
     }
     existing.forEach(b=>b.remove());
@@ -243,7 +319,11 @@ function paint(animate:boolean|Frame=false){
   const roles=j?.role_keys?.length?j.role_keys:Object.keys(t.roles);
   const recent=events.slice(0,index+1).filter(e=>e.kind==='rework').at(-1);
   feedbackOrigin=recent?.from&&column(recent.from)>=1?column(recent.from):4;
-  const rows=graph(roles,j);
+  const rows=handoffRows(roles,j);
+  el('flow').querySelectorAll('.phase').forEach((group,i)=>{
+    group.classList.toggle('returning',frame?.kind==='rework'&&phase(feedbackOrigin)===i);
+    group.classList.toggle('finished',i===3&&!!j&&['merged','ready'].includes(j.state));
+  });
   for(const id of ['design','current','replay'])btn(id).setAttribute('aria-pressed',String(id===mode));
   btn('current').disabled=!job;
   btn('replay').disabled=!job?.timeline?.length;
@@ -252,7 +332,11 @@ function paint(animate:boolean|Frame=false){
   el('player').hidden=!replay;
   el('title').textContent=t.title;
   el('repo').textContent=[t.repository,t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
-  el('state').textContent=j?label(j):'Состав команды';
+  el('state').textContent=frame?.kind==='rework'?'На доработку':j?label(j):'Состав команды';
+  el('jobRef').hidden=!j;
+  el('jobRef').textContent=j?'#'+j.id.slice(0,6):'';
+  el('iteration').textContent=j?.iteration?'Итерация '+String(j.iteration).padStart(2,'0'):'';
+  el('counter').hidden=!replay;
   el('taskDetails').hidden=design;
   el('mapTask').textContent=design?'Маршрут задачи':j?.messages[0]?.slice(0,100)??'Фоновая задача';
   staffing(t,j);
@@ -262,7 +346,7 @@ function paint(animate:boolean|Frame=false){
   el('briefs').parentElement!.hidden=replay;
   el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
   el('flow').classList.toggle('frozen',replay&&!timer);
-  draw(rows,false);
+  draw(rows,false,j);
   inspect(t,j,rows);
   const info=el('eventLine');
   info.className=frame?.kind??'';
@@ -271,18 +355,36 @@ function paint(animate:boolean|Frame=false){
     info.append(node('p','Выберите роль, чтобы посмотреть её обязанности. Пунктир показывает путь возврата на доработку.'));
     if(btn('editDesign').disabled)info.append(node('small','Редактирование доступно после завершения открытой задачи.'));
   }else if(j&&frame){
-    const title=frame.kind==='rework'?'↶ На доработку · '+(labels[frame.from??'']??''):
+    const title=frame.kind==='rework'?'Возврат · '+(labels[frame.from??'']??''):
       frame.kind==='experience'?'Применён опыт команды':label(frame);
-    info.append(node('strong',new Date(frame.time).toLocaleTimeString('ru')+' · '+title+' · Итерация '+frame.iteration));
+    const seconds=Math.max(0,Math.floor((Date.parse(frame.time)-Date.parse(events[0].time))/1000));
+    const clock=replay&&events[0].kind==='start'?
+      String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0'):
+      new Date(frame.time).toLocaleTimeString('ru');
+    const heading=node('strong',title);
+    heading.prepend(node('time',clock));
+    info.classList.toggle('complete',['merged','ready'].includes(frame.state));
+    info.append(heading);
     const logs=j.history.slice(prev?.history_len??0,frame.history_len);
     const note=logs.find(e=>e.kind===frame.kind)??logs.at(-1);
     const active=rows.flat().filter(c=>c.state==='active').map(c=>c.title);
     const failed=rows.flat().filter(c=>c.state==='failed').map(c=>c.title);
     const status=failed.length?'Ошибка · '+failed.join(', '):active.length?'В работе · '+active.join(', '):label(j);
-    info.append(node('p',note?.text??status));
+    const description=note?.kind==='rework'?note.text.replace(/^На доработку[.]\s*/,''):note?.text;
+    info.append(node('p',description||status));
     if(replay&&events[0].kind!=='start')info.append(node('small','Показана только доступная часть истории.'));
     if(replay){
       seek.max=String(events.length-1);seek.value=String(index);
+      const ticks=el('ticks'),total=Math.max(1,events.length-1);
+      ticks.style.setProperty('--played',(index/total*100)+'%');
+      seek.style.setProperty('--pointer',getComputedStyle(heading).color);
+      const stride=Math.ceil(events.length/(verticalLayout.matches?14:36));
+      ticks.replaceChildren(...events.flatMap((e,n)=>{
+        if(n%stride&&n!==total&&e.kind!=='rework'&&e.kind!=='experience')return [];
+        const dot=node('i','',e.kind+(n<=index?' visited':''));
+        dot.style.left=(n/total*100)+'%';
+        return [dot];
+      }));
       el('counter').textContent=(index+1)+' / '+events.length;
       btn('back').disabled=index===0;btn('next').disabled=index===events.length-1;
       btn('play').disabled=events.length<2;
@@ -341,6 +443,7 @@ function overview(show:boolean){
   const overview=el('overview');
   overview.hidden=!show;el('expandedSlot').hidden=show;
   btn('allTeams').setAttribute('aria-pressed',String(show));
+  el('mapTools').hidden=show;
   if(!show){paint();return}
   pause();
   overview.replaceChildren(...teams.map(t=>{
@@ -350,7 +453,7 @@ function overview(show:boolean){
     button.append(node('strong',t.title),node('small',t.repository),
       node('span','В работе '+count('running')+' · На паузе '+count('paused')+' · Слито '+count('merged')),
       node('small','Фоновые улучшения в работе · '+(t.improvements??[]).filter(j=>j.state==='running').length));
-    button.onclick=()=>{overview.hidden=true;el('expandedSlot').hidden=false;
+    button.onclick=()=>{overview.hidden=true;el('expandedSlot').hidden=false;el('mapTools').hidden=false;
       btn('allTeams').setAttribute('aria-pressed','false');
       if(t.id===team?.id)paint();else location.hash=t.id};
     return button;

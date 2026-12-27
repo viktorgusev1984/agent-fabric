@@ -24,7 +24,6 @@ export const labels:Record<string,string> = {
   check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'
 };
 export const label = (j:Pick<Summary,'state'|'stage'>)=>labels[j.state]??labels[j.stage]??j.stage;
-export const columns = ['План','Разработка','Проверки','Тестирование','Ревью','Результат'];
 export function column(stage:string){
   return ['plan','develop','check','test','critic','publish'].indexOf(
     stage==='assess'?'plan':stage==='merge'?'publish':stage);
@@ -59,7 +58,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
     }else if(j&&i===active&&worker!=='waiting'){
       state='active';status='В работе';
     }
-    if(j?.timeline?.at(-1)?.kind==='rework'&&i===1&&!state){
+    if(i===1&&(!state||state==='active')&&j?.timeline?.at(-1)?.kind==='rework'){
       state='hold';status='↶ На доработку';
     }
     return {key,title,status,state,files,invited:key.startsWith('developer#')&&key!=='developer#1'};
@@ -102,4 +101,33 @@ export function liveHandoff(events:Frame[],previous?:number){
   const moves=changes.filter(e=>e.stage!==e.from||e.kind==='rework');
   const move=moves[0];
   if(moves.length===1&&move.from===events[pos].stage&&move.stage===last.stage&&transition(move))return move;
+}
+
+// Preserve the individual roles for inspection. Only the layout groups them.
+export function phase(stageIndex:number){
+  return stageIndex<2?stageIndex:stageIndex<5?2:3;
+}
+
+// Rework clears workers in the runtime. Keep the rejecting check visible for
+// this one handoff, using only the preceding checkpoint of the same attempt.
+export function handoffRows(roles:string[],j?:Job){
+  const rows=graph(roles,j);
+  const event=j?.timeline?.at(-1),prev=j?.timeline?.at(-2);
+  if(!j||event?.kind!=='rework'||!event.from)return rows;
+  const origin=column(event.from);
+  if(origin<2)return rows;
+  if(prev&&prev.stage===event.from&&prev.iteration===event.iteration){
+    const previous=graph(roles,atFrame(j,prev));
+    for(let i=2;i<=origin;i++)rows[i]=previous[i];
+  }
+  const rejected=rows[origin].filter(c=>c.state==='failed');
+  const role=j.history.at(-1)?.role;
+  for(const c of rows[origin]){
+    if(rejected.length?rejected.includes(c):rows[origin].length===1||c.key===role){
+      c.state='returned';c.status='На доработку';
+    }else if(c.state==='active'){
+      c.state='';c.status='Ожидает';
+    }
+  }
+  return rows;
 }

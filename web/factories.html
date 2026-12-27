@@ -20,67 +20,146 @@
     [aria-current=true] {border-color:var(--blue);background:#eff3ff}
     label {display:grid;gap:6px;min-width:0}
     textarea {border:1px solid #cfd7e5;border-radius:10px;padding:13px;font:inherit;width:100%;resize:vertical;color:inherit}
-    #diagram > .row + p {margin:6px 0 14px}
-    #taskName {font-size:15px;white-space:pre-line;line-height:1.5;margin:6px 0 0}
-    #progress {font-size:13px;color:var(--muted)}
     .canvas {overflow:auto}
-    .task-map {
-      position:relative;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));
-      align-items:center;gap:32px;min-width:1060px;min-height:290px;
-      padding:58px 18px 78px;border:1px solid var(--line);border-radius:14px;
-      background:radial-gradient(#d2dff4 1px, transparent 1px) 0 0/19px 19px,#f6f9ff
+    dialog#expanded {
+      --pad:clamp(20px,3.35vw,64px);--ink:#152442;--muted:#556783;--blue:#3155e6;
+      --amber:#b6530c;--green:#087d65;
+      width:100vw;max-width:none;height:100dvh;max-height:none;margin:0;padding:0;
+      border:0;border-radius:0;color:var(--ink);background:white;
+      font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif
     }
-    .task-map svg {position:absolute;inset:0;width:100%;height:100%;pointer-events:none;stroke:#96aaca;fill:none;stroke-width:1.6}
-    .tier {display:grid;gap:12px;min-width:0}
-    .tier > small {position:absolute;top:17px;font:600 12px monospace;letter-spacing:.025em;text-transform:uppercase;color:#556783}
-    .tier:has(.active) > small {color:var(--blue)}
-    .tier button {position:relative;min-width:0;display:grid;justify-content:stretch;justify-items:start;text-align:left;gap:5px;padding:12px 10px;overflow-wrap:anywhere;box-shadow:0 3px 4px #16254a09}
-    .tier button > * {min-width:0;max-width:100%}
-    .tier small {font-size:12px}
-    .tier .active {border-color:var(--blue);box-shadow:0 0 0 3px #3857dc17}
-    .active small {color:var(--blue)}
-    .tier .passed {border-color:#9dd6c5}
-    .passed small {color:#067354}
-    .tier .hold {background:#fff7e5;border-color:#deb255}
-    .tier .failed,.cexec.failed {background:#fff0f1;border-color:#ba4051}
-    .failed small {color:var(--danger)}
-    .tier em {font-weight:600;font-style:normal;font-size:11px;color:#6641be;background:#f1ebff;border-radius:4px;padding:1px 6px}
-    .tier span {font:12px monospace;color:#526682;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    .tier button[aria-pressed=true] {outline:2px solid var(--blue);outline-offset:3px}
-    .tier .active small::before,.cexec.active small::before {
-      content:'';display:inline-block;width:10px;height:10px;vertical-align:-2px;margin-right:6px;
-      border-radius:50%;border:2px solid #cad6ff;border-top-color:var(--blue);border-right-color:var(--blue)
+    #expanded[open] {display:flex;flex-direction:column}
+    .map-head,.task-heading,.map-options,.transport,#mapTools,.scale {display:flex;align-items:center}
+    .map-head {padding:18px var(--pad) 10px;gap:22px}
+    .map-head .wordmark {display:flex;align-items:center;gap:10px;font-size:clamp(18px,1.8vw,28px);font-weight:730;letter-spacing:-.03em}
+    #title {flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-left:2px solid #d5dff2;padding-left:22px;color:var(--muted);font-size:clamp(15px,1.4vw,21px)}
+    #expanded button,#expanded select {transition:none;box-shadow:none}
+    #mapTools,.scale,.transport {gap:4px}
+    #mapTools button,#allTeams,#collapse,.scale button,.transport button,.transport select {
+      color:var(--muted);font-size:14px;font-weight:600;min-height:34px;padding:5px 10px;border-color:transparent
     }
-    @media(prefers-reduced-motion:no-preference){
-      .tier .active small::before,.cexec.active small::before {animation:orbit 1.15s linear infinite}
-    }
-    @keyframes orbit {to{transform:rotate(360deg)}}
-    .frozen .active small::before {animation:none}
-    #applied {position:absolute;bottom:15px;left:16px;color:#6641be;font-weight:600;font-size:13px}
-    #loop {position:absolute;bottom:15px;left:25%;right:10%;text-align:center;color:#944505;font-size:13px;font-weight:600}
-    #mapTools {margin:16px 0 12px;gap:8px}
-    #mapTools button {transition:none}
-    #mapTools button[aria-pressed=true] {background:#243d9f;border-color:#243d9f;color:white}
-    #mapTools button:disabled,#player button:disabled {cursor:default}
-    #eventLine {margin-top:12px;overflow-wrap:anywhere}
-    #eventLine strong {color:#2645ad}
-    #eventLine.rework strong {color:#a34809}
-    #eventLine.experience strong,#learned {color:#6440ad}
-    #eventLine p {white-space:pre-line;max-height:100px;overflow:auto;color:var(--ink);font-size:15px;margin-top:4px}
-    #player {margin:12px 0;gap:8px}
-    #seek {flex:1 1 200px;min-width:120px;padding:0;accent-color:var(--blue);cursor:pointer}
-    #counter {font:13px monospace}
-    #overview {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:14px;margin-top:16px}
+    #mapTools button[aria-pressed=true],#allTeams[aria-pressed=true] {background:#edf1ff;color:var(--blue)}
+    #mapTools button[aria-pressed=true]::before {content:'';width:8px;height:8px;border-radius:50%;background:currentColor}
+    #expanded button:disabled {cursor:default}
+    #collapse {font-size:26px;line-height:1}
+    #overview {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:14px;padding:var(--pad);overflow:auto}
     #overview button {display:grid;text-align:left;justify-content:stretch;overflow-wrap:anywhere;padding:16px}
-    #learned {background:#f3efff;border:1px solid #ded5fc;border-radius:9px;padding:8px 12px;box-shadow:none}
+    #expandedSlot {flex:1;min-height:0;overflow:auto}
+    #expandedSlot > .card {padding:0;border:0;border-radius:0;box-shadow:none}
+    .task-heading {gap:22px;padding:24px var(--pad);line-height:1.2}
+    #mapTask {flex:1;font-size:clamp(23px,2.52vw,40px);font-weight:710;letter-spacing:-.028em;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+    #jobRef {font:700 clamp(18px,1.85vw,30px) monospace;color:var(--blue)}
+    .attempt {text-align:right;color:var(--muted);font-size:clamp(14px,1.15vw,18px)}
+    .attempt strong {display:block;color:var(--ink);font-size:clamp(17px,1.52vw,23px);margin-bottom:5px}
+    .task-map {
+      position:relative;display:grid;grid-template-columns:1.18fr 1.37fr 1.33fr 1fr;
+      align-items:center;gap:clamp(48px,6.65vw,130px);min-width:910px;
+      min-height:clamp(370px,54dvh,680px);padding:86px var(--pad) 96px;
+      border-block:1px solid #d5dff2;background:radial-gradient(#c9d8f6 1px,transparent 1.2px) 0 0/24px 24px,#f6f9fe;
+      font-size:clamp(14px,1.19vw,20px)
+    }
+    .task-map > svg {position:absolute;inset:0;width:100%;height:100%;pointer-events:none;stroke:#96aaca;fill:none;stroke-width:1.9;stroke-linejoin:round;stroke-linecap:round}
+    .phase,.tier {min-width:0;display:grid}
+    .phase > h3 {position:absolute;top:31px;color:var(--muted);font-size:1.04em;text-transform:uppercase;letter-spacing:.025em}
+    .phase:has(.active) h3 {color:var(--blue)}
+    .phase:has(.failed) h3 {color:var(--danger)}
+    .phase.returning h3 {color:var(--amber)}
+    .phase.finished h3 {color:var(--green)}
+    .developers {gap:clamp(18px,2.25vw,36px)}
+    .tier button,.check-panel {
+      position:relative;display:grid;min-width:0;width:100%;justify-content:stretch;text-align:left;
+      align-content:center;gap:.45em;padding:1.15em;border:1.5px solid #c5d3eb;border-radius:15px;
+      font-size:1em;line-height:1.25;color:var(--ink);background:white;overflow-wrap:anywhere
+    }
+    #expanded .tier button,.check-panel {box-shadow:0 5px 0 #2339710b}
+    #expanded .tier button:hover {border-color:var(--blue)}
+    .tier button[aria-pressed=true] {outline:2px solid var(--blue);outline-offset:3px}
+    .tier strong,.check-panel > strong {font-size:1.29em;letter-spacing:-.02em}
+    .tier .sub {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-weight:400}
+    .developers .sub,.phase:last-of-type .sub {font: .97em monospace}
+    .tier small {display:flex;align-items:center;gap:.55em;font-size:.96em;font-weight:650;line-height:1.3;margin-top:.85em;color:var(--muted)}
+    .tier small::before {content:'';width:.46em;height:.46em;border-radius:50%;background:currentColor}
+    .tier .active {border:2px solid var(--blue)}
+    .tier .active small {color:var(--blue)}
+    .tier .passed {border-color:#85c3b4}
+    .tier .passed small {color:var(--green)}
+    .tier .hold small,.tier .returned small {color:var(--amber)}
+    .tier .failed small,.cexec.failed small {color:var(--danger)}
+    .developers button {grid-template-columns:auto minmax(0,1fr);column-gap:.8em;row-gap:.3em;padding:.95em}
+    .developers strong {font-size:1.16em}
+    .developers small {grid-column:1/-1;margin:.6em 0 0 .35em}
+    .signal {position:relative;display:grid;place-items:center;grid-row:1/3;align-self:center;border-radius:50%;width:2.9em;height:2.9em;background:#edf2fa;color:#a1b4d2}
+    .signal::after {content:'';width:.38em;height:.38em;background:currentColor;border-radius:50%}
+    .active .signal {background:#edf1ff;color:var(--blue)}
+    .active .signal::before {content:'';position:absolute;inset:0;border-radius:50%;border:2px solid #ccd7ff;border-top-color:currentColor;border-right-color:currentColor}
+    .developers .active .signal::after {width:.25em;height:.25em;box-shadow:0 -.37em,.34em .23em,-.34em .23em;background:transparent}
+    .passed .signal {background:#e5f7f1;color:var(--green)}
+    .developers .passed .signal::after {width:1em;height:.52em;border-width:0 0 .19em .19em}
+    .developers .passed .signal {border:1.5px solid #8ccfbc}
+    .passed .signal::after {width:.65em;height:.32em;transform:translateY(-13%) rotate(-48deg);border:solid currentColor;border-width:0 0 .15em .15em;border-radius:1px;background:none}
+    .hold .signal,.returned .signal {background:#ffe5cb;color:var(--amber)}
+    .failed .signal {background:#ffedef;color:var(--danger)}
+    :is(.failed,.hold,.returned) .signal::after {content:'!';font-weight:bold;background:none;width:auto;height:auto}
+    .check-panel {gap:0;padding:1.05em}
+    .check-panel > strong {padding-bottom:.58em;border-bottom:1px solid #dce5f3;margin-bottom:.5em}
+    #expanded .check-panel button {display:flex;justify-content:flex-start;gap:.72em;background:none;padding:.58em .16em;border:0;border-radius:6px;box-shadow:none;font-weight:450;color:var(--muted)}
+    #expanded .check-panel button:is(:hover,[aria-pressed=true]) {background:#eef2ff;color:var(--blue)}
+    #expanded .check-panel button:is(.passed,.active,.failed,.returned) {color:var(--ink)}
+    .check-panel .signal {flex:none;width:1.45em;height:1.45em}
+    .check-panel:has(.active) {border:2px solid var(--blue)}
+    .check-panel:has(.failed) {border:2px solid var(--danger)}
+    .check-panel:has(.returned) {border:2px solid var(--amber);background:#fff9f1}
+    .check-panel:has(button):not(:has(button:not(.passed))) {border-color:#85c3b4}
+    .phase:not(:has(.developers)) .tier .active small::before,
+    .cexec.active small::before {content:'';display:inline-block;width:10px;height:10px;margin-right:5px;border:2px solid #cad6ff;border-top-color:var(--blue);border-radius:50%}
+    @keyframes orbit {to{transform:rotate(360deg)}}
+    @keyframes wake {from{opacity:.15;scale:.75}}
+    @keyframes send {from{translate:-3px;opacity:.5}to{translate:3px;opacity:1}}
+    @keyframes current {to{stroke-dashoffset:-32}}
+    @media(prefers-reduced-motion:no-preference){
+      .task-map:not(.frozen) .active .signal::before,.task-map:not(.frozen) .active small::before,.cexec.active small::before {animation:orbit 1.2s linear infinite}
+      .task-map:not(.frozen) .developers .active .signal::after {animation:orbit 3s linear infinite reverse}
+      .cstage + .cstage:has(.active)::before {color:var(--blue);animation:send .9s ease-in-out infinite alternate}
+      .task-map:not(.frozen) .passed .signal {animation:wake .28s ease-out}
+      .task-map:not(.frozen) .stream {stroke-dasharray:6 26;animation:current 1.15s linear infinite}
+    }
+    #loop {position:absolute;bottom:57px;left:25%;right:25%;text-align:center;color:var(--muted);font-size:.98em;font-weight:600}
+    #loop.used {color:var(--amber)}
+    #story {padding:clamp(16px,2.4vh,30px) var(--pad) 15px}
+    #eventLine {overflow-wrap:anywhere;font-size:clamp(16px,1.38vw,22px)}
+    #eventLine strong {color:var(--blue)}
+    #eventLine.rework strong {color:var(--amber)}
+    #eventLine.experience strong,#learned,#applied {color:#6440ad}
+    #eventLine.complete strong {color:var(--green)}
+    #eventLine p {white-space:pre-line;max-height:4em;overflow:auto;color:var(--ink);font-size:1.2em;line-height:1.32;font-weight:630;letter-spacing:-.015em;margin:10px 0}
+    #eventLine time {color:inherit;font:inherit;font-family:monospace;margin-right:1.3em}
+    #player {display:contents}
+    #counter {float:right;font:14px/2 monospace;color:var(--muted)}
+    #counter::before {content:'СОБЫТИЕ　'}
+    .track {position:relative;height:34px;margin:0 7px 12px}
+    #ticks {position:absolute;inset:15px 0;height:4px;background:linear-gradient(to right,var(--blue) var(--played),#dfe6f3 var(--played));border-radius:4px}
+    #ticks i {position:absolute;top:50%;transform:translate(-50%,-50%);width:13px;height:13px;background:#bbcbdf;border:2px solid white;border-radius:50%}
+    #ticks i.visited {background:var(--blue)}
+    #ticks i.rework {background:var(--amber)}
+    #ticks i.experience {background:#7546c7}
+    #seek {max-width:none;position:absolute;inset:0 -8px;width:calc(100% + 16px);min-height:34px;padding:0;margin:0;cursor:pointer;appearance:none;background:transparent;border:none}
+    #seek::-webkit-slider-thumb {appearance:none;width:17px;height:17px;border-radius:50%;background:var(--pointer,var(--blue));border:2px solid white}
+    #seek::-moz-range-thumb {width:13px;height:13px;border-radius:50%;background:var(--pointer,var(--blue));border:2px solid white}
+    .transport {float:left}
+    .transport #play {background:#edf1ff;color:var(--blue);min-width:88px}
+    .map-options {justify-content:flex-end;gap:20px;min-height:34px;color:var(--muted)}
+    #story::after {content:'';display:block;clear:both}
+    .full-side {display:flex;gap:18px 30px;flex-wrap:wrap;align-items:baseline;padding:18px var(--pad);border-top:1px solid var(--line)}
+    .full-side > * {min-width:0;overflow-wrap:anywhere}
+    .full-side details[open],#experience,#detail {flex-basis:100%}
+    #repo {margin-left:auto}
+    #progress {color:var(--muted);font-size:14px}
+    #learned {font-weight:650}
+    #taskName {font-size:15px;white-space:pre-line;line-height:1.5;margin:6px 0 0}
+    #detail {background:#eff3ff;border-radius:10px;padding:14px}
+    #detail p,#appointments p {margin-top:5px;white-space:pre-line}
     #operations {margin-top:12px}
     #operations details {padding:8px 0;border-top:1px solid #d5dff2}
-    #operations summary {overflow-wrap:anywhere}
-    #operations p {overflow-wrap:anywhere}
-    #detail {margin-top:8px;background:#eff3ff;border-radius:10px;padding:12px}
-    #detail p,#appointments p {margin-top:5px;white-space:pre-line}
-    #appointments {margin:10px 0}
-    #experience {padding:12px 0;border-top:1px solid var(--line);font-size:14px;margin-top:18px}
     #experience p {margin:6px 0}
     .badges {display:flex;gap:8px;flex-wrap:wrap}
     .badges span {border-radius:6px;background:#eef2f8;padding:5px 10px;font-size:13px}
@@ -100,7 +179,7 @@
     input {border:1px solid #cfd7e5;border-radius:10px;padding:12px;font:inherit;width:100%;color:inherit}
     #briefs p {margin-top:8px}
     details summary {cursor:pointer;color:var(--blue)}
-    @media(max-width:760px){.layout{grid-template-columns:minmax(0,1fr)}.card{padding:14px}.mast .wrap{gap:12px}.tier button{padding:7px}.items{max-height:180px;overflow:auto}}
+    @media(max-width:760px){.layout{grid-template-columns:minmax(0,1fr)}.card{padding:14px}.mast .wrap{gap:12px}.items{max-height:180px;overflow:auto}}
     #compact .canvas{overflow-x:auto}
     .compact-map{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px;min-width:740px;align-items:center;padding:8px 4px}
     .cstage{position:relative;display:grid;gap:6px;align-content:start;min-width:0;background:none;border:0;box-shadow:none;padding:0;cursor:pointer}
@@ -116,20 +195,57 @@
     .cexec.active small{color:var(--blue)}
     .cexec.hold{background:#fff7e5;border-color:#deb255}
     #compact .row + .row{margin-top:10px}
-    dialog#expanded{width:100vw;max-width:100vw;height:100vh;height:100dvh;max-height:100vh;max-height:100dvh;margin:0;padding:16px;border:0;border-radius:0;color:inherit;background:#f4f6fa}
-    dialog#expanded[open]{display:flex;flex-direction:column}
-    dialog#expanded::backdrop{background:rgba(18,27,45,.4)}
-    #expandedSlot{flex:1;min-height:0;overflow:auto}
-    #expandedSlot > .card{border:0;background:none;padding:0}
-    .full-flow {min-width:0}
-    .full-flow > .row:first-of-type {margin:10px 0}
-    .full-side {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(275px,100%),1fr));gap:16px;align-items:start;margin-top:14px}
-    .full-side > * {min-width:0;overflow-wrap:anywhere}
-    #experience,#detail,#appointments {margin:0;border:0;padding:10px}
-    #detail {grid-column:1/-1}
-    #expandedSlot {margin-top:12px}
-    #expandedSlot > .card {padding:14px;border:1px solid var(--line);background:white;box-shadow:none}
-    @media(max-width:760px){dialog#expanded{padding:8px}#expandedSlot > .card{padding:10px}#mapTools .fill{display:none}#mapTools{gap:6px;justify-content:space-between}#mapTools .controls{width:100%;justify-content:center}.full-flow > .row:first-of-type{display:grid;gap:3px}#mapTools button{padding:6px 9px}}
+    @media(max-width:950px){
+      .map-head {gap:8px}
+      #title {font-size:14px;padding-left:10px}
+      #progress {display:none}
+    }
+    @media(max-width:760px){
+      dialog#expanded {--pad:16px}
+      .map-head {flex-wrap:wrap;padding:10px var(--pad) 4px;gap:4px}
+      .wordmark svg {width:26px}
+      #title {display:none}
+      #mapTools {order:1;width:100%;justify-content:center}
+      #allTeams {margin-left:auto}
+      #collapse {padding:2px 6px}
+      .task-heading {display:grid;grid-template-columns:1fr auto;gap:6px;padding:8px var(--pad) 14px}
+      #mapTask {grid-column:1/-1;grid-row:2;font-size:21px}
+      #jobRef,.attempt,.attempt strong {font-size:13px}
+      .attempt strong {display:inline;margin-right:8px}
+      .task-map {min-width:320px;grid-template-columns:minmax(0,1fr);padding:16px 30px 16px 26px;gap:24px;font-size:13px}
+      .phase {grid-template-columns:23px minmax(0,1fr);align-items:center;gap:4px}
+      .phase > h3 {position:static;font-size:11px;writing-mode:vertical-rl;transform:rotate(180deg);text-align:center;letter-spacing:0}
+      .developers {grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:7px}
+      .task-map:has(.developers button:nth-child(3)) {min-width:505px}
+      .task-map:has(.developers button:nth-child(4)) {min-width:650px}
+      .tier button {padding:9px 10px;gap:3px;border-radius:11px}
+      .phase > .tier:not(.developers) button {grid-template-columns:1fr auto}
+      .phase > .tier:not(.developers) button small {grid-column:2;grid-row:1/3;align-self:center;margin:0}
+      .tier strong,.check-panel > strong {font-size:14px}
+      .developers button {padding:8px 6px;column-gap:5px}
+      .developers strong {font-size:12px}
+      .developers .signal {width:1.75em;height:1.75em}
+      .developers .sub {font-size:11px}
+      .developers small {margin-top:3px}
+      .check-panel {padding:8px 12px;border-radius:11px}
+      .check-panel > strong {padding-bottom:5px;margin-bottom:3px}
+      #expanded .check-panel button {padding:4px 0;min-height:28px}
+      #loop {writing-mode:vertical-rl;left:auto;right:13px;bottom:auto;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      #story {padding:12px var(--pad)}
+      #eventLine {font-size:14px}
+      #eventLine p {font-size:16px;margin:6px 0}
+      #eventLine time {margin-right:8px}
+      #counter {font-size:12px}
+      #counter::before {content:none}
+      .track {margin-bottom:3px}
+      .transport,.scale {gap:0}
+      .transport #play {min-width:66px}
+      .transport button,.transport select,.scale button {padding:5px 6px;font-size:13px}
+      .map-options {flex-wrap:wrap;gap:6px}
+      #applied {display:none}
+      #repo {margin-left:0}
+      .full-side {gap:12px 18px;font-size:13px}
+    }
   </style>
 </head>
 <body>
@@ -158,49 +274,65 @@
         <div class="row"><button class="primary" id="save">Сохранить</button><button type="button" id="cancel">Отмена</button></div>
       </form>
       <section id="diagram" class="card" hidden>
-        <div class="row"><h2 class="fill" id="title"></h2><strong id="state" role="status" aria-live="polite"></strong></div>
-        <p id="repo"></p>
-        <div class="row" id="mapTools" aria-label="Режим схемы">
-          <button id="design">Устройство</button>
-          <button id="current">Сейчас</button>
-          <button id="replay">История</button>
-          <button id="editDesign" hidden>Изменить роли</button>
-          <span class="fill"></span>
-          <div class="row controls">
-          <button id="zoomOut" aria-label="Уменьшить">−</button>
-          <button id="fit" aria-label="Сбросить масштаб">100%</button>
-          <button id="zoomIn" aria-label="Увеличить">+</button>
-          </div>
+        <div class="task-heading">
+          <span id="jobRef"></span><h2 id="mapTask"></h2>
+          <div class="attempt"><strong id="iteration"></strong><span id="state" role="status"></span></div>
         </div>
         <div class="full">
           <div class="full-flow">
-            <a class="link" id="sourceJob" hidden></a>
-            <div class="row"><strong class="fill" id="mapTask"></strong><small id="progress"></small></div>
             <div class="canvas" tabindex="0" aria-label="Прокрутка схемы">
               <div id="flow" class="task-map" aria-label="Схема задачи">
                 <svg aria-hidden="true"></svg>
-                <span id="loop"></span><span id="applied" hidden>↗ Применён опыт команды</span>
+                <div class="phase"><h3>01　План</h3><div class="tier"></div></div>
+                <div class="phase"><h3>02　Разработка</h3><div class="tier developers"></div></div>
+                <div class="phase"><h3>03　Приёмка</h3>
+                  <div class="check-panel">
+                    <strong>Проверки</strong>
+                    <div class="tier"></div><div class="tier"></div><div class="tier"></div>
+                  </div>
+                </div>
+                <div class="phase"><h3>04　Результат</h3><div class="tier"></div></div>
+                <span id="loop"></span>
               </div>
             </div>
-            <div id="eventLine" role="status"></div>
-            <div id="player" class="row" hidden>
-              <button id="back" aria-label="Предыдущее событие">←</button>
-              <button id="play">Пуск</button>
-              <button id="next" aria-label="Следующее событие">→</button>
-              <input id="seek" type="range" min="0" value="0" aria-label="Событие">
+            <div id="story">
               <output id="counter" for="seek"></output>
-              <select id="speed" aria-label="Скорость воспроизведения">
-                <option value="0.5">0,5×</option><option value="1" selected>1×</option>
-                <option value="2">2×</option><option value="4">4×</option>
-              </select>
+              <div id="eventLine" role="status"></div>
+              <div id="player" hidden>
+                <div class="track">
+                  <div id="ticks" aria-hidden="true"></div>
+                  <input id="seek" type="range" min="0" value="0" aria-label="Событие">
+                </div>
+                <div class="transport">
+                  <button id="back" aria-label="Предыдущее событие">←</button>
+                  <button id="play">Пуск</button>
+                  <button id="next" aria-label="Следующее событие">→</button>
+                  <select id="speed" aria-label="Скорость воспроизведения">
+                    <option value="0.5">0,5×</option><option value="1" selected>1×</option>
+                    <option value="2">2×</option><option value="4">4×</option>
+                  </select>
+                </div>
+              </div>
+              <div class="map-options">
+                <button id="editDesign" hidden>Изменить роли</button>
+                <span id="applied" hidden>↗ Применён опыт команды</span>
+                <span id="progress"></span>
+                <div class="scale">
+                  <button id="zoomOut" aria-label="Уменьшить">−</button>
+                  <button id="fit" aria-label="Сбросить масштаб">100%</button>
+                  <button id="zoomIn" aria-label="Увеличить">+</button>
+                </div>
+              </div>
             </div>
           </div>
           <div class="full-side">
-            <details id="taskDetails"><summary>Задание</summary><h3 id="taskName"></h3></details>
             <div id="detail" hidden></div>
+            <details id="taskDetails"><summary>Задание</summary><h3 id="taskName"></h3></details>
             <details id="appointments"><summary>История назначений</summary><div id="hires"></div></details>
-            <div id="experience"></div>
             <details><summary>Обязанности специалистов</summary><div id="briefs"></div></details>
+            <a class="link" id="sourceJob" hidden></a>
+            <p id="repo"></p>
+            <div id="experience"></div>
           </div>
         </div>
       </section>
@@ -223,7 +355,21 @@
   </div>
 </main>
 <dialog id="expanded" aria-label="Полная схема">
-  <div class="row"><button id="allTeams" aria-pressed="false">Все фабрики</button><h2 class="fill">Схема фабрики</h2><button id="collapse" class="primary">Свернуть</button></div>
+  <div class="map-head">
+    <div class="wordmark">
+      <svg width="35" height="25" viewBox="0 0 40 26" aria-hidden="true">
+        <path fill="#152442" d="M0 26 14 0h8L8 26Z"/><path fill="#3155e6" d="M12 26 26 0h8L20 26Z"/><path fill="#8196ff" d="M24 26 32 11l8 15Z"/>
+      </svg>Agent Fabric
+    </div>
+    <div id="title"></div>
+    <div id="mapTools" role="group" aria-label="Режим схемы">
+      <button id="design">Устройство</button>
+      <button id="current">Сейчас</button>
+      <button id="replay">История</button>
+    </div>
+    <button id="allTeams" aria-pressed="false">Все фабрики</button>
+    <button id="collapse" aria-label="Свернуть" title="Свернуть">×</button>
+  </div>
   <div id="overview" hidden></div>
   <div id="expandedSlot"></div>
 </dialog>
