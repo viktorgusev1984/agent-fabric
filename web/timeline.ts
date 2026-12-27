@@ -1,4 +1,4 @@
-// Pure projection shared by the small map, live view and read-only replay.
+// Pure projection shared by the live view and read-only replay.
 export type Worker = {key:string;title:string;status:string};
 export type Log = {parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string};
 type Workers = Record<string,Worker[]>;

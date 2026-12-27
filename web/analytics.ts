@@ -71,8 +71,7 @@ const role = (id: string) =>
   )[id] ?? id.replace(/^developer#/, 'Разработчик ').replace(/^tester#/, 'Тестировщик ');
 type Area = 'task' | 'factory' | 'interval';
 const group: Record<Area, string> = { task: 'role', factory: 'role', interval: 'role' };
-let current: Report | undefined,
-  jobReport: Report | undefined,
+let jobReport: Report | undefined,
   all: Report[] = [],
   visible: Report[] = [],
   bins: Interval[] = [],
@@ -337,17 +336,12 @@ function taskStrip(r: Report, replay: boolean) {
     ) + coverage([r])
   );
 }
-export function renderTask(j: Job | undefined, id: string, compact: boolean, replay = false) {
+export function renderTask(j: Job | undefined, id: string, replay = false) {
   loadSettings(id);
   const r = j ? projection(j, replay) : undefined;
-  if (compact) {
-    current = r;
-    el('compactStats').innerHTML = r ? taskStrip(r, false) : '';
-    return;
-  }
   jobReport = r;
   pinned = replay;
-  el('taskSummary').hidden = el('taskBreakdown').hidden = !r;
+  el('taskMetrics').hidden = !r;
   (el('loop') as HTMLButtonElement).disabled = !r?.ops.some((o) => o.rework);
   if (!r) return;
   el('taskSummary').innerHTML = taskStrip(r, replay);
@@ -862,13 +856,13 @@ function formula() {
         .map((v, i) => (v ? units[i][0] + ' × ' + decimal(v, 6) + (i < 3 ? ' / 1 млн' : '') : ''))
         .filter(Boolean)
         .join(' + ');
-    const a = dialog('statsModal').open ? flat(visible) : (jobReport?.ops ?? []);
+    const a = !el('statsPanel').hidden ? flat(visible) : (jobReport?.ops ?? []);
     form.querySelector('output')!.textContent = form.checkValidity()
       ? (desc || 'Все ставки нулевые') +
         ' = ' +
         price(a, rr) +
         ' · ' +
-        (dialog('statsModal').open ? 'за выбранный период' : 'по задаче')
+        (!el('statsPanel').hidden ? 'за выбранный период' : 'по задаче')
       : 'Проверьте значения коэффициентов';
   };
   form.querySelector<HTMLButtonElement>('.bare')!.onclick = () => {
@@ -886,8 +880,7 @@ function formula() {
       /* in-memory preference */
     }
     d.close();
-    if (dialog('statsModal').open) render();
-    if (current) el('compactStats').innerHTML = taskStrip(current, false);
+    if (!el('statsPanel').hidden) render();
     if (jobReport) {
       el('taskSummary').innerHTML = taskStrip(jobReport, pinned);
       el('taskTable').innerHTML = breakdown([jobReport], 'task');
@@ -922,8 +915,6 @@ export function openStats(
   el('statsName').textContent = t.title;
   all = [];
   visible = [];
-  dialog('statsModal').showModal();
-  dialog('statsModal').scrollTop = 0;
   void reload();
 }
 export function initAnalytics() {
@@ -932,9 +923,8 @@ export function initAnalytics() {
   select('sort').onchange = list;
   select('measure').onchange = graph;
   el('reloadStats').onclick = reload;
-  el('closeStats').onclick = () => dialog('statsModal').close();
   new ResizeObserver(() => {
-    if (dialog('statsModal').open && el('plot').clientWidth && bins.length) graph();
+    if (!el('statsPanel').hidden && el('plot').clientWidth && bins.length) graph();
   }).observe(el('plot'));
   el('plot').onkeydown = (e) => {
     if (['Enter', ' '].includes(e.key) && e.target instanceof SVGElement && e.target.dataset.bin) {
@@ -951,7 +941,6 @@ export function initAnalytics() {
     if (data.formula !== undefined) formula();
     if (data.job) {
       dialog('interval').close();
-      dialog('statsModal').close();
       go(data.job);
     }
     if (data.bin !== undefined) interval(Number(data.bin));
