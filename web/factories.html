@@ -26,6 +26,15 @@
     .node.passed {background:var(--pale);color:#08634b;border-color:#bbe4d7}
     .node.hold {background:#fff5da;border-color:#e4ba60}
     .loop {margin:0 23% 0 24%;border:1px dashed #91a0b7;border-top:0;border-radius:0 0 14px 14px;text-align:center;color:#596b87;padding:10px 4px;font-size:13px}
+    #work {margin:20px 0 0}
+    #work h3 {margin:0 0 10px;font-size:15px}
+    #assignments {list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr));gap:10px}
+    #assignments li {border-radius:10px;padding:12px;border:1px solid var(--line);font-size:13px;min-width:0}
+    #assignments .working {border-color:var(--blue);background:#eff3ff}
+    #assignments small {display:block;margin:4px 0 8px;color:#51658a}
+    #assignments .complete small {color:#08634b}
+    #experience {padding:12px 0;border-top:1px solid var(--line);font-size:14px;margin-top:18px}
+    #experience p {margin:6px 0}
     .badges {display:flex;gap:8px;flex-wrap:wrap}
     .badges span {border-radius:6px;background:#eef2f8;padding:5px 10px;font-size:13px}
     #feed {display:grid;gap:13px;overflow:auto;max-height:460px;padding:4px 2px}
@@ -78,6 +87,11 @@
         <p id="repo"></p><div class="row"><button id="clone" class="primary">Клонировать фабрику</button><button id="editBtn">Редактировать фабрику</button></div>
         <div id="flow" class="flow" aria-label="Схема фабрики"></div>
         <div class="loop" id="loop">↶ Возврат на доработку</div>
+        <section id="work" hidden>
+          <h3 id="progress"></h3>
+          <ol id="assignments" aria-label="Назначения разработчиков"></ol>
+        </section>
+        <div id="experience"></div>
         <details><summary>Обязанности специалистов</summary><div id="briefs"></div></details>
       </section>
       <section class="card stack" id="conversation" hidden>

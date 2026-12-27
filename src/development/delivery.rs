@@ -119,6 +119,10 @@ impl Workspace<'_> {
             j.tree = base.clone();
             j.base = base;
             j.updated_base = true;
+            j.adaptation.reset();
+            j.tests.clear();
+            j.requirements.clear();
+            j.files.clear();
             j.stage = Stage::Plan;
             j.feedback.clear();
             j.log(

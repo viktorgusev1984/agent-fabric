@@ -1,6 +1,7 @@
 //! Prompt-built development teams. Only the server worker can publish changes.
 use super::*;
 use serde::{Deserialize, Serialize};
+mod adaptation;
 mod cycle;
 mod delivery;
 mod workspace;
@@ -67,6 +68,8 @@ struct Job {
     policy: String,
     #[serde(default)]
     updated_base: bool,
+    #[serde(default)]
+    adaptation: adaptation::Adaptation,
     team: String,
     rev: u64,
     state: String,
@@ -279,6 +282,7 @@ pub fn list_all(f: &Factory) -> Result<V> {
         let mut v = json!(t);
         v.as_object_mut().unwrap().remove("prompt");
         v["jobs"] = jobs.into();
+        v["experience"] = json!(adaptation::Experience::load(f, &t.id));
         teams.push(v);
     }
     let target = policy()
@@ -314,6 +318,10 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
         }
         Job {
             id: uuid::Uuid::new_v4().simple().to_string(),
+            adaptation: adaptation::Adaptation {
+                experience: adaptation::Experience::load(f, &t.id),
+                ..Default::default()
+            },
             team: t.id,
             policy: binding(&p)?,
             updated_base: false,
@@ -355,6 +363,10 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
             "message" if !matches!(j.stage, Stage::Merge | Stage::Publish) => {
                 j.messages.push(message(b)?);
                 j.feedback.clear();
+                j.adaptation.reset();
+                j.tests.clear();
+                j.requirements.clear();
+                j.files.clear();
                 ensure!(
                     j.messages.iter().map(String::len).sum::<usize>() <= 32768,
                     "Слишком длинная переписка"
@@ -426,7 +438,17 @@ fn tick(f: &Factory) -> Result<bool> {
             "Изменилась конфигурация фабрики"
         );
         let w = Workspace::open(f, &p, &j.id)?;
-        cycle::step(&t, &mut j, &w)
+        let stage = j.stage;
+        let result = cycle::step(&t, &mut j, &w);
+        if let Err(e) = &result {
+            if stage == Stage::Plan || (stage == Stage::Develop && j.feedback.is_empty()) {
+                j.feedback = e.to_string();
+            }
+            if stage == Stage::Develop && j.setback() {
+                j.retries = 0;
+            }
+        }
+        result
     })();
     match result {
         Ok(()) => {
@@ -462,6 +484,7 @@ fn tick(f: &Factory) -> Result<bool> {
     Ok(true)
 }
 pub fn worker(f: Factory) {
+    adaptation::background(f.clone());
     std::thread::spawn(move || {
         loop {
             match tick(&f) {
