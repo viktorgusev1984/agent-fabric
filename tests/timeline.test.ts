@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement} from '../dist/timeline.js';
+import {atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
 const team=['a.ts','b.ts'].map(path=>[path]);
@@ -33,6 +33,11 @@ test('retry, reassignment and review return have distinct paths in live view and
   assert.deepEqual(rows.flat().filter(c=>c.state==='active').map(c=>c.key),['tester#1']);
   assert.equal(rows[3][0].status,'Ожидает');
   assert.equal(movement({...retry,from:'test',kind:'rework'}),'rework');
+  const legacy={...atFrame(source,retry),history:[{role:'system'}]};
+  assert.equal(movementTitle(handoffRows(roles,legacy),legacy),'↻ Повтор · Разработчик 2');
+  assert.equal(movementTitle(rows,{...atFrame(source,assign),history:[{role:'tester#1'}]}),'Руководитель → Тестировщик 1');
+  const check={...legacy,timeline:[{...retry,kind:'rework',from:'check'}],history:[{role:'tester'}]};
+  assert.equal(movementTitle(handoffRows(roles,check),check),'Общие проверки → Разработка');
 });
 
 test('seeking restores the original split and hides future results without mutating live state',()=>{
@@ -182,6 +187,7 @@ test('four visual phases keep all workers and the actual rejecting reviewer',()=
   const source={...job,timeline:[prev,reject],history:[...job.history,{role:'audit',kind:'rework'}]};
   const rows=handoffRows(roles,atFrame(source,reject));
   assert.deepEqual(rows[4].map(c=>c.state),['passed','returned']);
+  assert.equal(movementTitle(rows,source),'Аудитор → Разработка');
   assert.deepEqual(rows[1].map(c=>c.state),['hold','hold']);
   assert.equal(rows[5][0].state,'');
   assert.equal(prev.workers.critic[1].status,'failed');

@@ -1,6 +1,6 @@
 import {badge,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,type Card,type Frame,type Job} from './timeline.js';
+import {atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
 import type {Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type Team={lead_model?:string;projects?:{id:string;repository:string;base:string}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
@@ -356,10 +356,7 @@ function paint(animate:boolean|Frame=false){
   btn('editDesign').disabled=t.jobs.some(x=>!['merged','stopped'].includes(x.state));
   el('player').hidden=!replay;
   el('repo').textContent=[j?.target?.repository??t.repository,j?.target?.base??t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
-  const actor=rows.flat().find(c=>c.key===j?.history.at(-1)?.role)?.title;
-  const step=action==='retry'?'↻ Повтор'+(actor?' · '+actor:''):
-    action==='handoff'?'Руководитель → '+(actor??'Специалист'):
-    action==='rework'?(actor??labels[frame?.from??'']??'Проверка')+' → Доработка':'';
+  const step=movementTitle(rows,j);
   el('state').textContent=step||(j?label(j):'Состав команды');
   el('jobRef').hidden=!j;
   el('jobRef').textContent=j?'#'+j.id.slice(0,6):'';
@@ -368,7 +365,7 @@ function paint(animate:boolean|Frame=false){
   el('taskDetails').hidden=design;
   el('mapTask').textContent=design?'Маршрут задачи':j?.messages[0]?.slice(0,100)??'Фоновая задача';
   staffing(t,j);
-  renderTask(j,t.id,replay);
+  renderTask(j,t.id,replay,!!action);
   const used=j?.history.some(e=>e.kind==='experience');
   el('applied').hidden=!used;
   el('learning').hidden=replay;
@@ -409,8 +406,9 @@ function paint(animate:boolean|Frame=false){
       seek.style.setProperty('--pointer',getComputedStyle(heading).color);
       const stride=Math.ceil(events.length/(verticalLayout.matches?14:36));
       ticks.replaceChildren(...events.flatMap((e,n)=>{
-        if(n%stride&&n!==total&&e.kind!=='rework'&&e.kind!=='experience')return [];
-        const dot=node('i','',e.kind+(n<=index?' visited':''));
+        const event=movement(e);
+        if(n%stride&&n!==total&&!event&&e.kind!=='experience')return [];
+        const dot=node('i','',(event??e.kind)+(n<=index?' visited':''));
         dot.style.left=(n/total*100)+'%';
         return [dot];
       }));

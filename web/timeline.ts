@@ -56,6 +56,25 @@ export function movement(f?:Frame){
   if(f?.kind==='handoff'||f?.kind==='rework')return f.kind;
 }
 
+export function movementTitle(rows:Card[][],j?:Job){
+  const frame=j?.timeline?.at(-1);
+  if(!frame)return '';
+  const action=movement(frame);
+  if(action==='rework'){
+    // Automated checks used to log their result under the tester role.
+    const origin=frame.from??'';
+    const rejected=rows[column(origin)]?.filter(c=>c.state==='returned').map(c=>c.title);
+    return (rejected?.join(', ')||labels[origin]||'Проверка')+' → Разработка';
+  }
+  const role=j?.history.at(-1)?.role;
+  const actor=role==='system'&&action==='retry'?
+    rows[column(frame.stage)]?.filter(c=>c.state==='failed').map(c=>c.title).join(', '):
+    rows.flat().find(c=>c.key===role)?.title;
+  if(action==='retry')return '↻ Повтор'+(actor?' · '+actor:'');
+  if(action==='handoff')return 'Руководитель → '+(actor??'Специалист');
+  return '';
+}
+
 // Узлы планирования последовательны. Только последний связан с разработчиками.
 export function planRoute<T>(nodes:T[]){
   return {
