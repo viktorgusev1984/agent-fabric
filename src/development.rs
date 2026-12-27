@@ -215,6 +215,51 @@ fn clone(f: &Factory, b: &V) -> Result<V> {
     result.as_object_mut().unwrap().remove("prompt");
     Ok(result)
 }
+fn update_team(
+    db: &Connection,
+    id: &str,
+    title: &str,
+    roles: BTreeMap<String, String>,
+) -> Result<Team> {
+    let tx = engine::transaction(db)?;
+    let mut t = team(&tx, id)?;
+    let open = tx
+        .prepare("SELECT 1 FROM dev_jobs WHERE team=? AND state NOT IN ('merged','stopped')")?
+        .exists([&t.id])?;
+    ensure!(!open, "У фабрики есть открытая или приостановленная задача");
+    let title = title.trim();
+    ensure!(!title.is_empty() && title.len() < 512, "Проверьте название");
+    ensure!(
+        roles.len() <= 10
+            && ["lead", "developer", "tester", "critic"]
+                .iter()
+                .all(|s| roles.contains_key(*s))
+            && roles
+                .iter()
+                .all(|(k, s)| re!("^[a-z][a-z0-9_-]{0,40}$").is_match(k)
+                    && !s.trim().is_empty()
+                    && s.len() <= 4096),
+        "Нужны руководитель, разработчик, тестировщик и критик"
+    );
+    t.title = title.into();
+    t.roles = roles;
+    tx.execute(
+        "UPDATE dev_teams SET doc=? WHERE id=?",
+        params![serde_json::to_vec(&t)?, t.id],
+    )?;
+    tx.commit()?;
+    Ok(t)
+}
+fn update(f: &Factory, b: &V) -> Result<V> {
+    let db = f.db()?;
+    let roles: BTreeMap<String, String> = serde_json::from_value(b["roles"].clone())?;
+    let team_id = text(&b["team"])?;
+    let title = text(&b["title"])?;
+    let t = update_team(&db, team_id, title, roles)?;
+    let mut result = json!(t);
+    result.as_object_mut().unwrap().remove("prompt");
+    Ok(result)
+}
 pub fn list_all(f: &Factory) -> Result<V> {
     let db = f.db()?;
     let mut teams = vec![];
@@ -450,6 +495,12 @@ pub fn tools() -> V {
             "",
         ),
         (
+            "update",
+            "Edit a development factory: change its title and role instructions in place. Rejected while the team has an open or paused job. Does not change model, prompt, jobs or history.",
+            "team title roles",
+            "",
+        ),
+        (
             "start",
             "Start autonomous implementation of explicit owner requirements including GitHub PR and merge. Use the existing factory's team ID. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
@@ -486,7 +537,11 @@ pub fn tools() -> V {
             .split_whitespace()
             .chain(optional.split_whitespace())
         {
-            props[key] = json!({"type":if key=="rev"{"integer"}else{"string"}});
+            if key == "roles" {
+                props[key] = json!({"type":"object","additionalProperties":{"type":"string"}});
+            } else {
+                props[key] = json!({"type":if key=="rev"{"integer"}else{"string"}});
+            }
         }
         tools.push(json!({"name":format!("factory_{name}"),"description":description,
             "inputSchema":{"type":"object","properties":props,"required":keys,"additionalProperties":false}}));
@@ -504,6 +559,7 @@ pub fn dispatch(f: &Factory, action: &str, b: &V) -> Result<V> {
         "list" => list_all(f),
         "status" => status(f, text(&b["job"])?),
         "clone" => clone(f, b),
+        "update" => update(f, b),
         _ => submit(f, action, b),
     }
 }
@@ -565,5 +621,111 @@ mod tests {
         assert_eq!(original.roles, source.roles);
         assert_eq!(original.model, source.model);
         assert_eq!(original.prompt, source.prompt);
+    }
+    fn seed_team() -> (Connection, Team) {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE dev_teams(id TEXT PRIMARY KEY, doc BLOB);
+             CREATE TABLE dev_jobs(id TEXT PRIMARY KEY, team TEXT, rev INTEGER, state TEXT, doc BLOB);",
+        )
+        .unwrap();
+        let source = Team {
+            id: "source".into(),
+            repository: "owner/repo".into(),
+            base: "main".into(),
+            model: json!({"client":"http","model":"m"}),
+            prompt: "секрет".into(),
+            source: json!({"name":"a","id":"b","revision":1,"purpose":"p"}),
+            title: "Оригинал".into(),
+            roles: BTreeMap::from([
+                ("lead".into(), "ведёт".into()),
+                ("developer".into(), "пишет".into()),
+                ("tester".into(), "проверяет".into()),
+                ("critic".into(), "критикует".into()),
+            ]),
+        };
+        db.execute(
+            "INSERT INTO dev_teams VALUES(?,?)",
+            params![source.id, serde_json::to_vec(&source).unwrap()],
+        )
+        .unwrap();
+        (db, source)
+    }
+    fn roles4() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("lead".into(), "ведёт".into()),
+            ("developer".into(), "пишет".into()),
+            ("tester".into(), "проверяет".into()),
+            ("critic".into(), "критикует".into()),
+        ])
+    }
+    #[test]
+    fn update_team_in_place() {
+        let (db, source) = seed_team();
+        let mut roles = roles4();
+        roles.insert("security".into(), "проверяет безопасность".into());
+        let updated = update_team(&db, "source", "Новое название", roles).unwrap();
+        assert_eq!(updated.id, source.id);
+        assert_eq!(updated.title, "Новое название");
+        assert_eq!(updated.repository, source.repository);
+        assert_eq!(updated.base, source.base);
+        assert_eq!(updated.model, source.model);
+        assert_eq!(updated.source, source.source);
+        assert_eq!(updated.prompt, source.prompt);
+        assert_eq!(updated.roles.len(), 5);
+        let saved = team(&db, "source").unwrap();
+        assert_eq!(saved.title, "Новое название");
+        assert_eq!(saved.roles["lead"], "ведёт");
+        assert_eq!(saved.roles["security"], "проверяет безопасность");
+        assert_eq!(saved.model, source.model);
+    }
+    #[test]
+    fn update_team_rejects_open_or_paused_job() {
+        let (db, _) = seed_team();
+        for state in ["running", "paused"] {
+            db.execute(
+                "INSERT INTO dev_jobs(id,team,rev,state,doc) VALUES(?,?,?,?,?)",
+                params![format!("job_{state}"), "source", 1, state, b"{}"],
+            )
+            .unwrap();
+            let err = match update_team(&db, "source", "Название", roles4()) {
+                Ok(_) => "ожидалась ошибка".to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("открытая или приостановленная"),
+                "{state}: {err}"
+            );
+            db.execute("DELETE FROM dev_jobs", []).unwrap();
+        }
+        db.execute(
+            "INSERT INTO dev_jobs(id,team,rev,state,doc) VALUES('j','source',1,'merged',?)",
+            params![b"{}"],
+        )
+        .unwrap();
+        update_team(&db, "source", "После merge", roles4()).unwrap();
+        let saved = team(&db, "source").unwrap();
+        assert_eq!(saved.title, "После merge");
+    }
+    #[test]
+    fn update_team_rejects_bad_input_and_keeps_data() {
+        let (db, _) = seed_team();
+        let mut many = roles4();
+        for i in 0..7 {
+            many.insert(format!("extra{i}"), "роль".into());
+        }
+        assert!(many.len() > 10);
+        assert!(update_team(&db, "source", "Название", many).is_err());
+        assert!(update_team(&db, "source", "   ", roles4()).is_err());
+        let mut empty = roles4();
+        empty.insert("developer".into(), " ".into());
+        assert!(update_team(&db, "source", "Название", empty).is_err());
+        let mut bad = roles4();
+        bad.insert("Bad Key!".into(), "роль".into());
+        assert!(update_team(&db, "source", "Название", bad).is_err());
+        let saved = team(&db, "source").unwrap();
+        assert_eq!(saved.title, "Оригинал");
+        assert_eq!(saved.roles.len(), 4);
+        assert_eq!(saved.model, json!({"client":"http","model":"m"}));
     }
 }

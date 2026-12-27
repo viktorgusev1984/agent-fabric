@@ -59,6 +59,77 @@ function conversation(t:Team,j?:Job){
   el('submit').textContent=newJob?'Поставить задачу':'Уточнить';
   el('consent').textContent=newJob?'Передать требования и нужные файлы модели, открыть PR и автоматически слить в '+t.repository+' · '+t.base:'Команда пересмотрит критерии с учётом сообщения.';
 }
+const BASE=['lead','developer','tester','critic'];
+let editing=false;
+function roleRow(key:string,label:string,text:string,canDelete:boolean){
+  const wrap=document.createElement('div');wrap.className='role';
+  const lab=document.createElement('label');
+  lab.append(node('span',label),node('small',key));
+  const area=document.createElement('textarea');area.value=text;area.required=true;area.rows=3;
+  area.dataset.key=key;
+  lab.append(area);wrap.append(lab);
+  if(canDelete){
+    const del=document.createElement('button');
+    del.type='button';del.className='danger';del.textContent='Удалить';
+    del.onclick=()=>wrap.remove();
+    wrap.append(del);
+  }
+  return wrap;
+}
+function openEdit(){
+  if(!team||editing||busy)return;
+  if(team.jobs.some(x=>!['merged','stopped'].includes(x.state))){
+    el('error').textContent='Нельзя редактировать команду, пока у неё есть открытая или приостановленная задача.';
+    return;
+  }
+  editing=true;
+  (el('editTitle') as HTMLInputElement).value=team.title;
+  el('editRoles').replaceChildren(...Object.entries(team.roles).map(([k,v])=>roleRow(k,(names[k]??'Специалист'),v,BASE.includes(k)?false:true)));
+  el('editError').textContent='';
+  (el('addSlug') as HTMLInputElement).value='';
+  el('edit').hidden=false;el('create').hidden=true;
+  (el('editTitle') as HTMLInputElement).focus();
+}
+function closeEdit(){editing=false;el('edit').hidden=true}
+function addRole(){
+  const slugEl=el('addSlug') as HTMLInputElement;
+  const slug=slugEl.value.trim();
+  const err=el('editError');
+  if(!/^[a-z][a-z0-9_-]{0,40}$/.test(slug)){err.textContent='Ключ специалиста: 1–41 символ, строчные латинские буквы, цифры, дефис или подчёркивание, начинается с буквы.';return}
+  const keys=[...el('editRoles').querySelectorAll<HTMLTextAreaElement>('textarea')].map(a=>a.dataset.key!.toLowerCase());
+  if(keys.includes(slug.toLowerCase())){err.textContent='Специалист с ключом «'+slug+'» уже есть в команде.';return}
+  if(keys.length>=10){err.textContent='В команде не может быть больше 10 ролей.';return}
+  err.textContent='';
+  el('editRoles').append(roleRow(slug,'Специалист','',true));
+  slugEl.value='';
+}
+async function saveEdit(){
+  if(busy)return;
+  const err=el('editError');err.textContent='';
+  const title=(el('editTitle') as HTMLInputElement).value.trim();
+  if(!title){err.textContent='Название не может быть пустым.';return}
+  if((el('addSlug') as HTMLInputElement).value.trim()){err.textContent='Добавьте или очистите введённый ключ нового специалиста, затем сохраните.';return}
+  const roles:Record<string,string>={};
+  const seen:string[]=[];
+  for(const area of el('editRoles').querySelectorAll<HTMLTextAreaElement>('textarea')){
+    const key=(area.dataset.key||'').trim();
+    const text=area.value.trim();
+    if(!key||seen.includes(key.toLowerCase())){err.textContent='Ключи ролей не должны повторяться.';return}
+    if(!text){err.textContent='Инструкция для «'+key+'» не может быть пустой.';return}
+    seen.push(key.toLowerCase());roles[key]=text;
+  }
+  if(Object.keys(roles).length>10){err.textContent='В команде не может быть больше 10 ролей.';return}
+  if(!BASE.every(k=>k in roles)){err.textContent='Обязательные роли lead, developer, tester, critic должны оставаться в команде.';return}
+  busy=true;++epoch;
+  const buttons=document.querySelectorAll<HTMLButtonElement>('button');
+  buttons.forEach(b=>b.disabled=true);
+  el('live').textContent='Сохраняю…';
+  try{
+    await request('factories/update',{team:team!.id,title,roles});
+    closeEdit();
+  }catch(e){err.textContent=String(e)}
+  finally{busy=false;buttons.forEach(b=>b.disabled=false);await refresh();if(team)diagram(team,job)}
+}
 async function refresh(){
   const ticket=++epoch;
   try{
@@ -70,6 +141,7 @@ async function refresh(){
     const j=current?(job?.id===current.id&&job.rev===current.rev?job:await request<Job>('factories/'+current.id)):undefined;
     if(ticket!==epoch)return;
     const setup=creating||!t;
+    if(setup||editing&&team?.id!==t.id)closeEdit();
     el('teams').replaceChildren(...data.teams.map(x=>item(x.id,x.title,x.jobs.length?label(x.jobs[0]):x.repository,!setup&&x.id===t.id)));
     if(!data.teams.length)el('teams').textContent='Пока нет фабрик';
     el('jobsCard').hidden=el('diagram').hidden=el('conversation').hidden=setup;
@@ -80,7 +152,7 @@ async function refresh(){
       if(team?.id!==t.id||job?.id!==j?.id)input('message').value='';
       el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
-      if(job!==j||team?.id!==t.id){diagram(t,j);conversation(t,j)}
+      if(job!==j||team?.id!==t.id||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles)){diagram(t,j);conversation(t,j)}
       team=t;job=j;
     }
     el('live').textContent='Обновлено '+new Date().toLocaleTimeString('ru');
@@ -104,6 +176,10 @@ el('create').onsubmit=e=>{
   e.preventDefault();
   void send('create',{message:input('prompt').value,client:select('client').value,agent:select('agent').value||undefined});
 };
+el('editBtn').onclick=()=>openEdit();
+el('cancel').onclick=()=>closeEdit();
+el('addRole').onclick=()=>addRole();
+el('edit').onsubmit=e=>{e.preventDefault();void saveEdit()};
 el('send').onsubmit=e=>{
   e.preventDefault();
   const message=input('message').value;
