@@ -88,6 +88,9 @@ mod tests {
         assert_eq!(w.requested_files(&mixed)?, paths);
         assert!(w.requested_files(&mixed[2..])?.is_empty());
         assert!(w.requested_files(&["../src/ok.rs".into()]).is_err());
+        let outside = ["Cargo.toml".into(), public.into()];
+        assert_eq!(w.requested_files(&outside)?, [public]);
+        assert!(w.read(&outside).is_err());
         assert!(w.read(&mixed).is_err());
         w.safe(include_str!("workspace.rs"))?;
         assert!(

@@ -602,7 +602,7 @@ test('protected optional context keeps the assignment and empty work returns to 
   const pass={verdicts:[true],reason:'ok'};
   answers.push(...[
     {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
-    plan,{files:['extra.ts']},{ready:true},plan,
+    plan,{files:['extra.ts','outside.ts']},{ready:true},plan,
     {summary:'edit',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},pass,pass
   ].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
@@ -613,6 +613,7 @@ test('protected optional context keeps the assignment and empty work returns to 
   assert.deepEqual(steps[2].context.files,{'index.ts':'initial'});
   assert.ok(!JSON.stringify([calls,done.history]).includes('untouched'));
   assert.ok(!JSON.stringify([calls,done.history]).includes('extra.ts'));
+  assert.ok(!JSON.stringify([calls,done.history]).includes('outside.ts'));
   assert.equal(done.history.filter((e:any)=>e.kind==='empty_patch').length,1);
   assert.ok(!done.history.some((e:any)=>e.kind==='rework'));
   assert.equal(git('show',done.merged+':index.ts'),'fixed');
@@ -1307,6 +1308,37 @@ if (args[0]==='exec') {
 `, { mode: 0o700 });
   return { dir, profiles, save, settings, cli };
 }
+
+test('development auto-edit requires an explicit profile and retains tool isolation', t => {
+  const {dir,profiles,settings}=native(t);
+  const policy=join(dir,'policy.json');
+  writeFileSync(policy,JSON.stringify({
+    repository:'example/project',base:'main',paths:['src/'],check:['/bin/true']
+  }));
+  const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}};
+  writeFileSync(profiles.clients.work.bin,`#!/usr/bin/env node
+const fs=require('node:fs');
+fs.readFileSync(0);
+fs.writeFileSync(${JSON.stringify(join(dir,'args'))},JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify([{type:'result',subtype:'success',is_error:false,
+  result:${JSON.stringify(JSON.stringify(team))},stats:{tools:{totalCalls:0}}}]));
+`);
+  for(const name of ['','other','other,work']){
+    const result=JSON.parse(execFileSync(bin,['--home',dir,'mcp','--development'],{
+      env:{...settings,FABRIC_DEVELOPMENT_FILE:policy,FABRIC_DEVELOPMENT_AUTO_EDIT:name},
+      encoding:'utf8',input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',
+        params:{name:'factory_create',arguments:{message:'Build software',client:'work'}}})+'\n'
+    })).result;
+    assert.ok(!result.isError);
+    const args=JSON.parse(read(join(dir,'args')));
+    const i=args.indexOf('--approval-mode');
+    assert.equal(i!==-1,name==='other,work');
+    if(i!==-1)assert.equal(args[i+1],'auto-edit');
+    assert.ok(args.includes('--safe-mode'));
+    assert.equal(args[args.indexOf('--max-tool-calls')+1],'0');
+    assert.equal(args[args.indexOf('--max-session-turns')+1],'1');
+  }
+});
 
 test('native projects keep generation isolated and require paired CLI evidence for every run', t => {
   const {dir,profiles,cli,save,settings}=native(t);
