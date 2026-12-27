@@ -175,6 +175,9 @@ impl<'a> Workspace<'a> {
         let mut data = BTreeMap::new();
         let files = self.files()?;
         for s in paths {
+            if optional && valid(s) && !self.allowed(s) {
+                continue;
+            }
             ensure!(self.allowed(s), "Файл за пределами проекта");
             if let Err(e) = self.safe(s) {
                 if optional {

@@ -502,7 +502,7 @@ fn develop(
             context["assignment"] = json!({"part":i+1,"your_files":files,"plan":a.parts});
             "Implement ONLY the assigned part using the provided files. Other developers handle the other parts. Do not request or edit files outside this assignment."
         } else if a.context_limited {
-            "Some requested files are protected. Implement using only the supplied files. Do not request more files or reconstruct protected content."
+            "Some requested files are protected or outside the project. Implement using only the supplied files. Do not request more files or reconstruct protected content."
         } else {
             "Implement the task now. If needed first request different files with {\"files\":[\"...\"]}."
         };
@@ -560,7 +560,7 @@ fn develop(
                             j.adaptation.context_limited = true;
                             j.log(
                                 &role,
-                                "Часть контекста защищена. Продолжаю с проверенными файлами.",
+                                "Часть контекста недоступна. Продолжаю с проверенными файлами.",
                             );
                             return Ok(());
                         }

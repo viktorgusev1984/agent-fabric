@@ -602,7 +602,7 @@ test('protected optional context keeps the assignment and empty work returns to 
   const pass={verdicts:[true],reason:'ok'};
   answers.push(...[
     {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
-    plan,{files:['extra.ts']},{ready:true},plan,
+    plan,{files:['extra.ts','outside.ts']},{ready:true},plan,
     {summary:'edit',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},pass,pass
   ].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
@@ -613,6 +613,7 @@ test('protected optional context keeps the assignment and empty work returns to 
   assert.deepEqual(steps[2].context.files,{'index.ts':'initial'});
   assert.ok(!JSON.stringify([calls,done.history]).includes('untouched'));
   assert.ok(!JSON.stringify([calls,done.history]).includes('extra.ts'));
+  assert.ok(!JSON.stringify([calls,done.history]).includes('outside.ts'));
   assert.equal(done.history.filter((e:any)=>e.kind==='empty_patch').length,1);
   assert.ok(!done.history.some((e:any)=>e.kind==='rework'));
   assert.equal(git('show',done.merged+':index.ts'),'fixed');
