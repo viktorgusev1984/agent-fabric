@@ -122,13 +122,20 @@ pub(super) struct Worker {
     pub(super) outcome: Outcome,
 }
 
+#[derive(Default)]
+pub(super) struct Allocation {
+    pub(super) selected: Vec<usize>,
+    pub(super) resolved: BTreeMap<String, u8>,
+    pub(super) guidance: BTreeMap<u8, Vec<String>>,
+}
+
 impl Worker {
     // Сначала проверяется весь новый состав. Ошибка не меняет старые результаты.
     pub(super) fn assign(
         current: &[Self],
         additions: Vec<Assignment>,
         allowed: &[String],
-    ) -> Result<(Vec<Self>, Vec<usize>)> {
+    ) -> Result<(Vec<Self>, Allocation)> {
         ensure!(
             (1..=LIMIT).contains(&additions.len()),
             "Проверьте число назначений"
@@ -149,14 +156,86 @@ impl Worker {
                 next[i] = worker;
                 i
             } else {
-                ensure!(next.len() < LIMIT, "Исчерпан лимит временных назначений");
                 next.push(worker);
                 next.len() - 1
             };
             selected.push(i);
         }
-        Self::validate(&next, allowed)?;
-        Ok((next, selected))
+        // Resolve every contested file against the original scopes before
+        // trimming any of them. A narrower request wins ties between new
+        // developers, regardless of the order in the lead's response.
+        let mut allocation = Allocation::default();
+        for path in allowed {
+            let writers: Vec<_> = next
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    w.assignment.role == Role::Developer && w.assignment.files.contains(path)
+                })
+                .collect();
+            if writers.len() < 2 {
+                continue;
+            }
+            let (owner, worker) = *writers
+                .iter()
+                .min_by_key(|(i, w)| {
+                    let edited = matches!(&w.outcome, Outcome::Proposed { edits, .. }
+                    if edits.iter().any(|e| e.path == *path));
+                    (
+                        !edited,
+                        !selected.contains(i),
+                        w.assignment.files.len(),
+                        w.assignment.slot,
+                    )
+                })
+                .unwrap();
+            let slot = worker.assignment.slot;
+            allocation.resolved.insert(path.clone(), slot);
+            for (i, other) in writers {
+                if i != owner && selected.contains(&i) {
+                    let notes = allocation.guidance.entry(slot).or_default();
+                    if !notes.contains(&other.assignment.instructions) {
+                        notes.push(other.assignment.instructions.clone());
+                    }
+                }
+            }
+        }
+        // A superseded failure must not veto a replacement's patch. If only
+        // part of the failed scope moved, retry its remainder in this batch.
+        for (i, worker) in next.iter_mut().enumerate() {
+            let a = &mut worker.assignment;
+            if a.role != Role::Developer {
+                continue;
+            }
+            let n = a.files.len();
+            a.files.retain(|p| {
+                allocation
+                    .resolved
+                    .get(p)
+                    .is_none_or(|&slot| slot == a.slot)
+            });
+            if !a.files.is_empty() && n != a.files.len() && worker.rejected() {
+                worker.outcome = Outcome::Pending;
+                selected.push(i);
+            }
+        }
+        // Remap the lead's execution order after removing empty assignments.
+        let mut indices = vec![None; next.len()];
+        let mut workers = Vec::new();
+        for (i, worker) in next.into_iter().enumerate() {
+            if !worker.assignment.files.is_empty() {
+                indices[i] = Some(workers.len());
+                workers.push(worker);
+            }
+        }
+        Self::validate(&workers, allowed)?;
+        allocation.selected = selected.into_iter().filter_map(|i| indices[i]).collect();
+        if !allocation.resolved.is_empty() {
+            allocation
+                .selected
+                .sort_by_key(|&i| workers[i].assignment.role != Role::Developer);
+        }
+        Ok((workers, allocation))
     }
 
     pub(super) fn validate(workers: &[Self], allowed: &[String]) -> Result<()> {

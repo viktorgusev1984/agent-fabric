@@ -1,5 +1,5 @@
 use super::temporary_workers::{
-    Assignment, Files, Model, Outcome, Role, Worker, valid_scope, valid_text,
+    Allocation, Assignment, Files, Model, Outcome, Role, Worker, valid_scope, valid_text,
 };
 use super::*;
 
@@ -20,6 +20,8 @@ struct Attempt {
     input: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     worker_inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    resolved: BTreeMap<String, u8>,
     before: String,
     after: Option<String>,
     strategy: String,
@@ -47,6 +49,19 @@ pub(super) struct RecoveryPlan {
 }
 
 impl RecoveryPlan {
+    // Older versions paused on valid replacements because the failed
+    // developers still owned their files. Retain the roster for the lead.
+    pub(super) fn resume_after_invalid_assignment(mut self) -> Option<Self> {
+        if self.attempts.last()?.strategy != "invalid"
+            || !self.temporary.iter().any(Worker::rejected)
+        {
+            return None;
+        }
+        self.attempts.clear();
+        self.paused = None;
+        Some(self)
+    }
+
     // Учитываем итог проверенных правок, а не состав назначения или порядок замен.
     fn proposal_effect(worker: &Worker, snapshot: &Files) -> Option<Files> {
         let Outcome::Proposed { edits, .. } = &worker.outcome else {
@@ -110,13 +125,13 @@ impl RecoveryPlan {
         Worker::validate(&self.temporary, &self.files)
     }
 
-    fn apply(&mut self, decision: Decision, feedback: &str) -> Result<(Vec<usize>, String)> {
+    fn apply(&mut self, decision: Decision, feedback: &str) -> Result<(Allocation, String)> {
         match decision {
             Decision::Assign { assignments } => {
-                let (next, selected) = Worker::assign(&self.temporary, assignments, &self.files)?;
+                let (next, allocation) = Worker::assign(&self.temporary, assignments, &self.files)?;
                 self.temporary = next;
                 self.attempts.last_mut().unwrap().strategy = "assign".into();
-                Ok((selected, feedback.into()))
+                Ok((allocation, feedback.into()))
             }
             Decision::Rework { files, reason } => {
                 ensure!(
@@ -128,13 +143,19 @@ impl RecoveryPlan {
                     self.temporary[i].outcome = Outcome::Pending;
                 }
                 self.attempts.last_mut().unwrap().strategy = "rework".into();
-                Ok((selected, format!("{feedback}\n{reason}")))
+                Ok((
+                    Allocation {
+                        selected,
+                        ..Default::default()
+                    },
+                    format!("{feedback}\n{reason}"),
+                ))
             }
             Decision::Pause { reason } => {
                 ensure!(valid_text(&reason), "Укажите причину паузы");
                 self.attempts.last_mut().unwrap().strategy = "pause".into();
                 self.paused = Some(reason);
-                Ok((vec![], String::new()))
+                Ok((Allocation::default(), String::new()))
             }
         }
     }
@@ -187,13 +208,14 @@ impl RecoveryPlan {
                 .refusals
                 .push(failure("invalid_response"));
         })?;
-        let (selected, diagnostic) = self.apply(decision, feedback).inspect_err(|_| {
+        let (allocation, diagnostic) = self.apply(decision, feedback).inspect_err(|_| {
             self.attempts[index]
                 .refusals
                 .push(failure("invalid_decision"));
         })?;
         let attempt = &mut self.attempts[index];
-        for i in selected {
+        attempt.resolved = allocation.resolved;
+        for i in allocation.selected {
             // Проверяющий видит предложенные к этому моменту изменения, но не
             // может менять исходное дерево или область своего назначения.
             let mut preview = None;
@@ -212,11 +234,19 @@ impl RecoveryPlan {
             // обратную связь и содержимое только назначенных файлов.
             let mut input = String::new();
             let mut failure = "invalid_response";
+            let mut feedback = diagnostic.clone();
+            if worker.assignment.role == Role::Developer
+                && let Some(notes) = allocation.guidance.get(&worker.assignment.slot)
+            {
+                feedback
+                    .push_str("\nУчти смежные инструкции только в пределах назначенных файлов.\n");
+                feedback.push_str(&notes.join("\n"));
+            }
             let fingerprint = worker.execute(
                 team,
                 &self.criteria,
                 preview.as_ref().unwrap_or(snapshot),
-                &diagnostic,
+                &feedback,
                 &mut |profile, rule, data| {
                     input = hash(&json!([profile, rule, data]));
                     model(profile, rule, data).inspect_err(|_| failure = "transport")
@@ -291,6 +321,7 @@ impl RecoveryPlan {
         self.attempts.push(Attempt {
             input: input.clone(),
             worker_inputs: vec![],
+            resolved: BTreeMap::new(),
             before: before.clone(),
             after: None,
             strategy: "invalid".into(),
@@ -574,6 +605,126 @@ mod tests {
     }
 
     #[test]
+    fn new_slots_take_over_failed_scopes_even_after_legacy_pause() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let pair = |first| {
+            assign(vec![
+                assignment("developer", first, "a.rs"),
+                assignment("developer", first + 1, "b.rs"),
+            ])
+        };
+        run(&mut plan, &team, &files, vec![pair(1), V::Null, V::Null])?;
+        assert!(plan.temporary.iter().all(Worker::rejected));
+        // A pre-upgrade pause kept the failed slots and two invalid attempts.
+        let mut invalid = plan.attempts[0].clone();
+        invalid.strategy = "invalid".into();
+        plan.attempts.extend([invalid.clone(), invalid]);
+        plan.pause_exhausted();
+        let saved: RecoveryPlan = serde_json::from_value(json!(plan))?;
+        let mut plan = saved.resume_after_invalid_assignment().unwrap();
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                pair(3),
+                json!({"summary":"fix","edits":[{"path":"a.rs","old":"a","new":"A"}]}),
+                json!({"ready":true}),
+            ],
+        )?;
+        assert_eq!(plan.attempts.len(), 1);
+        assert_eq!(json!(plan.attempts[0].resolved), json!({"a.rs":3,"b.rs":4}));
+        assert_eq!(Worker::affected(&plan.temporary, &plan.files)?, [0, 1]);
+        assert_eq!(plan.temporary.len(), 2);
+        assert!(!plan.temporary.iter().any(Worker::rejected));
+        assert!(plan.paused.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_new_assignments_keep_one_writer_and_review_the_final_result() -> Result<()> {
+        for reverse in [false, true] {
+            let (mut plan, team, files) = fixture();
+            let mut first = assignment("developer", 1, "a.rs");
+            first["instructions"] = json!("Исправить расчёт");
+            let mut second = assignment("developer", 2, "a.rs");
+            second["instructions"] = json!("Обработать ноль");
+            let mut devs = vec![first, second];
+            if reverse {
+                devs.reverse()
+            }
+            devs.insert(0, assignment("tester", 1, "a.rs"));
+            let mut calls = vec![];
+            plan.attempt(&team, &files, "Замечание", &mut |_, _, data| {
+                let a = &data["assignment"];
+                calls.push(a["role"].clone());
+                match a["role"].as_str() {
+                    None => Ok(assign(devs.clone())),
+                    Some("developer") => {
+                        assert_eq!(a["slot"], 1);
+                        assert!(
+                            data["feedback"]
+                                .as_str()
+                                .unwrap()
+                                .contains("Обработать ноль")
+                        );
+                        Ok(json!({"summary":"fix","edits":[{"path":"a.rs","old":"a","new":"A"}]}))
+                    }
+                    _ => {
+                        assert_eq!(data["files"], json!({"a.rs":"A"}));
+                        Ok(json!({"verdicts":[true,true],"reason":"ok"}))
+                    }
+                }
+            })?;
+            assert_eq!(json!(calls), json!([null, "developer", "tester"]));
+            assert_eq!(plan.attempts[0].resolved["a.rs"], 1);
+            assert!(plan.attempts[0].refusals.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_takeover_retries_only_the_remainder_and_preserves_proposals() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let mut both = assignment("developer", 1, "a.rs");
+        both["files"] = json!(["a.rs", "b.rs"]);
+        run(&mut plan, &team, &files, vec![assign(vec![both]), V::Null])?;
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![assignment("developer", 3, "a.rs")]),
+                json!({"summary":"fix","edits":[{"path":"a.rs","old":"a","new":"A"}]}),
+                json!({"ready":true}),
+            ],
+        )?;
+        assert_eq!(plan.temporary[0].assignment.files, ["b.rs"]);
+        assert!(matches!(plan.temporary[0].outcome, Outcome::Ready));
+        let proposal = json!(plan.temporary[1]);
+        let mut both = assignment("developer", 4, "b.rs");
+        both["files"] = json!(["a.rs", "b.rs"]);
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![both]),
+                json!({"summary":"fix","edits":[{"path":"b.rs","old":"b","new":"B"}]}),
+            ],
+        )?;
+        assert_eq!(json!(plan.temporary[0]), proposal);
+        assert_eq!(plan.temporary[1].assignment.files, ["b.rs"]);
+        assert_eq!(plan.attempts[2].worker_inputs.len(), 1);
+        assert!(
+            plan.temporary
+                .iter()
+                .all(|w| matches!(w.outcome, Outcome::Proposed { .. }))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn invalid_decisions_do_not_execute_or_change_assignments() -> Result<()> {
         let mut blank = assignment("tester", 1, "a.rs");
         blank["instructions"] = json!(" ");
@@ -604,7 +755,7 @@ mod tests {
             ]),
             assign(vec![
                 assignment("developer", 1, "a.rs"),
-                assignment("developer", 2, "a.rs"),
+                assignment("developer", 2, "outside.rs"),
             ]),
             json!({"strategy":"rework","files":["a.rs"],"reason":"Нет исполнителя"}),
             json!({"strategy":"pause","reason":" "}),
@@ -1219,6 +1370,18 @@ pub(super) fn recover(
         json!(if result.is_err() { "failed" } else { "passed" });
     j.pending_operations.extend(operations);
     let attempt = plan.attempts.len();
+    if let Some(record) = plan.attempts.last().filter(|a| !a.resolved.is_empty()) {
+        let mut counts = BTreeMap::new();
+        for slot in record.resolved.values() {
+            *counts.entry(slot).or_insert(0) += 1;
+        }
+        let owners = counts
+            .iter()
+            .map(|(slot, n)| format!("разработчик №{slot} — {n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        j.log("lead", &format!("Конфликт назначений разрешён автоматически. Распределение общих файлов по исполнителям — {owners}."));
+    }
     let apply = result.and_then(|_| -> Result<Option<String>> {
         if plan.temporary.iter().any(Worker::rejected)
             || plan
