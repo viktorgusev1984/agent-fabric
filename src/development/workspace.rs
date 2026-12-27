@@ -111,14 +111,19 @@ impl<'a> Workspace<'a> {
                 .any(|a| s == a || a.ends_with('/') && s.starts_with(a))
     }
     pub fn safe(&self, s: &str) -> Result<()> {
-        ensure!(
-            !self
-                .policy
-                .exclude
-                .iter()
-                .any(|word| s.to_lowercase().contains(&word.to_lowercase())),
-            "Запрещённые данные в изменениях"
-        );
+        let lower = s.to_lowercase();
+        for word in &self.policy.exclude {
+            let marker = word.to_lowercase();
+            if lower.contains(&marker) {
+                // Never echo the configured marker or the rejected line to a worker.
+                if lower.contains(&format!(".{}", marker.trim_start_matches('.'))) {
+                    bail!(
+                        "В публичной правке упомянут локальный скрытый каталог или файл. Не перечисляйте локальные имена даже в списке исключений. Для теста копируйте только необходимые файлы проекта по явному списку."
+                    );
+                }
+                bail!("Запрещённые данные в изменениях");
+            }
+        }
         outbound::check(&json!(s))
     }
     pub fn files(&self) -> Result<Vec<String>> {
@@ -338,6 +343,17 @@ mod tests {
         };
         assert!(change("web/other.ts", "", "other").is_err());
         assert!(change(&files[0], "", "private-marker").is_err());
+        let rejected = change(&files[0], "", "const ignored = ['.Private-Marker'];")
+            .unwrap_err()
+            .to_string();
+        assert!(rejected.contains("явному списку"));
+        assert!(!rejected.to_lowercase().contains("private-marker"));
+        assert!(!rejected.contains("ignored"));
+        assert!(
+            w.read(&["web/.private-marker/settings.json".into()])
+                .is_err()
+        );
+        assert!(w.inventory()?.is_empty());
         let tree = change(&files[0], "", "aa")?;
         assert!(change(&files[0], "a", "b").is_err());
         assert_eq!(w.inventory()?["web/index.ts"], 2);
