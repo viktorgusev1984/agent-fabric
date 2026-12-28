@@ -775,7 +775,7 @@ function graph() {
     (ranged ? rangeNote + ' ' : '') +
     (partial && !line ? 'По известным измерениям.' : '');
 }
-function tasks(jobs: Report[], take: number) {
+export function tasks(jobs: Report[], take: number, byActivity = activity) {
   const sort = select('sort').value;
   const score = (r: Report) =>
     sort === 'time'
@@ -790,7 +790,7 @@ function tasks(jobs: Report[], take: number) {
       'Задача',
       'Тип',
       'Состояние',
-      activity ? 'Время операций' : 'Время',
+      byActivity ? 'Время операций' : 'Время',
       'Вход',
       'Выход',
       'Токены',
@@ -802,6 +802,8 @@ function tasks(jobs: Report[], take: number) {
       .slice(0, take)
       .map((r) => {
         const m = totals(r.ops);
+        // Only an empty partial history is unmeasured: ops may exist without model calls.
+        const unmeasured = r.partial && r.ops.length === 0;
         return cols([
           '<button class="jobLink" data-job="' +
             escapeHtml(r.id) +
@@ -811,13 +813,14 @@ function tasks(jobs: Report[], take: number) {
             escapeHtml(titles.get(r.id) ?? category(r)) +
             '</button>',
           escapeHtml(category(r)),
-          escapeHtml(labels[r.state] ?? r.state),
-          time(activity ? m.time / 1000 : elapsed(r)),
-          known(m.input),
-          known(m.output),
-          known(m.total),
-          known(m.rework),
-          ...(cash ? [price(r.ops)] : []),
+          escapeHtml(labels[r.state] ?? r.state) +
+            (r.partial ? ' <b class="warn">Неполная история</b>' : ''),
+          time(byActivity ? (unmeasured ? null : m.time / 1000) : elapsed(r)),
+          unmeasured ? '—' : known(m.input),
+          unmeasured ? '—' : known(m.output),
+          unmeasured ? '—' : known(m.total),
+          unmeasured ? '—' : known(m.rework),
+          ...(cash ? [unmeasured ? '—' : price(r.ops)] : []),
         ]);
       }),
   );
