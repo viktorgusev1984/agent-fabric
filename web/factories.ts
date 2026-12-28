@@ -1,7 +1,7 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
 import {reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
-import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary} from './timeline.js';
+import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
 type Team={lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
@@ -31,7 +31,7 @@ function staffing(t:Team,j?:Job){
   const parts=a?.parts??[];
   const history=j?.history??[];
   const events=history.filter(e=>e.parts||e.role==='lead'&&/Назначил разработчиков|подключил помощь|Разделил работу/.test(e.text));
-  const hired=parts.length===1?1:Math.max(0,parts.length-1);
+  const hired=Math.max(0,parts.length-1);
   const source=el('sourceJob') as HTMLAnchorElement;
   source.hidden=!j?.improvement;
   if(j?.improvement){
@@ -39,13 +39,13 @@ function staffing(t:Team,j?:Job){
     source.textContent='← Исходная задача';
   }
   el('taskName').textContent=j?.improvement?'В фоне · '+(j.messages[0]??'Оценка улучшения'):history.find(e=>e.role==='owner')?.text??'Состав фабрики';
-  el('progress').textContent=parts.length?'Готово частей '+a!.current+' из '+parts.length+' · Приглашено '+hired:'';
+  el('progress').textContent=parts.length>1?'Готово частей '+a!.current+' из '+parts.length+' · Приглашено '+hired:'';
   const back=returnRoute?.event;
   el('loop').classList.toggle('used',!!back);
   el('loop').textContent=!back?'На доработку':back.seq===j?.rev?'↶ На доработку':'↶ Идёт доработка';
   el('appointments').hidden=!events.length;
   el('hires').replaceChildren(...events.map(e=>node('p',new Date(e.time).toLocaleString('ru')+' · '+e.text+
-    (e.parts??[]).map((files,i)=>'\nРазработчик '+(e.parts!.length===1?2:i+1)+' — '+files.join(', ')).join(''))));
+    (e.parts??[]).map((files,i)=>'\nРазработчик'+(e.parts!.length===1?'':' '+(i+1))+' — '+files.join(', ')).join(''))));
   const e=t.experience;
   const box=el('experience');
   const badge=node('strong','Опыт команды · '+(e?.learned.length??0)+' файлов');
@@ -814,7 +814,7 @@ async function refresh(){
       // Job and usage reads may straddle a concurrent worker checkpoint.
       if(updated.rev===usage?.rev)updated.usage=usage;
       updated.measurements=current.measurements;
-      j=updated;
+      j=assignmentView(updated);
     }
     if(ticket!==epoch)return;
     const overviewChanged=!el('overview').hidden&&JSON.stringify(teams)!==JSON.stringify(data.teams);

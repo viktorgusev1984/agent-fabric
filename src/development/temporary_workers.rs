@@ -408,7 +408,7 @@ impl Worker {
             .is_ok_and(|bytes| bytes.len() <= workspace::FILE_CONTEXT_BYTES)
         {
             self.outcome = Outcome::Failed {
-                reason: "Разделите назначение на меньшие группы файлов".into(),
+                reason: "Уточните набор файлов в пределах лимита контекста".into(),
                 kind: FailureKind::ContextLimit,
             };
             return hash(&json!(["context_limit", a, scoped]));
