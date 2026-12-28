@@ -353,11 +353,11 @@ function liveBars(r: Report) {
     '%;--solid:' + solid + '%"></i></i><b>' + text + '</b></div>').join('') || '<small>Пока нет операций</small>';
 }
 
-function liveChart(r: Report, returned?: string) {
+function liveChart(r: Report, returned?: string, ms?: number | null) {
   const { points, missing } = cumulative(r, cash ? rates : undefined);
   const plot = el('livePlot');
   el('liveUnit').textContent = cash ? 'Стоимость во времени' : 'Токены во времени';
-  el('liveTime').textContent = time(elapsed(r));
+  el('liveTime').textContent = time(ms === undefined ? elapsed(r) : ms);
   if (!points.length) {
     plot.textContent = 'Нет измерений';
     return;
@@ -390,7 +390,7 @@ function liveChart(r: Report, returned?: string) {
     (missing ? 'Неполные данные' : amount) + '</small>';
 }
 
-function liveStats(r: Report, returned?: string) {
+function liveStats(r: Report, returned?: string, ms?: number | null) {
   const m = totals(r.ops);
   const part = (title: string, v: Count) => '<div><span>' + title + '</span><b>' +
     (v.size ? known(v) : '—') + '</b></div>';
@@ -404,11 +404,10 @@ function liveStats(r: Report, returned?: string) {
     part('Вход', m.input) + part('Из них из кэша', m.cache) + part('Выход', m.output) +
     part('Доработка · возвратов ' + r.returns, m.rework);
   liveBars(r);
-  liveChart(r, returned);
+  liveChart(r, returned, ms);
 }
-function taskStrip(r: Report, replay: boolean) {
-  const m = totals(r.ops),
-    ms = elapsed(r, closed(r) || replay ? undefined : Date.now());
+function taskStrip(r: Report, ms: number | null) {
+  const m = totals(r.ops);
   return (
     strip(
       r.ops,
@@ -432,8 +431,9 @@ export function renderTask(j: Job | undefined, id: string, replay = false) {
   el('liveStats').hidden = el('taskMetrics').hidden = !r;
   (el('loop') as HTMLButtonElement).disabled = !r?.ops.some((o) => o.rework);
   if (!r) return;
-  liveStats(r, correction(j?.timeline ?? [])?.time);
-  el('taskSummary').innerHTML = taskStrip(r, replay);
+  const ms = elapsed(r, closed(r) || replay ? undefined : Date.now());
+  liveStats(r, correction(j?.timeline ?? [])?.time, ms);
+  el('taskSummary').innerHTML = taskStrip(r, ms);
   el('taskBreakdown').innerHTML =
     '<div class="between"><h2>Разбивка по задаче</h2><button data-formula>ƒx Формула</button></div><div id="taskTable">' +
     breakdown([r], 'task') +
