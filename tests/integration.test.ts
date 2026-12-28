@@ -2359,3 +2359,34 @@ test('recovery splits a group that outgrew the worker context after feedback',as
   assert.ok(git('show',done.merged+':extra.ts').startsWith('verified'));
   assert.equal(answers.length,0);
 });
+
+test('recovery starts a second round, verifies requested files and reviews the final patch',async t=>{
+  const {answers,request,git,until,calls}=await developmentFixture(t);
+  const files=['index.ts'];
+  const edit=(path:string,old:string)=>({summary:'change',edits:[{path,old,new:'fixed'}]});
+  const bad=edit('index.ts','missing');
+  const pass={verdicts:[true],reason:'ok'};
+  const assign=(slot:number,files:string[])=>({strategy:'assign',assignments:[{
+    role:'developer',slot,files,instructions:'fix file',reason:'retry'
+  }]});
+  const select=(...files:string[])=>({strategy:'request_files',files,reason:'integration'});
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fix project'],files},bad,bad,bad,
+    assign(1,files),bad,assign(2,files),bad,assign(3,files),bad,
+    select('outside.ts','extra.ts'),select('extra.ts'),
+    assign(4,['index.ts','extra.ts']),edit('extra.ts','untouched'),pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'fix project'});
+  const done=await until(j.id,j=>j.state==='merged');
+  const rounds=calls.map(c=>JSON.parse(c.messages[1].content)).filter(d=>d.previous_round);
+  assert.deepEqual(rounds.map(d=>d.files),[files,files,['index.ts','extra.ts']]);
+  assert.deepEqual(rounds[0].previous_round.strategies,['assign','assign','assign']);
+  assert.equal(rounds[0].temporary[0].assignment.slot,3);
+  assert.deepEqual(rounds[0].attempts,[]);
+  assert.equal(rounds[0].round,2);
+  assert.ok(done.history.some((e:any)=>e.kind==='retry'&&e.round===2));
+  assert.equal(git('show',done.merged+':extra.ts'),'fixed');
+  assert.equal(answers.length,0);
+});

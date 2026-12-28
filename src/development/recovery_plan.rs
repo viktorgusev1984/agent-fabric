@@ -2,6 +2,8 @@ use super::temporary_workers::{
     Allocation, Assignment, Edit, Files, Model, Outcome, Role, Worker, valid_scope, valid_text,
 };
 use super::*;
+mod rounds;
+pub(super) use rounds::restore_exhausted;
 
 const MAX_ATTEMPTS: usize = 3;
 const LEAD: &str = r#"Пересмотри стратегию после затруднения. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
@@ -11,6 +13,7 @@ const LEAD: &str = r#"Пересмотри стратегию после зат�
 enum Decision {
     Assign { assignments: Vec<Assignment> },
     Rework { files: Vec<String>, reason: String },
+    RequestFiles { files: Vec<String>, reason: String },
     Pause { reason: String },
 }
 
@@ -45,6 +48,14 @@ pub(super) struct RecoveryPlan {
     saved_edits: Vec<Edit>,
     #[serde(default)]
     attempts: Vec<Attempt>,
+    #[serde(default)]
+    round: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_round: Option<rounds::Summary>,
+    #[serde(skip)]
+    selection: Vec<String>,
+    #[serde(skip)]
+    available_bytes: BTreeMap<String, usize>,
     #[serde(default)]
     paused: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -137,7 +148,7 @@ impl RecoveryPlan {
     }
 
     // A client outage or an invalid assignment does not invalidate other
-    // proposals. Only an explicit resume renews the attempt budget.
+    // proposals when the owner resumes an interrupted operation.
     pub(super) fn resume_after_failure(mut self) -> Option<Self> {
         let last = self.attempts.last()?;
         let transport = self.temporary.iter().any(|w| {
@@ -281,6 +292,15 @@ impl RecoveryPlan {
                     format!("{feedback}\n{reason}"),
                 ))
             }
+            Decision::RequestFiles { files, reason } => {
+                ensure!(
+                    valid_text(&reason) && valid_scope(&files, &files),
+                    "Некорректный запрос файлов"
+                );
+                self.selection = files;
+                self.attempts.last_mut().unwrap().strategy = "request_files".into();
+                Ok((Allocation::default(), String::new()))
+            }
             Decision::Pause { reason } => {
                 ensure!(valid_text(&reason), "Укажите причину паузы");
                 self.attempts.last_mut().unwrap().strategy = "pause".into();
@@ -310,6 +330,18 @@ impl RecoveryPlan {
         });
         if let Some(handoff) = &self.handoff {
             request["handoff"] = handoff.clone();
+        } else if !self.available_bytes.is_empty() {
+            request["available_bytes"] = json!(self.available_bytes);
+            request["scope_guidance"] = json!(
+                r#"files — текущий выбор. Если нужен другой существующий файл проекта, запроси его отдельным решением {"strategy":"request_files","files":["путь"],"reason":"цель"}. Фабрика проверит доступ. Назначай только после подтверждения. Если доступ закрыт, ищи решение в имеющихся файлах."#
+            );
+        }
+        if let Some(previous) = &self.previous_round {
+            request["round"] = json!(self.round);
+            request["previous_round"] = json!(previous);
+            request["strategy_guidance"] = json!(
+                "Начат новый раунд. По итогам предыдущего измени конкретные инструкции, состав или границы назначения. Сохрани пригодные предложения. При сбое клиента уменьши объём работы за один вызов. Для превышенного бюджета сначала сократи крупнейшие изменения."
+            );
         }
         if let Some(size) = &self.current_size {
             request["patch_bytes"] = json!({
@@ -1689,10 +1721,19 @@ pub(super) fn recover(
         plan.allow_handoff(primary, &snapshot)?;
     }
     plan.current_size = Some(w.patch_size(&j.base, &plan.files)?);
-    let feedback: String = j.feedback.chars().take(1024).collect();
+    plan.round = plan.round.max(1);
+    let feedback = rounds::feedback(&j.feedback);
     let mut operations = vec![];
     j.iteration += 1;
     let lead_model = j.lead_model(t).clone();
+    let project = w.lead_project(&lead_model)?;
+    if part.is_none() && j.files.len() < 24 {
+        plan.available_bytes = project
+            .inventory
+            .into_iter()
+            .filter(|(p, _)| !j.files.contains(p))
+            .collect();
+    }
     j.workers.insert(
         "recovery".into(),
         json!([{"key":"lead","title":"Руководитель","status":"running"}]),
@@ -1700,7 +1741,8 @@ pub(super) fn recover(
     j.log(
         "lead",
         &format!(
-            "Пересматриваю назначение. Попытка {} из {MAX_ATTEMPTS}.",
+            "Пересматриваю назначение. Раунд {}, попытка {} из {MAX_ATTEMPTS}.",
+            plan.round,
             plan.attempts.len() + 1
         ),
     );
@@ -1737,7 +1779,14 @@ pub(super) fn recover(
                     job.history.last_mut().unwrap()["kind"] = json!("retry");
                     job.save(db)?;
                 }
-                let (response, op) = meter.measure(&key, "model", || cycle::ask(model, rule, data));
+                let directory = if role == "lead" {
+                    project.directory.as_ref()
+                } else {
+                    None
+                };
+                let (response, op) = meter.measure(&key, "model", || {
+                    cycle::ask_in_project(model, rule, data, directory)
+                });
                 operations.push(op);
                 response
             })
@@ -1761,7 +1810,17 @@ pub(super) fn recover(
         j.log("lead", &format!("Конфликт назначений разрешён автоматически. Распределение общих файлов по исполнителям — {owners}."));
     }
     let mut progress = None;
+    let decision_error = result.is_err()
+        && plan
+            .attempts
+            .last()
+            .is_some_and(|a| a.strategy == "invalid" && !a.refusals.is_empty());
     let apply = result.and_then(|_| -> Result<Option<String>> {
+        if !plan.selection.is_empty() {
+            projects::revalidate(t, j, &w.policy)?;
+            plan.select_files(j, w)?;
+            return Ok(None);
+        }
         if plan.temporary.iter().any(Worker::rejected)
             || plan
                 .attempts
@@ -1792,10 +1851,14 @@ pub(super) fn recover(
             edits.iter().filter_map(|e| e["path"].as_str()),
         )?;
         let tree = w.edit(&plan.files, &V::Array(edits))?;
-        ensure!(
-            tree != j.tree && tree != j.adaptation.rejected_tree,
-            "Повтор отклонённого результата"
-        );
+        if tree == j.tree || tree == j.adaptation.rejected_tree {
+            plan.attempts.last_mut().unwrap().no_progress = true;
+            j.log(
+                "lead",
+                "Повтор отклонённого результата. Требуется другой подход.",
+            );
+            return Ok(None);
+        }
         if let Err(e) = w.diff(&j.base) {
             let size = w.patch_size(&j.base, &plan.files)?;
             if size.exceeds_limit() {
@@ -1846,6 +1909,10 @@ pub(super) fn recover(
             j.adaptation.restart();
             j.adaptation.setbacks = 0;
         }
+        return Ok(());
+    }
+    if (apply.is_ok() || decision_error) && plan.renew(j, vec![]) {
+        j.recovery = Some(plan);
         return Ok(());
     }
     if let Some(reason) = &plan.paused {

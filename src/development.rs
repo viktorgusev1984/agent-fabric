@@ -656,6 +656,18 @@ pub fn submit(f: &Factory, action: &str, b: &V) -> Result<V> {
     };
     command(f, action, b)
 }
+fn claim_job(f: &Factory, id: &str) -> Result<Option<fs::File>> {
+    let claim = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(f.root.join(format!("dev-job-{}.lock", hash(&json!(id)))))?;
+    match claim.try_lock() {
+        Ok(()) => Ok(Some(claim)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 fn tick(f: &Factory, background: bool) -> Result<bool> {
     let db = f.db()?;
     let mut next = None;
@@ -670,15 +682,9 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
         let j = job(&db, &id?)?;
         if j.after <= Utc::now().timestamp() {
             // Keep the claim while model I/O runs, without holding a SQLite transaction.
-            let claim = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(f.root.join(format!("dev-job-{}.lock", hash(&json!(j.id)))))?;
-            match claim.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => continue,
-                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-            }
+            let Some(claim) = claim_job(f, &j.id)? else {
+                continue;
+            };
             next = Some((j, claim));
             break;
         }
@@ -783,6 +789,9 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
     Ok(true)
 }
 pub fn worker(f: Factory) {
+    if let Err(e) = recovery_plan::restore_exhausted(&f) {
+        eprintln!("Восстановление очереди — {e}");
+    }
     adaptation::background(f.clone());
     run_queue(f.clone(), true);
     for _ in 0..4 {
