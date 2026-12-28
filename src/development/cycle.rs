@@ -510,6 +510,19 @@ fn json_type_name(v: &V) -> &'static str {
     }
 }
 
+// Диагностика параллельной разработки детерминирована: каждая ошибка
+// сохраняется вместе с индексом части, а сообщения объединяются по
+// возрастанию индекса независимо от порядка поступления. Роли, полный
+// текст и количество ошибок при этом сохраняются.
+fn joined_development_errors(mut errors: Vec<(usize, String)>) -> String {
+    errors.sort_by_key(|(index, _)| *index);
+    errors
+        .iter()
+        .map(|(_, message)| message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn develop(
     t: &Team,
     j: &mut Job,
@@ -723,7 +736,7 @@ fn develop(
                     if split {
                         j.adaptation.failed.push(i);
                     }
-                    errors.push(format!("{role} — {e}"));
+                    errors.push((i, format!("{role} — {e}")));
                 }
                 if split && !j.adaptation.running.is_empty() {
                     j.save(db)?;
@@ -731,7 +744,10 @@ fn develop(
             }
             Ok(())
         })?;
-        if !errors.is_empty() {
+        // Диагностика параллельной разработки детерминирована: сообщения
+        // сортируются по возрастанию индекса части до объединения.
+        let joined_errors = joined_development_errors(errors);
+        if !joined_errors.is_empty() {
             // Only after every writer has stopped do we know which siblings
             // were accepted. Never apply the out-of-scope proposal itself.
             let a = &mut j.adaptation;
@@ -743,15 +759,15 @@ fn develop(
                 a.failed.retain(|&id| id != i);
                 a.failed.insert(0, i);
                 j.recovery = Some(recovery_plan::RecoveryPlan::for_job(j, requested)?);
-                j.rework("system", &errors.join("\n"));
+                j.rework("system", &joined_errors);
                 return Ok(());
             }
             if unavailable {
                 // The caller records transport failures separately. Keep the
                 // actionable rework feedback for the next developer attempt.
-                bail!("{}", errors.join("\n"))
+                bail!("{}", joined_errors)
             }
-            j.rework("system", &errors.join("\n"));
+            j.rework("system", &joined_errors);
             return Ok(());
         }
         if !split && (j.adaptation.switches > 0 || j.adaptation.context_limited) {
@@ -2213,5 +2229,23 @@ fn main() {
         });
         let expected = v["edits"].clone();
         assert_eq!(response_edits(&v).unwrap(), Some(&expected));
+    }
+
+    #[test]
+    fn development_errors_join_in_part_order_regardless_of_arrival() {
+        let first = (0, "tester — ошибка части 1".to_string());
+        let second = (1, "critic — ошибка части 2".to_string());
+        let third = (2, "system — ошибка части 3".to_string());
+        let direct = joined_development_errors(vec![first.clone(), second.clone(), third.clone()]);
+        let reverse = joined_development_errors(vec![third.clone(), second.clone(), first.clone()]);
+        assert_eq!(direct, reverse);
+        let expected = "tester — ошибка части 1\ncritic — ошибка части 2\nsystem — ошибка части 3";
+        assert_eq!(direct, expected);
+    }
+
+    #[test]
+    fn single_development_error_is_preserved_unchanged() {
+        let single = joined_development_errors(vec![(0, "tester — ошибка части 1".to_string())]);
+        assert_eq!(single, "tester — ошибка части 1");
     }
 }
