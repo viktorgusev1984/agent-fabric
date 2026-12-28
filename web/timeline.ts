@@ -131,22 +131,13 @@ export function assignmentView(j:Job):Job{
 }
 
 function recipientsFor(f:Frame){
-  return f.rework_to?.map(key=>f.parts===1&&key==='developer#2'?'developer':key);
+  return f.rework_to?.length?f.rework_to.map(key=>f.parts===1&&key==='developer#2'?'developer':key):['lead'];
 }
 
-// Older recordings only identify the recipient when the first wave starts.
-// Stay within the displayed history, and keep that wave as workers finish.
+// A later developer assignment must not redirect the earlier review return.
 export function reworkRoute(frames:Frame[]){
   const event=correction(frames);
-  if(!event)return;
-  for(let i=frames.indexOf(event)+1;i<frames.length;i++){
-    const f=frames[i];
-    const team=f.workers?.recovery?.filter(w=>w.status==='running').map(w=>w.key);
-    const targets=team?.length?team:(f.running??[]).filter(n=>n>=0&&n<f.parts)
-      .map(n=>f.parts===1?'developer':'developer#'+(n+1));
-    if(targets.length)return {event,targets,seq:event.rework_to?.length?event.seq:f.seq};
-  }
-  return {event,targets:recipientsFor(event)??[],seq:event.seq};
+  if(event)return {event,targets:recipientsFor(event),seq:event.seq};
 }
 
 export function movementTitle(rows:Card[][],j?:Job){
@@ -167,6 +158,11 @@ export function movementTitle(rows:Card[][],j?:Job){
     rows[column(frame.stage)]?.filter(c=>c.state==='failed').map(c=>c.title).join(', '):
     rows.flat().find(c=>c.key===role)?.title;
   if(action==='retry')return '↻ Повтор'+(actor?' · '+actor:'');
+  if(action==='handoff'&&role==='lead'){
+    const owners=rows[1].filter((c,i)=>(!c.state||c.state==='active')&&
+      !j?.adaptation?.depends_on?.[i]?.some(n=>!j.adaptation?.completed?.includes(n-1)));
+    return 'Руководитель → '+(owners.map(c=>c.title).join(', ')||'Разработка');
+  }
   if(action==='handoff')return 'Руководитель → '+(actor??'Специалист');
   return '';
 }
@@ -183,6 +179,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
   const frame=j?.timeline?.at(-1);
   const returning=movement(frame)==='rework'&&j?.state==='running';
   const recipients=returning&&frame?recipientsFor(frame):undefined;
+  const revision=j?.stage==='develop'?j.workers?.revision?.find(w=>w.key==='lead'):undefined;
   const active=!j?-1:['merged','ready'].includes(j.state)?6:column(j.stage);
   function card(i:number,key:string,title:string,files:string[]=[],worker?:string):Card {
     let status=j?'Ожидает':'По плану',state='';
@@ -205,6 +202,10 @@ export function graph(roles:string[],j?:Job):Card[][] {
   const baselineEvents=j?.history?.filter(e=>e.role===baselineKey)??[];
   const assigned=!!baseline||baselineEvents.length>0;
   const plan=[card(0,'lead','Руководитель',[],assigned?'passed':undefined)];
+  if(revision){
+    plan[0]=card(1,'lead','Руководитель',[],revision.status);
+    if(plan[0].state==='active')plan[0].status='Разбирает замечания';
+  }
   if(assigned){
     // После очистки workers назначение и завершение остаются в журнале.
     const status=baseline?.status??(baselineEvents.length>1||j?.stage!=='plan'?'passed':'running');
@@ -216,7 +217,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
     const status=passed?'passed':a?.failed?.includes(i)?'failed':a?.running?.includes(i)?'running':'waiting';
     return parts.length===1?card(1,'developer','Разработчик',files,status):
       card(1,'developer#'+n,'Разработчик '+n,files,status);
-  }):[card(1,'developer','Разработчик',j?.files,returning?'waiting':undefined)];
+  }):[card(1,'developer','Разработчик',j?.files,returning||revision?'waiting':undefined)];
   // Recovery takes place during development. Do not mark the later test
   // or approval stages complete when a temporary specialist participates.
   const recovery=j?.stage==='develop'?j.workers?.recovery:undefined;
@@ -233,7 +234,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
       const parents=a?.depends_on?.[i]?.filter(n=>!a.completed?.includes(n-1))??[];
       if(active===0)c.waitReason=assigned?'Ждёт входной проверки':'Ждёт плана';
       else if(nextRound)c.waitReason='До раунда '+nextRound;
-      else if(recipients?.includes('lead')||recovery?.some(w=>w.key==='lead'&&w.status==='running'))c.waitReason='Ждёт решения руководителя';
+      else if(revision||recipients?.includes('lead')||recovery?.some(w=>w.key==='lead'&&w.status==='running'))c.waitReason='Ждёт решения руководителя';
       else if(recovery?.length){
         const owners=recovery.filter(w=>w.key.startsWith('developer#')&&w.files?.some(p=>c.files.includes(p)));
         c.waitReason=owners.length?'Передано '+owners.map(w=>'№'+w.key.split('#')[1]).join(', '):'Нет назначения в этой попытке';
@@ -309,7 +310,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
 export function transition(f:Frame){
   const from=column(f.from??''), to=column(f.stage);
   if(from<0||to<0||f.kind==='snapshot'||f.state!=='running')return;
-  if(movement(f)==='rework'&&to===1)return {from,to,kind:'rework'};
+  if(movement(f)==='rework'&&to===1)return {from,to:recipientsFor(f).includes('lead')?0:1,kind:'rework'};
   if(to===from+1)return {from,to,kind:f.kind==='experience'?'experience':'forward'};
 }
 
@@ -324,8 +325,6 @@ export function liveHandoff(events:Frame[],previous?:number){
   const moves=changes.filter(e=>e.stage!==e.from||e.kind==='rework');
   const move=moves[0];
   if(moves.length===1&&move.from===events[pos].stage&&move.stage===last.stage&&transition(move))return move;
-  const back=reworkRoute(events);
-  if(!moves.length&&back?.targets.length&&back.seq>events[pos].seq)return back.event;
 }
 
 // Preserve the individual roles for inspection. Only the layout groups them.

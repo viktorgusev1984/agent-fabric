@@ -24,7 +24,6 @@ pub(super) fn ask_in_project(
     Ok(v)
 }
 impl Job {
-    // Both dispatch and the rework checkpoint must agree on who goes first.
     pub(super) fn needs_recovery(&self) -> bool {
         let a = &self.adaptation;
         self.improvement.is_none()
@@ -42,6 +41,7 @@ impl Job {
         self.setbacks_total += 1;
     }
     pub(super) fn rework(&mut self, role: &str, reason: &str) {
+        self.adaptation.awaiting_lead = matches!(self.stage, Check | Test | Critic);
         self.profile.through = Some(self.profile.through.unwrap_or(self.stage).max(self.stage));
         self.workers.clear();
         let rejection = (matches!(self.stage, Check | Test | Critic) && !self.tree.is_empty())
@@ -510,6 +510,61 @@ fn joined_development_errors(mut errors: Vec<(usize, String)>) -> String {
         .map(|(_, message)| message.as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// Keep the reviewed tree, criteria, dependencies and accepted siblings intact.
+// Persist the lead's decision before any developer can receive the patch.
+fn review_return(
+    t: &Team,
+    j: &mut Job,
+    w: &Workspace,
+    db: &Connection,
+    request: &V,
+    meter: analytics::Meter,
+) -> Result<()> {
+    let patch = w.diff(&j.base)?;
+    j.workers.insert(
+        "revision".into(),
+        json!([{"key":"lead","title":"Руководитель","status":"running"}]),
+    );
+    j.save(db)?;
+    let context = json!({
+        "feedback":j.feedback, "patch":patch, "files":j.files,
+        "parts":j.adaptation.parts, "depends_on":j.adaptation.depends_on,
+        "completed_parts":j.adaptation.completed.iter().map(|n| n+1).collect::<Vec<_>>(),
+    });
+    let (result, op) = meter.measure("lead", "model", || {
+        let reply = ask(
+            j.lead_model(t),
+            r#"Review the rejection against the criteria and current patch. Give concrete correction instructions and verification steps to the existing assignees. Keep the task together and preserve completed_parts (1-based). Do not change criteria, assignments or scope. Return {"instructions":"..."} or, if essential information is missing, {"question":"..."}. Use at most 4096 bytes."#,
+            &json!({"specialist":"lead","brief":t.roles["lead"],"task":request,"context":context}),
+        )?;
+        let question = reply.get("question").is_some();
+        let field = if question { "question" } else { "instructions" };
+        let message = text(&reply[field])?.trim();
+        ensure!(
+            !message.is_empty() && message.len() <= 4096,
+            "Нужны указания руководителя по доработке"
+        );
+        Ok((question, message.to_owned()))
+    });
+    j.pending_operations.push(op);
+    if result.is_err() {
+        j.workers.get_mut("revision").unwrap()[0]["status"] = json!("failed");
+    }
+    let (question, message) = result?;
+    if question {
+        j.workers.get_mut("revision").unwrap()[0]["status"] = json!("waiting");
+        j.state = "paused".into();
+        j.log("lead", &message);
+    } else {
+        j.workers.remove("revision");
+        j.feedback.push_str(&format!("\nРуководитель: {message}"));
+        j.log("lead", &format!("Передаю на доработку. {message}"));
+        j.history.last_mut().unwrap()["kind"] = json!("handoff");
+        j.adaptation.awaiting_lead = false;
+    }
+    Ok(())
 }
 
 fn develop(
@@ -988,7 +1043,12 @@ pub(super) fn step(
             }
             j.stage = Develop;
         }
-        Develop if j.needs_recovery() => recovery_plan::recover(t, j, w, db, meter)?,
+        Develop if j.needs_recovery() => {
+            // Recovery already starts with a lead decision.
+            j.adaptation.awaiting_lead = false;
+            recovery_plan::recover(t, j, w, db, meter)?
+        }
+        Develop if j.adaptation.awaiting_lead => review_return(t, j, w, db, &request, meter)?,
         Develop => develop(t, j, w, db, &request, meter)?,
         Check => {
             let base = j.base.clone();
