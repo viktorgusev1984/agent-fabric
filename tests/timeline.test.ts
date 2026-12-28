@@ -225,3 +225,37 @@ test('test stage renders two separate tester cards with distinct passed and runn
   assert.equal(rows[3][1].state,'active');
   assert.deepEqual(rows[3].map(c=>c.files),[['a.ts','c.ts'],['b.ts']]);
 });
+
+test('recovery shows individual blockers, handoffs and retries without changing other running cards',()=>{
+  const lead={key:'lead',title:'Руководитель',status:'running'};
+  const choice={...frame,completed:[],running:[],workers:{recovery:[lead]}};
+  const source={...job,timeline:[choice]};
+  const rows=(workers:any[],role='lead')=>graph(roles,{
+    ...atFrame(source,{...choice,workers:{recovery:workers}}),timeline:[{...choice,kind:'retry'}],history:[{role,kind:'retry'}]
+  });
+  assert.deepEqual(rows([lead])[1].map(c=>c.waitReason),['Ждёт решения руководителя','Ждёт решения руководителя']);
+  const active=[
+    {...lead,status:'passed'},
+    {key:'developer#3',title:'Разработчик 3',files:['b.ts'],status:'running'},
+    {key:'developer#4',title:'Разработчик 4',files:['c.ts'],status:'running'},
+    {key:'tester#1',title:'Тестировщик 1',status:'waiting',waiting_for:['developer#3','developer#4']}
+  ];
+  const cards=rows(active,'developer#4')[1];
+  assert.deepEqual(cards.map(c=>c.waitReason),['Нет назначения в этой попытке','Передано №3',undefined,undefined,'Ждёт разработчиков №3, №4']);
+  assert.deepEqual(cards.filter(c=>c.state==='active').map(c=>c.status),['В работе','↻ Повтор']);
+  active[1].status='passed';
+  assert.equal(rows(active)[1].at(-1)?.waitReason,'Ждёт разработчика №4');
+  active[2].status='failed';
+  active[3].status='blocked';
+  assert.equal(rows(active)[1].at(-1)?.status,'Нет результата от №4');
+});
+
+test('waiting reasons in replay use dependencies recorded at that revision',()=>{
+  const split={...frame,completed:[],running:[0],depends_on:[[],[1]]};
+  const source={...job,adaptation:{...job.adaptation,depends_on:[[],[]]}};
+  const history=graph(roles,atFrame(source,split));
+  assert.equal(history[1][1].waitReason,'Ждёт разработчика №1');
+  assert.equal(history[3][0].waitReason,'Ждёт общих проверок');
+  assert.equal(graph(roles,atFrame(source,{...split,depends_on:undefined}))[1][1].waitReason,'В очереди на запуск');
+  assert.equal(graph(roles,atFrame(source,{...split,completed:[0],running:[1]}))[1][1].waitReason,undefined);
+});

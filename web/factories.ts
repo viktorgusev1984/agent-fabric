@@ -225,9 +225,11 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   const signal=node('span','','signal');
   signal.setAttribute('aria-hidden','true');
   if(phase(i)===2){
-    button.replaceChildren(signal,node('span',c.title));
-    button.setAttribute('aria-label',c.title+' · '+c.status);
-    button.title=c.title+' · '+c.status;
+    const text=node('span',c.title);
+    if(c.waitReason)text.append(node('span',c.waitReason,'waitReason'));
+    button.replaceChildren(signal,text);
+    button.setAttribute('aria-label',c.title+' · '+(c.waitReason??c.status));
+    button.title=c.title+' · '+(c.waitReason??c.status);
     return;
   }
   const local=j?.improvement&&!j.improvement.auto_merge;
@@ -236,7 +238,7 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
     i===0?(j?.stage==='assess'?'Оценка улучшения':'План и критерии'):
     i===5?(local?'Ветка improvement':j?.pr?'PR #'+j.pr:'Pull request'):
     c.invited?'Приглашён':'В команде';
-  const status=c.state==='passed'?(c.key==='lead'?'План готов':c.key===baselineKey?'Завершена':i===5&&j?label(j):'Готово'):c.status.replace(/^↶ /,'');
+  const status=c.state==='passed'?(c.key==='lead'?'План готов':c.key===baselineKey?'Завершена':i===5&&j?label(j):'Готово'):(c.waitReason??c.status).replace(/^↶ /,'');
   button.replaceChildren(node('strong',title),node('span',sub,'sub'),node('small',status));
   if(i===1)button.prepend(signal);
   button.title=[title,sub,status].join(' · ');
@@ -269,7 +271,7 @@ function draw(rows:Card[][],j?:Job){
         contents(button,c,i,j);
         if(usage){
           (button.querySelector('small')??button).append(node('b',usage,'nodeUsage'));
-          button.setAttribute('aria-label',[c.title,c.invited?'Приглашён':'',c.status,usage].filter(Boolean).join(' · '));
+          button.setAttribute('aria-label',[c.title,c.invited?'Приглашён':'',c.waitReason??c.status,usage].filter(Boolean).join(' · '));
         }
       }
       button.onclick=()=>{
@@ -297,7 +299,7 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   const key=JSON.stringify([selected,t.id,j?.id,mode,c,events.length,calls.at(-1),t.roles[role]]);
   if(box.dataset.key===key&&box.childElementCount)return;
   box.dataset.key=key;
-  box.replaceChildren(node('strong',c.title+' · '+c.status));
+  box.replaceChildren(node('strong',c.title+' · '+(c.waitReason??c.status)));
   if(!['system','github','check'].includes(role)){
     const lead=j?j.lead_model:t.lead_model;
     const strong=role==='lead'||role==='critic'||(role==='developer'&&j?.adaptation?.strong_parts?.includes(Number(c.key.split('#')[1]??1)));
