@@ -13,7 +13,7 @@ import {
   elapsed,
   closed,
 } from '../dist/metrics.js';
-import { renderTask } from '../dist/analytics.js';
+import { renderTask, tasks } from '../dist/analytics.js';
 
 const start = Date.UTC(2026, 0, 1);
 const iso = (ms: number) => new Date(start + ms).toISOString();
@@ -380,6 +380,68 @@ test('R45 renderTask draws one shared duration above the chart and in the summar
     assert.ok(!summary().includes('00:24'), 'replay summary must not sum parallel operations: ' + summary());
   } finally {
     Date.now = realNow;
+    if (realDocument === undefined) delete global.document;
+    else global.document = realDocument;
+  }
+});
+
+test('R46 tasks rows mark incomplete history and keep unmeasured cells distinct from zero', () => {
+  const global = globalThis as { document?: unknown };
+  const realDocument = global.document;
+  global.document = { getElementById: () => ({ value: 'date' }) };
+  const withOp = (over: object) => ({ ...sample, ...over });
+  const jobs = [
+    // Stopped partial task with known tokens.
+    { id: 'stop', state: 'stopped', partial: true, ops: [withOp({ tokens: 120, input_tokens: 110, cached_tokens: 20, output_tokens: 10 })] },
+    // Background improvement with a known cache hit of zero.
+    { id: 'imp', state: 'ready', category: 'improvement', partial: true, ops: [withOp({ tokens: 300, input_tokens: 200, cached_tokens: 0, output_tokens: 100 })] },
+    // Partial task with known rework tokens.
+    { id: 'part', state: 'merged', partial: true, ops: [withOp({ tokens: 500, input_tokens: 400, cached_tokens: 100, output_tokens: 100, rework: true })] },
+    // Partial report without any recorded operation.
+    { id: 'empty', state: 'stopped', partial: true, ops: [] },
+    // Full report whose measured consumption is a real zero.
+    { id: 'zero', state: 'merged', partial: false, ops: [withOp({ tokens: 0, input_tokens: 0, cached_tokens: 0, output_tokens: 0 })] },
+    // Full report with an unknown cache share for a single call.
+    { id: 'cach', state: 'merged', partial: false, ops: [withOp({ tokens: 700, input_tokens: 700, cached_tokens: null, output_tokens: 0 })] },
+  ].map((j) => ({
+    id: 'a', state: 'merged', rev: 1, started: iso(0), last: iso(9000), category: 'feature',
+    version: null, partial: false, ops: [], returns: 0, retries: 0, iterations: 1, ...j,
+  }));
+  const mark = ' <b class="warn">Неполная история</b>';
+  const link = (id: string, title: string) =>
+    '<button class="jobLink" data-job="' + id + '">#' + id + ' · ' + title + '</button>';
+  const row = (...v: string[]) => '<tr>' + v.map((x) => '<td>' + x + '</td>').join('') + '</tr>';
+  const tableHtml = (timeCol: string, rows: string[]) =>
+    '<div class="scroll"><table><thead>' +
+    '<tr>' + ['Задача', 'Тип', 'Состояние', timeCol, 'Вход', 'Выход', 'Токены', 'Доработка']
+      .map((x) => '<th>' + x + '</th>').join('') + '</tr>' +
+    '</thead><tbody>' + rows.join('') + '</tbody></table></div>';
+  const closedRows = [
+    row(link('stop', 'Новая функция'), 'Новая функция', 'Остановлено' + mark, '00:09', '110', '10', '120', '0'),
+    row(link('imp', 'Фоновое улучшение'), 'Фоновое улучшение', 'Локальный коммит' + mark, '00:09', '200', '100', '300', '0'),
+    row(link('part', 'Новая функция'), 'Новая функция', 'Слито' + mark, '00:09', '400', '100', '500', '500'),
+    row(link('empty', 'Новая функция'), 'Новая функция', 'Остановлено' + mark, '00:09', '—', '—', '—', '—'),
+    row(link('zero', 'Новая функция'), 'Новая функция', 'Слито', '00:09', '0', '0', '0', '0'),
+    row(link('cach', 'Новая функция'), 'Новая функция', 'Слито', '00:09', '700', '0', '700', '0'),
+  ];
+  try {
+    // The interval list shows every row; the factory table slices to its limit.
+    assert.equal(tasks(jobs, jobs.length), tableHtml('Время', closedRows));
+    assert.equal(tasks(jobs, 4), tableHtml('Время', closedRows.slice(0, 4)));
+    // By operation date the same rows carry operation time instead of duration.
+    const live = tasks(jobs, jobs.length, true);
+    assert.ok(live.includes('<th>Время операций</th>'));
+    assert.ok(live.includes(row(
+      link('empty', 'Новая функция'), 'Новая функция', 'Остановлено' + mark,
+      '—', '—', '—', '—', '—',
+    )));
+    assert.ok(live.includes(row(
+      link('zero', 'Новая функция'), 'Новая функция', 'Слито', '00:08', '0', '0', '0', '0',
+    )));
+    assert.ok(live.includes(row(
+      link('cach', 'Новая функция'), 'Новая функция', 'Слито', '00:08', '700', '0', '700', '0',
+    )));
+  } finally {
     if (realDocument === undefined) delete global.document;
     else global.document = realDocument;
   }
