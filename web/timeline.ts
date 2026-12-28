@@ -47,13 +47,37 @@ export function atFrame(j:Job,f:Frame):Job {
   };
 }
 
-export type Card = {key:string;title:string;status:string;state:string;files:string[];invited:boolean;waitReason?:string};
+export type Card = {key:string;title:string;status:string;state:string;files:string[];invited:boolean;waitReason?:string;planned?:boolean};
 export const baselineKey='tester#baseline';
+
+// A numbered tester can participate in both recovery and acceptance.
+export function matchesAssignment(key:string,i:number,stage?:string){
+  return !key.startsWith('tester#')||key===baselineKey||!stage||column(stage)===i;
+}
+
+export function latestAssignments(frames:Frame[]){
+  for(let i=frames.length-1;i>=0;i--){
+    const f=frames[i];
+    if(f.stage==='develop'&&f.workers?.recovery?.some(w=>w.key!=='lead'))return i;
+  }
+  return -1;
+}
 
 // Older workers recorded even a failed development call as "rework".
 export function movement(f?:Frame){
   if(f?.kind==='retry'||(f?.kind==='rework'&&f.from==='develop'&&f.stage==='develop'))return 'retry';
   if(f?.kind==='handoff'||f?.kind==='rework')return f.kind;
+}
+
+// A worker update can arrive with the return in the same live refresh.
+// Keep the route highlighted during this correction, without replaying it.
+export function correction(frames:Frame[]){
+  for(let i=frames.length-1;i>=0;i--){
+    const f=frames[i];
+    if(f.state!=='running'||f.stage!=='develop')return;
+    if(f.kind==='rework'&&['check','test','critic'].includes(f.from??''))return f;
+    if(f.from!=='develop'||movement(f))return;
+  }
 }
 
 export function movementTitle(rows:Card[][],j?:Job){
@@ -146,7 +170,13 @@ export function graph(roles:string[],j?:Job):Card[][] {
         item.status=pending.length?'Нет результата от '+pending.map(n=>'№'+n).join(', '):'Зависимость не готова';
       }else item.waitReason=pending.length?waitingFor(pending):'В очереди на запуск';
     }
-    if(w.status==='failed'){item.state='failed';item.status='! Ошибка'}
+    if(w.status==='failed'){
+      const message=j?.history.filter(e=>e.role===w.key).at(-1)?.text;
+      item.state='failed';
+      item.status=message==='Есть замечания'?'Есть замечания':
+        message==='Модель специалиста недоступна'?'Модель недоступна':
+        message==='Некорректный ответ специалиста'?'Некорректный ответ':'Ошибка';
+    }
     if(w.status==='unchanged'){item.state='hold';item.status='Без правок'}
     if(w.key==='lead'){
       Object.assign(plan[0],item,{status:item.state==='active'?'Пересматривает план':item.status});
@@ -163,13 +193,18 @@ export function graph(roles:string[],j?:Job):Card[][] {
     waitReason:j?.state==='running'?'Ждёт решения руководителя':undefined});
   if(movement(j?.timeline?.at(-1))==='retry'&&active===1){
     for(const c of [...developers,...plan]){
-      if((c.state==='active'&&(!recovery||last?.role===c.key))||(!recovery&&c.state==='failed'))c.status='↻ Повтор';
+      const assigned=last?.role===c.key;
+      if((c.state==='active'||c.state==='failed')&&(!recovery?.length||assigned))c.status='↻ Повтор';
+      if(assigned&&nextRound&&c.key==='lead')c.status='↻ До раунда '+nextRound;
     }
   }
   function workers(stage:string,fallback:Card[]){
     const list=j?.workers?.[stage];
-    return list?.length?list.map((w,i)=>card(column(stage),w.key,w.title,
-      w.key.startsWith('tester#')?parts[i]:[],w.status)):fallback;
+    if(list?.length)return list.map((w,i)=>card(column(stage),w.key,w.title,
+      w.key.startsWith('tester#')?parts[i]:[],w.status));
+    if(!j||column(stage)<=active||j.timeline?.at(-1)?.kind==='rework'&&j.timeline.at(-1)?.from===stage)return fallback;
+    const titles:Record<string,string>={system:'Тесты CI'};
+    return fallback.map(c=>({...c,planned:true,title:titles[c.key]??c.title}));
   }
   const reviewers=roles.filter(k=>!['lead','developer','tester'].includes(k))
     .map(k=>card(4,k,k==='critic'?'Критик':k));
@@ -229,9 +264,69 @@ export function handoffRows(roles:string[],j?:Job){
   for(const c of rows[origin]){
     if(rejected.length?rejected.includes(c):rows[origin].length===1||c.key===role){
       c.state='returned';c.status='На доработку';
+      c.planned=false;delete c.waitReason;
     }else if(c.state==='active'){
       c.state='';c.status='Ожидает';c.waitReason='Ждёт доработки';
     }
   }
   return rows;
+}
+
+// Keep stage indices stable for the inspector and replay. Recovery checks
+// belong to development, but occupy their own column in the drawing.
+type Lane = {title:string;cards:Card[]};
+export type Link = {from:string;to:string};
+export function assignmentChains(cards:Card[],j?:Job){
+  // While the lead is replanning, the original parts are still visible.
+  // Keep their planned routes until a replacement assignment actually exists.
+  const team=j?.stage==='develop'?j.workers?.recovery:undefined;
+  const recovery=team?.some(w=>w.key!=='lead')?team:undefined;
+  const missing=new Set<string>();
+  const assigned=new Map(recovery?.map(w=>[w.key,w]));
+  const writers=cards.filter(c=>c.key.split('#')[0]==='developer');
+  const checks=cards.filter(c=>!writers.includes(c));
+  const links:Link[]=[];
+  const lanes:Lane[]=[];
+  const parts=j?.adaptation;
+  const sources=new Map<string,string[]>();
+  for(const [i,c] of cards.entries()){
+    if(recovery?.length&&!assigned.has(c.key))continue;
+    const parents=recovery?.length?assigned.get(c.key)?.waiting_for??[]:
+      (parts?.depends_on?.[i]??[]).map(n=>writers[n-1]?.key);
+    // Keep an explicit empty list distinct from a missing writer. Never
+    // attach a failed previous assignment to an unrelated current part.
+    const valid=parents.filter(p=>p&&p!==c.key&&writers.some(w=>w.key===p)&&(!recovery?.length||assigned.has(p)));
+    if(valid.length<parents.length)missing.add(c.key);
+    sources.set(c.key,valid);
+  }
+  let remaining=writers;
+  while(remaining.length){
+    const ready=remaining.filter(c=>!sources.get(c.key)?.some(key=>remaining.some(p=>p.key===key)));
+    // Old, malformed recordings must not hang the studio.
+    if(!ready.length){
+      lanes.push({title:'Разработка',cards:remaining});
+      break;
+    }
+    lanes.push({title:'Разработка',cards:ready});
+    remaining=remaining.filter(c=>!ready.includes(c));
+  }
+  if(checks.length){
+    // Put checks with the same authors next to one another.
+    const rank=(c:Card)=>{
+      const ids=sources.get(c.key)??[];
+      return ids.length?ids.reduce((sum,key)=>sum+writers.findIndex(w=>w.key===key),0)/ids.length:-1;
+    };
+    lanes.push({title:'Проверка файлов',cards:checks.sort((a,b)=>rank(a)-rank(b))});
+  }
+  for(const [key,parents] of sources){
+    if(!parents.length&&!missing.has(key)){
+      if(writers.some(c=>c.key===key))links.push({from:'plan',to:key});
+      else if(assigned.get(key)?.waiting_for)links.push({from:'snapshot',to:key});
+    }
+    for(const parent of parents)links.push({from:parent,to:key});
+    if(![...sources.values()].some(list=>list.includes(key)))links.push({from:key,to:'acceptance'});
+  }
+  const snapshot=links.some(l=>l.from==='snapshot');
+  if(snapshot&&!writers.length)lanes.unshift({title:'Исходные данные',cards:[]});
+  return {lanes,links,snapshot};
 }

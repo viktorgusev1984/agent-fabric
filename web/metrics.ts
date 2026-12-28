@@ -198,7 +198,7 @@ export function quantities(ops: Sample[]) {
     ),
   ];
 }
-export function estimate(ops: Sample[], rates: number[]) {
+function charge(ops: Sample[], rates: number[]) {
   const q = quantities(ops);
   // An unsplit input needs no cache measurement when the two rates match.
   if (rates[0] === rates[1]) {
@@ -212,7 +212,44 @@ export function estimate(ops: Sample[], rates: number[]) {
     partial ||= !!v.missing;
     raw += BigInt(v.value) * BigInt(Math.round(rates[i] * 1_000_000));
   });
-  return { kopecks: Number((raw + 5_000_000_000n) / 10_000_000_000n), partial };
+  return { raw, partial };
+}
+const rounded = (raw: bigint) => Number((raw + 5_000_000_000n) / 10_000_000_000n);
+export function estimate(ops: Sample[], rates: number[]) {
+  const { raw, partial } = charge(ops, rates);
+  return { kopecks: rounded(raw), partial };
+}
+
+// The caller supplies the visible projection, including its own time boundary.
+// Accumulate before rounding so the final step agrees with the task total.
+export function cumulative(r: Report, rates?: number[]) {
+  const points: { at: number; value: number }[] = [];
+  let raw = 0n, total = 0, missing = !!r.partial;
+  const samples = r.ops
+    .map((op) => ({ op, at: Date.parse(op.time) }))
+    .filter(({ at }) => {
+      if (Number.isFinite(at)) return true;
+      missing = true;
+      return false;
+    })
+    .sort((a, b) => a.at - b.at);
+  for (const { op, at } of samples) {
+    if (!rates && op.name !== 'model') continue;
+    if (rates) {
+      const cost = charge([op], rates);
+      if (cost.partial) { missing = true; continue; }
+      raw += cost.raw;
+      total = rounded(raw);
+    } else {
+      const value = tokens(op);
+      if (value == null) { missing = true; continue; }
+      total += value;
+    }
+    const last = points.at(-1);
+    if (last?.at === at) last.value = total;
+    else if (last?.value !== total) points.push({ at, value: total });
+  }
+  return { points, missing };
 }
 
 export const day = 86400000;

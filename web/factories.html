@@ -10,8 +10,14 @@
   <link rel="stylesheet" href="/analytics.css">
   <style>
     .wrap {width: calc(100% - 2 * clamp(12px, 2vw, 40px)); max-width: none}
-    main.wrap {padding:18px 0 48px}
-    .layout {display:grid;grid-template-columns:clamp(224px,19vw,300px) minmax(0,1fr);gap:16px;align-items:start;margin-top:16px}
+    main.wrap {width:100%;padding:0 0 48px}
+    .mast {border:none}
+    .mast .wrap {height:auto;min-height:56px;width:94%;padding:8px 0}
+    .brand {display:flex;align-items:center;font-size:23px}
+    #workspace.card {border:0;box-shadow:none;border-radius:0}
+    #conversation,aside,form.card {margin:0 2vw}
+    #error:empty {display:none}
+    .layout {display:grid;grid-template-columns:clamp(224px,19vw,300px) minmax(0,1fr);gap:16px;align-items:start;margin-top:0}
     aside,.stack,form {display:grid;grid-template-columns:minmax(0,1fr);gap:14px;min-width:0}
     .card {padding:16px;min-width:0;overflow-wrap:anywhere}
     .items {display:grid;grid-template-columns:minmax(0,1fr);gap:7px;min-width:0;margin-top:10px}
@@ -23,15 +29,23 @@
     textarea {border:1px solid #cfd7e5;border-radius:10px;padding:13px;font:inherit;width:100%;resize:vertical;color:inherit}
     .canvas {overflow:auto}
     #workspace {
-      --pad:clamp(14px,1.5vw,26px);--ink:#152442;--muted:#556783;--blue:#3155e6;
+      --pad:clamp(14px,3vw,64px);--ink:#152442;--muted:#556783;--blue:#3155e6;
       --amber:#b6530c;--green:#087d65;padding:0;color:var(--ink)
     }
-    #navigation {display:none}
+    #navigation {display:flex}
+    #navigation::after {content:'▾'}
+    #navigation[aria-expanded=true]::after {content:'▴'}
+    body:has(#navigation[aria-expanded=false]) .layout aside {display:none}
+    body:has(#navigation[aria-expanded=false]) .layout {grid-template-columns:minmax(0,1fr)}
     .map-head,.mode-bar,.task-heading,.map-options,.transport,#mapTools,.scale {display:flex;align-items:center}
     .map-head,.mode-bar {padding:12px var(--pad);gap:8px;flex-wrap:wrap}
-    .map-head {border-bottom:1px solid var(--line)}
+    .map-head {border-top:1px solid var(--line)}
     .map-head button {padding:6px 10px;min-height:32px}
-    #title {flex:1;min-width:min(100%,180px);font-size:18px}
+    #title {min-width:0;font-size:14px;font-weight:450;color:var(--muted);border-left:1px solid #c9d4e5;padding-left:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .mode-bar {gap:16px}
+    .mode-bar .attempt {text-align:right}
+    .mode-bar .attempt strong {display:block;margin:0;font-size:17px}
+    #current[aria-pressed=true]::before {content:'';border-radius:50%;width:7px;height:7px;background:currentColor}
     #workspace button,#workspace select {transition:none;box-shadow:none}
     #mapTools,.scale,.transport {gap:4px}
     #mapTools {padding:3px;background:#f0f3f9;border-radius:10px}
@@ -45,21 +59,24 @@
     #overview {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:14px;padding:var(--pad)}
     #overview button {display:grid;text-align:left;justify-content:stretch;overflow-wrap:anywhere;padding:16px}
     .task-heading {gap:12px;padding:0 var(--pad) 14px;line-height:1.2}
-    #mapTask {flex:1;min-width:0;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    #jobRef {font:600 14px monospace;color:var(--blue)}
+    #mapTask {flex:1;min-width:0;font-size:clamp(19px,2.1vw,36px);letter-spacing:-.035em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #jobRef {font-size:clamp(16px,1.55vw,26px);font-weight:700;color:var(--blue)}
     .attempt {margin-left:auto;color:var(--muted);font-size:13px}
     .attempt strong {color:var(--ink);margin-right:10px}
     #taskMetrics {border-top:1px solid var(--line)}
     #taskMetrics summary {padding:12px var(--pad);font-weight:600}
     .task-map {
-      position:relative;display:grid;grid-template-columns:1.18fr 1.37fr 1.33fr 1fr;
-      align-items:center;gap:clamp(30px,3vw,74px);min-width:760px;
+      position:relative;display:grid;grid-template-columns:minmax(148px,1fr) repeat(var(--lanes,1),minmax(184px,1.15fr)) minmax(184px,1.15fr) minmax(128px,.85fr);
+      align-items:center;gap:clamp(32px,5.25vw,95px);min-width:calc(602px + var(--lanes,1) * 246px);
       min-height:320px;padding:62px var(--pad) 76px;
       border-block:1px solid #d5dff2;background:radial-gradient(#c9d8f6 1px,transparent 1.2px) 0 0/24px 24px,#f6f9fe;
       font-size:clamp(14px,1.19vw,20px)
     }
     .task-map > svg {position:absolute;inset:0;width:100%;height:100%;pointer-events:none;stroke:#96aaca;fill:none;stroke-width:1.9;stroke-linejoin:round;stroke-linecap:round}
     .phase,.tier {min-width:0;display:grid}
+    .task-map {counter-reset:stage}
+    .phase {counter-increment:stage}
+    .phase > h3::before {content:counter(stage,decimal-leading-zero) '　'}
     .phase > h3 {position:absolute;top:31px;color:var(--muted);font-size:1.04em;text-transform:uppercase;letter-spacing:.025em}
     .phase:has(.active) h3 {color:var(--blue)}
     .phase:has(.failed) h3 {color:var(--danger)}
@@ -71,23 +88,26 @@
       align-content:center;gap:.45em;padding:1.15em;border:1.5px solid #c5d3eb;border-radius:15px;
       font-size:1em;line-height:1.25;color:var(--ink);background:white;overflow-wrap:anywhere
     }
-    #workspace .tier button,.check-panel {box-shadow:0 5px 0 #2339710b}
+    #workspace .tier button {box-shadow:0 5px 0 #2339710b}
     #workspace .tier button:hover {border-color:var(--blue)}
     .tier button[aria-pressed=true] {outline:2px solid var(--blue);outline-offset:3px}
-    .tier strong,.check-panel > strong {font-size:1.12em;letter-spacing:-.02em}
+    .tier strong {font-size:1.24em;letter-spacing:-.02em}
     .tier .sub {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-weight:400}
     .developers .sub,.phase:last-of-type .sub {font: .97em monospace}
     .tier small {display:flex;align-items:center;gap:.55em;font-size:.96em;font-weight:650;line-height:1.3;margin-top:.85em;color:var(--muted)}
-    .tier small::before {content:'';width:.46em;height:.46em;border-radius:50%;background:currentColor}
+    .tier small::before {content:'';flex:none;width:.46em;height:.46em;border-radius:50%;background:currentColor}
     .tier .active {border:2px solid var(--blue)}
     .tier .active small {color:var(--blue)}
     .tier .passed {border-color:#85c3b4}
     .tier .passed small {color:var(--green)}
     .tier .hold small,.tier .returned small {color:var(--amber)}
     .tier .failed small {color:var(--danger)}
-    .developers button {grid-template-columns:auto minmax(0,1fr);column-gap:.8em;row-gap:.3em;padding:.95em}
-    .developers strong {font-size:1em}
-    .developers small {grid-column:1/-1;margin:.6em 0 0 .35em}
+    .developers button {grid-template-columns:minmax(0,1fr) auto;column-gap:.5em;row-gap:.3em}
+    .developers .signal {grid-column:2;width:2.3em;height:2.3em}
+    .developers small {grid-column:1/-1;margin:.6em 0 0}
+    .developers strong {grid-area:1/1}
+    .developers .sub {grid-area:2/1}
+    .tier button:is(.active,.passed,.hold,.failed) .reason {font-weight:660}
     .signal {position:relative;display:grid;place-items:center;grid-row:1/3;align-self:center;border-radius:50%;width:2.9em;height:2.9em;background:#edf2fa;color:#a1b4d2}
     .signal::after {content:'';width:.38em;height:.38em;background:currentColor;border-radius:50%}
     .active .signal {background:#edf1ff;color:var(--blue)}
@@ -105,12 +125,26 @@
     #workspace .check-panel button {display:flex;justify-content:flex-start;gap:.72em;background:none;padding:.58em .16em;border:0;border-radius:6px;box-shadow:none;font-weight:450;color:var(--muted)}
     #workspace .check-panel button:is(:hover,[aria-pressed=true]) {background:#eef2ff;color:var(--blue)}
     #workspace .check-panel button:is(.passed,.active,.failed,.returned) {color:var(--ink)}
-    .check-panel .waitReason {display:block;font-size:.84em;color:var(--muted);margin-top:.18em}
+    .check-panel .waitReason {display:none}
     .check-panel .signal {flex:none;width:1.45em;height:1.45em}
     .check-panel:has(.active) {border:2px solid var(--blue)}
     .check-panel:has(.failed) {border:2px solid var(--danger)}
     .check-panel:has(.returned) {border:2px solid var(--amber);background:#fff9f1}
     .check-panel:has(button):not(:has(button:not(.passed))) {border-color:#85c3b4}
+    .tier button.failed {border-color:#e4a397}
+    .tier button.returned {border-color:var(--amber);background:#fff9f1}
+    .snapshot {padding:12px 6px;border:1px solid #aebfe0;border-radius:10px;text-align:center;background:#eaf0fc;color:#395178;font-weight:600;align-self:center}
+    #checksTotal {font-size:.84em;white-space:nowrap;margin-left:auto}
+    .check-panel > strong {display:flex;flex-wrap:wrap;gap:4px;justify-content:space-between;align-items:center;font-size:1.26em;letter-spacing:-.03em}
+    .check-panel button > span:nth-child(2) {flex:1;min-width:0}
+    .check-panel .nodeUsage {font-size:.95em}
+    .check-panel .planned {color:var(--muted)}
+    .task-map:has(.work + .work) .work .tier small {gap:4px}
+    @media(min-width:761px){
+      .task-map:has(.work + .work) {column-gap:clamp(34px,3vw,64px)}
+      .task-map:has(.work + .work) .tier button {padding-inline:.8em}
+    }
+    .tier small .reason {flex:1;min-width:min(100%,6em);overflow-wrap:normal;hyphens:auto}
     .phase:not(:has(.developers)) .tier .active small::before {content:'';display:inline-block;width:10px;height:10px;margin-right:5px;border:2px solid #cad6ff;border-top-color:var(--blue);border-radius:50%}
     @keyframes orbit {to{transform:rotate(360deg)}}
     @keyframes wake {from{opacity:.15;scale:.75}}
@@ -121,7 +155,7 @@
       .task-map:not(.frozen) .passed .signal {animation:wake .28s ease-out}
       .task-map:not(.frozen) .stream {stroke-dasharray:6 26;animation:current 1.15s linear infinite}
     }
-    #loop {position:absolute;bottom:57px;left:25%;right:25%;text-align:center;color:var(--muted);font-size:.98em;font-weight:600}
+    #loop {position:absolute;text-align:center;color:var(--muted);font-size:.98em;font-weight:600}
     #loop.used {color:var(--amber)}
     #story {padding:12px var(--pad)}
     #eventLine {overflow-wrap:anywhere;font-size:14px}
@@ -136,7 +170,7 @@
     #counter::before {content:'СОБЫТИЕ　'}
     .track {position:relative;height:34px;margin:0 7px 12px}
     #ticks {position:absolute;inset:15px 0;height:4px;background:linear-gradient(to right,var(--blue) var(--played),#dfe6f3 var(--played));border-radius:4px}
-    #ticks i {position:absolute;top:50%;transform:translate(-50%,-50%);width:13px;height:13px;background:#bbcbdf;border:2px solid white;border-radius:50%}
+    #ticks i {position:absolute;top:50%;transform:translate(-50%,-50%);width:3px;height:3px;background:#bbcbdf;border:0;border-radius:50%}
     #ticks i.visited {background:var(--blue)}
     #ticks i.rework {background:var(--amber)}
     #ticks i.retry {background:#66758d}
@@ -148,7 +182,20 @@
     .transport {float:left}
     .transport #play {background:#edf1ff;color:var(--blue);min-width:88px}
     .map-options {justify-content:flex-end;gap:20px;min-height:34px;color:var(--muted)}
-    #story::after {content:'';display:block;clear:both}
+    @media(min-width:761px){
+      #story {display:flex;align-items:center;gap:12px;min-height:64px}
+      #story .transport {display:contents}
+      #story #back,#story #play,#story #next {order:-1;padding:0 3px;min-width:22px}
+      #story #play {background:var(--blue);color:white;min-width:36px;height:36px;border-radius:50%}
+      #story .track {width:16%;margin:0 8px;flex-shrink:0}
+      #eventLine {flex:1;min-width:0;display:flex;gap:12px;align-items:center}
+      #eventLine strong {white-space:nowrap}
+      #eventLine p {font-size:1.07em;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;min-width:0}
+      #eventLine:focus-within p {white-space:pre-line;overflow:auto}
+      #counter::before {content:none}
+      #story #counter {order:1;font-size:12px;white-space:nowrap}
+      #story time {margin:0}
+    }
     .full-side {display:flex;gap:10px 20px;flex-wrap:wrap;align-items:baseline;padding:12px var(--pad);border-top:1px solid var(--line)}
     .full-side > * {min-width:0;overflow-wrap:anywhere}
     .full-side details[open] {flex-basis:100%}
@@ -182,42 +229,48 @@
     @media(max-width:760px){.layout{grid-template-columns:minmax(0,1fr)}.card{padding:14px}.mast .wrap{gap:12px}.items{max-height:180px;overflow:auto}}
     @media(max-width:1100px){
       .layout {grid-template-columns:minmax(0,1fr);gap:10px}
-      #navigation {display:flex;justify-content:space-between}
-      #navigation::after {content:'▾'}
-      #navigation[aria-expanded=true]::after {content:'▴'}
-      #navigation[aria-expanded=false] + aside {display:none}
       .items {max-height:200px;overflow:auto}
     }
     @media(max-width:760px){
+      #workspace #loop {padding:.6em .2em}
       .map-head {gap:5px}
-      #title {flex-basis:100%}
+      #title,#live {display:none}
+      .mast .wrap {gap:8px}
+      .brand {font-size:17px}
+      .brand svg {width:23px}
+      #navigation {font-size:12px;padding:4px 7px}
+      .mode-bar {flex-wrap:wrap}
+      .mode-bar .attempt {max-width:40%}
+      .mode-bar .attempt strong {font-size:13px}
+      .transport {float:none}
+      #eventLine p {max-height:3em}
+      .check-panel {padding:9px 12px}
       .map-head button {padding:4px 7px;font-size:12px}
       .mode-bar {gap:8px}
-      #mapTools {flex:1 0 100%;min-width:0}
+      #mapTools {flex:1 0 100%;min-width:0;flex-wrap:wrap;order:2}
       #mapTools button {padding:4px 5px;flex:auto;white-space:nowrap}
       .task-heading {gap:8px}
       #mapTask {font-size:14px}
       .attempt {font-size:12px}
-      .task-map {min-width:min(100%,320px);grid-template-columns:minmax(0,1fr);padding:16px 30px 16px 26px;gap:24px;font-size:13px}
-      .phase {grid-template-columns:23px minmax(0,1fr);align-items:center;gap:4px}
+      .task-map {min-width:0;grid-template-columns:minmax(0,1fr);padding:16px 43px 16px 6px;gap:28px;font-size:13px}
+      .phase {grid-template-columns:23px minmax(0,1fr);align-items:center;gap:18px}
       .phase > h3 {position:static;font-size:11px;writing-mode:vertical-rl;transform:rotate(180deg);text-align:center;letter-spacing:0}
-      .developers {grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:7px}
-      .task-map:has(.developers button:nth-child(2)) {min-width:352px}
-      .task-map:has(.developers button:nth-child(3)) {min-width:505px}
-      .task-map:has(.developers button:nth-child(4)) {min-width:650px}
+      .developers {grid-template-columns:repeat(auto-fit,minmax(min(100%,136px),1fr));gap:7px}
+      .developers:has(> :nth-child(3)) {grid-template-columns:minmax(0,1fr)}
+      .developers:has(> :nth-child(3)) button {grid-template-columns:minmax(0,1fr) 1.5em minmax(0,1fr)}
+      .developers:has(> :nth-child(3)) small {grid-area:1/3/3/4;margin:0;align-self:center}
+      .developers:has(> :nth-child(3)) small::before {display:none}
+      .work .tier small {gap:4px}
       .tier button {padding:9px 10px;gap:3px;border-radius:11px}
-      .phase > .tier:not(.developers) button {grid-template-columns:1fr auto}
+      .phase > .tier:not(.developers) button {grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
       .phase > .tier:not(.developers) button small {grid-column:2;grid-row:1/3;align-self:center;margin:0}
-      .tier strong,.check-panel > strong {font-size:14px}
-      .developers button {padding:8px 6px;column-gap:5px}
+      .tier strong {font-size:14px}
+      .work .tier button {padding:8px 6px;column-gap:5px}
       .developers strong {font-size:12px}
-      .developers .signal {width:1.75em;height:1.75em}
+      .developers .signal {width:1.5em;height:1.5em}
       .developers .sub {font-size:11px}
       .developers small {margin-top:3px}
-      .check-panel {padding:8px 12px;border-radius:11px}
-      .check-panel > strong {padding-bottom:5px;margin-bottom:3px}
-      #workspace .check-panel button {padding:4px 0;min-height:28px}
-      #loop {writing-mode:vertical-rl;left:auto;right:13px;bottom:auto;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      #loop {writing-mode:vertical-rl;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       #story {padding:12px var(--pad)}
       #eventLine {font-size:14px}
       #eventLine p {font-size:16px;margin:6px 0}
@@ -236,12 +289,18 @@
   </style>
 </head>
 <body>
-<header class="mast"><div class="wrap row"><a class="brand" href="/">Agent Fabric</a><a class="link" href="/agents">Все агенты</a><div class="fill"></div><small id="live" role="status"></small></div></header>
+<header class="mast"><div class="wrap row">
+  <a class="brand" href="/"><svg width="32" height="22" viewBox="0 0 32 22" aria-hidden="true"><path fill="#142341" d="M0 22 11 0h6L6 22z"/><path fill="#3155e6" d="M10 22 21 0h6L16 22z"/><path fill="#889ffa" d="M20 22 26 10l6 12z"/></svg>Agent Fabric</a>
+  <h1 class="fill" id="title">Фабрики разработки</h1>
+  <small id="live" role="status"></small>
+  <button id="navigation" aria-controls="sidebar" aria-expanded="false">Фабрики и задачи</button>
+  <button id="new" class="primary">Создать фабрику</button>
+  <a class="link" href="/agents">Все агенты</a>
+</div></header>
 <main class="wrap">
-  <div class="row"><h1 class="fill">Фабрики разработки</h1><button id="new" class="primary">Создать фабрику</button></div>
   <p id="error" role="alert"></p>
   <div class="layout">
-    <button id="navigation" aria-controls="sidebar" aria-expanded="false">Фабрики и задачи</button>
+
     <aside id="sidebar"><div class="card"><h2>Фабрики</h2><div class="items" id="teams"></div></div>
       <div id="jobsCard" class="card"><h2>Задачи</h2><div class="items" id="jobs"></div></div><div class="card" id="backgroundCard" hidden><h2>Улучшения в фоне</h2><div class="items" id="background"></div></div></aside>
     <div class="stack">
@@ -262,13 +321,6 @@
         <div class="row"><button class="primary" id="save">Сохранить</button><button type="button" id="cancel">Отмена</button></div>
       </form>
       <section id="workspace" class="card" hidden>
-        <div class="map-head">
-          <h2 id="title"></h2>
-          <button id="editBtn" aria-label="Редактировать фабрику">Изменить</button>
-          <button id="clone" aria-label="Клонировать фабрику">Клонировать</button>
-          <button id="statistics" aria-pressed="false" aria-controls="statsPanel">Статистика фабрики</button>
-          <button id="allTeams" aria-pressed="false" aria-controls="overview">Все фабрики</button>
-        </div>
         <div id="overview" hidden></div>
         <section hidden id="statsPanel" class="analytics" aria-label="Статистика фабрики">
           <div class="statsHead row">
@@ -296,53 +348,66 @@
         </section>
         <section id="diagram" aria-label="Схема задачи">
           <div class="mode-bar">
+            <span id="jobRef"></span><h2 id="mapTask"></h2>
+            <div class="attempt"><strong id="iteration"></strong><span id="state" role="status"></span></div>
             <div id="mapTools" role="group" aria-label="Режим схемы">
               <button id="design">Устройство</button>
               <button id="current">Сейчас</button>
               <button id="replay">История</button>
+              <button id="assignments" hidden title="Открыть последние назначения в истории задачи">Назначения</button>
             </div>
             <a class="link" id="sourceJob" hidden></a>
-            <div class="attempt"><strong id="iteration"></strong><span id="state" role="status"></span></div>
-          </div>
-          <div class="task-heading">
-            <span id="jobRef"></span><h2 id="mapTask"></h2>
+
           </div>
           <div class="full">
             <div class="full-flow">
               <div class="canvas" tabindex="0" aria-label="Прокрутка схемы">
                 <div id="flow" class="task-map" aria-label="Схема задачи">
                   <svg aria-hidden="true"></svg>
-                  <div class="phase"><h3>01　План</h3><div class="tier"></div></div>
-                  <div class="phase"><h3>02　Разработка</h3><div class="tier developers"></div></div>
-                  <div class="phase"><h3>03　Приёмка</h3>
+                  <div class="phase"><h3>План</h3><div class="tier"></div></div>
+                  <div class="phase" id="acceptance"><h3>Приёмка</h3>
                     <div class="check-panel">
-                      <strong>Проверки</strong>
+                      <strong>Проверки <span id="checksTotal"></span></strong>
                       <div class="tier"></div><div class="tier"></div><div class="tier"></div>
                     </div>
                   </div>
-                  <div class="phase"><h3>04　Результат</h3><div class="tier"></div></div>
+                  <div class="phase" id="result"><h3>Результат</h3><div class="tier"></div></div>
                   <button id="loop" type="button" disabled></button>
                 </div>
               </div>
               <div id="story">
                 <output id="counter" for="seek"></output>
-                <div id="eventLine" role="status"></div>
+                <div id="eventLine" role="status" tabindex="0"></div>
                 <div id="player" hidden>
                   <div class="track">
                     <div id="ticks" aria-hidden="true"></div>
                     <input id="seek" type="range" min="0" value="0" aria-label="Событие">
                   </div>
                   <div class="transport">
-                    <button id="back" aria-label="Предыдущее событие">←</button>
-                    <button id="play">Пуск</button>
-                    <button id="next" aria-label="Следующее событие">→</button>
+                    <button id="back" aria-label="Предыдущее событие">Ⅰ◀</button>
+                    <button id="play" aria-label="Пуск">▶</button>
+                    <button id="next" aria-label="Следующее событие">▶Ⅰ</button>
                     <select id="speed" aria-label="Скорость воспроизведения">
                       <option value="0.5">0,5×</option><option value="1" selected>1×</option>
                       <option value="2">2×</option><option value="4">4×</option>
                     </select>
                   </div>
                 </div>
-                <div class="map-options">
+              </div>
+              <div id="detail" hidden></div>
+              <section id="liveStats" class="analytics" aria-label="Расходы задачи" hidden>
+                <div id="liveTotal"></div>
+                <div><div class="liveHead"><h3>Расходы</h3><select id="liveGroup" aria-label="Разбивка расходов"><option value="role">По ролям</option><option value="phase">По этапам</option></select></div><div id="liveBars"></div></div>
+                <div><div class="liveHead"><h3 id="liveUnit"></h3><small id="liveTime"></small></div><div id="livePlot"></div><button data-formula class="bare">Как считаем расходы →</button></div>
+              </section>
+              <details id="taskMetrics" hidden>
+                <summary>Статистика задачи</summary>
+                <div class="analytics" id="taskSummary"></div>
+                <div class="analytics" id="taskBreakdown"></div>
+              </details>
+            </div>
+            <div class="full-side">
+              <div class="map-options">
                   <button id="editDesign" hidden>Изменить роли</button>
                   <span id="applied" hidden>↗ Применён опыт команды</span>
                   <span id="progress"></span>
@@ -352,15 +417,7 @@
                     <button id="zoomIn" aria-label="Увеличить">+</button>
                   </div>
                 </div>
-              </div>
-              <div id="detail" hidden></div>
-              <details id="taskMetrics" hidden>
-                <summary>Статистика задачи</summary>
-                <div class="analytics" id="taskSummary"></div>
-                <div class="analytics" id="taskBreakdown"></div>
-              </details>
-            </div>
-            <div class="full-side">
+
               <details id="taskDetails"><summary>Задание</summary><h3 id="taskName"></h3></details>
               <details id="appointments"><summary>История назначений</summary><div id="hires"></div></details>
               <details><summary>Обязанности специалистов</summary><div id="briefs"></div></details>
@@ -369,6 +426,12 @@
             </div>
           </div>
         </section>
+        <div class="map-head">
+          <button id="editBtn" aria-label="Редактировать фабрику">Изменить</button>
+          <button id="clone" aria-label="Клонировать фабрику">Клонировать</button>
+          <button id="statistics" aria-pressed="false" aria-controls="statsPanel">Статистика фабрики</button>
+          <button id="allTeams" aria-pressed="false" aria-controls="overview">Все фабрики</button>
+        </div>
       </section>
       <section class="card stack" id="conversation" hidden>
         <div class="row"><h2 class="fill" id="chatTitle">Чат задачи</h2><a id="pr" class="link" target="_blank" rel="noopener noreferrer"></a><button id="stop" class="danger">Остановить</button><button id="resume">Продолжить</button></div>

@@ -68,6 +68,7 @@ impl Adaptation {
         self.depends_on = dependencies;
         self.schedule()?;
         self.strong_parts = selected;
+        self.parallel_tests = count > 1 && plan["parallel_tests"] == true;
         Ok(())
     }
 

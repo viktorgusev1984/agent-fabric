@@ -8,7 +8,7 @@ mod rounds;
 pub(super) use rounds::restore_exhausted;
 
 const MAX_ATTEMPTS: usize = 3;
-const LEAD: &str = r#"Пересмотри стратегию после затруднения. Объединяй независимые назначения в одном решении, чтобы запустить их параллельно. Проверяющие дождутся правок своих файлов. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
+const LEAD: &str = r#"Пересмотри стратегию после затруднения. Каждое назначение запускает отдельный CLI. Начни с одного исполнителя для связанных файлов. Разделяй работу только для независимых изменений или при нехватке контекста. Не дублируй предстоящую приёмку. Временная проверка нужна только для конкретного риска до сборки. Объединяй близкие вопросы в одном назначении. Учитывай уже занятые номера и заменяй неудачное назначение в том же слоте. Проверяющие дождутся правок своих файлов. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений вместе с сохранёнными. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
 
 #[derive(Deserialize)]
 #[serde(tag = "strategy", rename_all = "snake_case", deny_unknown_fields)]
@@ -328,6 +328,7 @@ impl RecoveryPlan {
         let index = self.attempts.len() - 1;
         let mut request = json!({
             "brief":team.roles.get("lead"),"criteria":self.criteria,"files":self.files,
+            "free_slots":temporary_workers::LIMIT.saturating_sub(self.temporary.len()),
             "feedback":feedback,"temporary":self.temporary.iter().map(|worker| {
                 let mut summary = json!(worker);
                 summary["outcome"].as_object_mut().unwrap().remove("edits");
@@ -335,6 +336,11 @@ impl RecoveryPlan {
             }).collect::<Vec<_>>(),
             "has_patch":!self.saved_edits.is_empty() || self.temporary.iter().any(|w| Self::proposal_effect(w,snapshot).is_some())
         });
+        if self.temporary.len() == temporary_workers::LIMIT {
+            request["capacity_guidance"] = json!(
+                "Свободных мест нет. Используй только существующие пары role и slot из temporary. Для повторной проверки замени отказавшего специалиста в его слоте. Не запускай повторно успешные проверки без изменения их файлов."
+            );
+        }
         if let Some(handoff) = &self.handoff {
             request["handoff"] = handoff.clone();
         } else if !self.available_bytes.is_empty() {
@@ -884,6 +890,73 @@ mod tests {
         assert_eq!(plan.history.len(), 5);
         assert_eq!(json!(team), permanent);
         assert_eq!(files["a.rs"], "a");
+        Ok(())
+    }
+
+    #[test]
+    fn full_plan_can_replace_a_worker_without_an_extra_slot() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        for (role, slots) in [
+            ("developer", 2),
+            ("tester", 4),
+            ("critic", 2),
+            ("reviewer", 2),
+        ] {
+            for slot in 1..=slots {
+                let path = if slot % 2 == 1 { "a.rs" } else { "b.rs" };
+                let worker = serde_json::from_value(assignment(role, slot, path))?;
+                plan.temporary = Worker::assign(&plan.temporary, vec![worker], &plan.files)?.0;
+            }
+        }
+        assert_eq!(plan.temporary.len(), temporary_workers::LIMIT);
+        plan.attempt(&team, &files, "retry", &mut |_, _, data| {
+            assert_eq!(data["free_slots"], 0);
+            assert!(data["capacity_guidance"].is_string());
+            Ok(json!({"strategy":"pause","reason":"Проверка лимита"}))
+        })?;
+        let replacement = serde_json::from_value(assignment("critic", 2, "a.rs"))?;
+        let (workers, allocation) =
+            Worker::assign(&plan.temporary, vec![replacement], &plan.files)?;
+        assert_eq!(workers.len(), temporary_workers::LIMIT);
+        assert_eq!(allocation.selected.len(), 1);
+        assert_eq!(workers[allocation.selected[0]].assignment.files, ["a.rs"]);
+        Ok(())
+    }
+
+    #[test]
+    fn one_call_covers_new_checks_of_the_same_role_and_files() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let mut second = assignment("tester", 2, "a.rs");
+        second["instructions"] = json!("Проверь также границы");
+        let pass = json!({"verdicts":[true,null],"reason":"Проверен a.rs"});
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![assignment("tester", 1, "a.rs"), second]),
+                pass.clone(),
+            ],
+        )?;
+        assert_eq!(plan.attempts[0].worker_inputs.len(), 1);
+        assert_eq!(
+            plan.temporary[0].assignment.instructions,
+            "Проверь a.rs\nПроверь также границы"
+        );
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![
+                    assignment("tester", 1, "a.rs"),
+                    assignment("tester", 2, "a.rs"),
+                ]),
+                pass.clone(),
+                pass,
+            ],
+        )?;
+        assert_eq!(plan.attempts[1].worker_inputs.len(), 2);
         Ok(())
     }
 
