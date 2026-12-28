@@ -469,6 +469,20 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   }
   box.append(operations);
 }
+function setExpanded(info:HTMLElement, expanded:boolean){
+  const text=info.querySelector<HTMLElement>('p');
+  const textProps:Record<string,string>={'white-space':'normal','overflow':'visible','text-overflow':'clip','max-height':'none','display':'block','-webkit-line-clamp':'unset','line-clamp':'unset'};
+  const boxProps:Record<string,string>={'overflow':'visible','max-height':'none','height':'auto'};
+  info.classList.toggle('expanded',expanded);
+  for(const [prop,value] of Object.entries(textProps)){
+    if(expanded&&text)text.style.setProperty(prop,value,'important');
+    else text?.style.removeProperty(prop);
+  }
+  for(const [prop,value] of Object.entries(boxProps)){
+    if(expanded)info.style.setProperty(prop,value,'important');
+    else info.style.removeProperty(prop);
+  }
+}
 function paint(animate:boolean|Frame=false){
   if(!team||creating||el('diagram').hidden)return;
   const replay=mode==='replay',design=mode==='design';
@@ -540,9 +554,11 @@ function paint(animate:boolean|Frame=false){
     const failed=rows.flat().filter(c=>c.state==='failed').map(c=>c.title);
     const status=failed.length?'Ошибка · '+failed.join(', '):active.length?'В работе · '+active.join(', '):label(j);
     const description=note?.kind==='rework'?note.text.replace(/^На доработку[.]\s*/,''):note?.text;
-    const noteText=step||description||status||title;
+    const rework=action==='rework'&&note?.kind==='rework';
+    const noteText=rework&&step&&description?step+' · '+description:step||description||status||title;
     info.append(node('p',noteText));
-    info.title=description||noteText;
+    info.title=rework&&description&&step?noteText:description||noteText;
+    info.tabIndex=0;
     seek.title=events[0].kind==='start'?'Событие':'Показана только доступная часть истории';
     seek.max=String(events.length-1);seek.value=String(index);
     const ticks=el('ticks'),total=Math.max(1,events.length-1);
@@ -563,6 +579,8 @@ function paint(animate:boolean|Frame=false){
     btn('play').title=timer?'Пауза':index===events.length-1?'Воспроизвести сначала':'Продолжить';
     btn('play').setAttribute('aria-label',btn('play').title);
   }
+  if(document.activeElement===info)setExpanded(info,true);
+  else setExpanded(info,false);
   const canvas=el('flow').parentElement!;
   if(frame&&canvas.scrollWidth>canvas.clientWidth&&(!selected||animate)){
     const focus=frame.stage==='done'?(frame.state==='skipped'?0:5):column(frame.stage);
@@ -820,6 +838,9 @@ el('diagram').addEventListener('click',e=>{
   if(timer&&e.target instanceof Element&&e.target.closest('#loop,[data-formula]'))step(cursor);
 });
 initAnalytics(()=>paint());
+const eventLine=el('eventLine');
+eventLine.addEventListener('focus',()=>setExpanded(eventLine,true));
+eventLine.addEventListener('blur',()=>setExpanded(eventLine,false));
 let projectOwner:string|undefined,defaultTarget:Index["target"]=null;
 const repositoryKey=(name:string)=>name.toLowerCase().replace(/\.git$/,'');
 let refreshing=0,refreshQueued=false,refreshError='';
