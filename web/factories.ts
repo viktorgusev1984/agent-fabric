@@ -1,6 +1,6 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
+import {returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
 import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
@@ -41,7 +41,7 @@ function staffing(t:Team,j?:Job){
   el('taskName').textContent=j?.improvement?'В фоне · '+(j.messages[0]??'Оценка улучшения'):history.find(e=>e.role==='owner')?.text??'Состав фабрики';
   el('progress').textContent=parts.length>1?'Готово частей '+a!.current+' из '+parts.length+' · Приглашено '+hired:'';
   const back=returnRoute?.event;
-  el('loop').classList.toggle('used',!!back);
+  el('loop').classList.toggle('used',returnedToLead(j?.timeline??[]));
   el('loop').textContent=!back?'На доработку':back.seq===j?.rev?'↶ На доработку':'↶ Идёт доработка';
   el('appointments').hidden=!events.length;
   el('hires').replaceChildren(...events.map(e=>node('p',new Date(e.time).toLocaleString('ru')+' · '+e.text+
@@ -99,7 +99,8 @@ function connect(frame?:Frame){
       start:vertical?y:x,end:vertical?y+h:x+w,
       left:x,right:x+w,centerY:y+h/2,
       mid:vertical?x+w/2:y+h/2,outer:vertical?x+w:y+h,
-      centerX:x+w/2,top:y,bottom:y+h,active:b.matches('.active,:has(.active)'),failed:b.matches('.failed,:has(.failed)')
+      centerX:x+w/2,top:y,bottom:y+h,active:b.matches('.active,:has(.active)'),failed:b.matches('.failed,:has(.failed)'),
+      passed:b.matches('.passed,.finished > .check-panel')
     };
   }
   const rows=phases.map(group=>[...group.querySelectorAll(':scope > .tier > :is(button,.snapshot),:scope > .check-panel')].map(boundsOf));
@@ -133,14 +134,25 @@ function connect(frame?:Frame){
     line('M'+point(u-size,v-size*.64)+' L'+point(u,v)+' L'+point(u-size,v+size*.64),color,2);
   }
   const streaming=!motion.matches&&!el('flow').classList.contains('frozen');
+  const colors={waiting:'#97acce',passed:'#159575',active:'#3155e6'};
+  type Progress=keyof typeof colors;
+  function progress(target:ReturnType<typeof boundsOf>,blocked=false):Progress{
+    return blocked?'waiting':target.active?'active':target.passed?'passed':'waiting';
+  }
+  function connection(d:string,from:string,to:string,state:Progress,focused=false){
+    const path=line(d,colors[state],focused?3.5:state==='waiting'?1.8:2.5);
+    path.dataset.from=from;path.dataset.to=to;path.dataset.state=state;
+    if(state==='active'&&streaming)line(d,'#adceff',2.5).classList.add('stream');
+    return path;
+  }
   const plan=planRoute(rows[0]);
   // Внутри первой фазы направление всегда вертикальное, даже на широком экране.
   for(const {from,to} of plan.links){
     const x=to.centerX,tip=to.top-4;
-    const d='M'+from.centerX+' '+from.bottom+' L'+x+' '+tip;
-    line(d);
-    line('M'+(x-4)+' '+(tip-6)+' L'+x+' '+tip+' L'+(x+4)+' '+(tip-6),'#97acce',2);
-    if(to.active&&streaming)line(d,'#4166e8',2.4).classList.add('stream');
+    const d='M'+from.centerX+' '+from.bottom+' V'+(from.bottom+tip)/2+' H'+x+' V'+tip;
+    const state=progress(to);
+    connection(d,'lead',baselineKey,state);
+    line('M'+(x-4)+' '+(tip-6)+' L'+x+' '+tip+' L'+(x+4)+' '+(tip-6),colors[state],2);
   }
   const acceptance=rows.length-2;
   const nodes=new Map<string,{pos:ReturnType<typeof boundsOf>;lane:number}>();
@@ -158,17 +170,22 @@ function connect(frame?:Frame){
   const links=[...workLinks,{from:'acceptance',to:'github'}];
   // Draw a dependency only when both endpoints exist in this frame.
   // Bypass intermediate columns in the empty margin above/below the nodes.
-  const joins=new Map<string,[number,number]>();
+  const joins=new Map<string,[number,number,string]>();
   const junction=((vertical?rows[0].at(-1)!:entry).end+rows[1][0].start)/2;
   // Stacked phone cards use side ports. Route between groups in the gap,
   // never through other specialists in the same column.
   const stacked=(lane:number)=>vertical&&lane>0&&lane<acceptance&&
     rows[lane].some(p=>p.top>rows[lane][0].bottom);
   const split=links.filter(l=>l.from==='plan').length>1;
-  for(const link of links){
+  // Shared branches are drawn back to front so a waiting sibling cannot mask live work.
+  const rank={waiting:0,passed:1,active:2};
+  const routes=links.flatMap(link=>{
+    const a=nodes.get(link.from),b=nodes.get(link.to);
+    if(!a||!b||a.lane>=b.lane)return [];
+    return [{link,a,b,state:progress(b.pos,a.pos.failed&&link.from!=='plan')}];
+  });
+  for(const {link,a,b,state} of routes.sort((a,b)=>rank[a.state]-rank[b.state])){
     const {from,to}=link;
-    const a=nodes.get(from),b=nodes.get(to);
-    if(!a||!b||a.lane>=b.lane)continue;
     const incoming=links.filter(l=>l.to===to);
     const offset=to==='acceptance'?0:(incoming.indexOf(link)-(incoming.length-1)/2)*10;
     const out=stacked(a.lane),into=stacked(b.lane);
@@ -179,7 +196,7 @@ function connect(frame?:Frame){
     const adjacent=b.lane===a.lane+1;
     let d='M'+point(x,y);
     if(out||into||viaLead){
-      const gap=(rows[a.lane].at(-1)!.end+rows[a.lane+1][0].start)/2;
+      const gap=adjacent?branch:(rows[a.lane].at(-1)!.end+rows[a.lane+1][0].start)/2;
       if(out||viaLead){
         const right=a.pos.right,exit=a.pos.centerY+(viaLead?14:0);
         d='M'+point(exit,right)+' L'+point(exit,right+9)+' L'+point(gap,right+9);
@@ -195,32 +212,28 @@ function connect(frame?:Frame){
       const bypass=from==='plan'?(vertical?35:46):(vertical?svg.clientWidth-29:svg.clientHeight-66);
       const end=merge?branch:u-10;
       d+=' L'+point(x+10,y)+' L'+point(x+10,bypass)+' L'+point(end,bypass)+' L'+point(end,v)+' L'+point(u,v);
-    }else if(fork||merge){
+    }else if(y!==v){
       d+=' L'+point(branch,y)+' L'+point(branch,v)+' L'+point(u,v);
     }else{
-      const distance=(u-x)*.48;
-      d+=' C'+point(x+distance,y)+' '+point(u-distance,v)+' '+point(u,v);
+      d+=' L'+point(u,y);
     }
-    if(fork&&!viaLead)joins.set('fork',[branch,y]);
-    if(merge)joins.set('merge',[branch,v]);
+    const color=colors[state];
+    if(fork&&!viaLead)joins.set('fork',[branch,y,color]);
+    if(merge)joins.set('merge',[branch,v,color]);
     const focused=!!selectedKey&&(from===selectedKey||to===selectedKey);
-    const busy=b.pos.active&&(!a.pos.failed||from==='plan');
-    const color=focused?'#3155e6':busy?'#7993ee':'#97acce';
-    const path=line(d,color,focused?3:1.75);
-    path.dataset.from=from;path.dataset.to=to;
-    if(selectedKey&&!focused)path.setAttribute('opacity','.35');
+    const path=connection(d,from,to,state,focused);
+    if(selectedKey&&!focused&&state==='waiting')path.setAttribute('opacity','.35');
     if(into){
       const tip=b.pos.left-3,mid=b.pos.centerY+offset;
       line('M'+(tip-4)+' '+(mid-3)+' L'+tip+' '+mid+' L'+(tip-4)+' '+(mid+3),color);
     }else if(!merge||incoming[0]===link)arrow(u,v,color);
-    if(busy&&streaming)line(d,'#4166e8',2.4).classList.add('stream');
-    if(route&&((route.from===0&&from==='plan')||(route.from===1&&to==='acceptance')||
+    if(route&&state==='active'&&((route.from===0&&from==='plan')||(route.from===1&&to==='acceptance')||
         (route.from===4&&to==='github'))&&route.kind!=='rework'&&!a.pos.failed)
       travel(d,route.kind==='experience'?'#7546c7':'#3155e6');
   }
-  for(const [x,y] of joins.values()){
+  for(const [x,y,color] of joins.values()){
     const circle=dot('white',4);
-    circle.setAttribute('stroke','#97acce');
+    circle.setAttribute('stroke',color);
     circle.setAttribute('cx',String(vertical?y:x));
     circle.setAttribute('cy',String(vertical?x:y));
   }
@@ -228,13 +241,7 @@ function connect(frame?:Frame){
   const edge=vertical?svg.clientWidth-13:svg.clientHeight-36;
   const u=(source.start+source.end)/2;
   const loop=el('loop');
-  const tint=returnRoute?'#d96a16':'#91a7ca';
-  function returnBend(turn:number,end:number){
-    const r=Math.min(12,(u-turn)/2,(edge-end)/2,(edge-source.outer)/2);
-    return 'M'+point(u,source.outer)+' L'+point(u,edge-r)+
-      ' Q'+point(u,edge)+' '+point(u-r,edge)+' L'+point(turn+r,edge)+
-      ' Q'+point(turn,edge)+' '+point(turn,edge-r)+' L'+point(turn,end);
-  }
+  const tint=loop.classList.contains('used')?'#d96a16':'#91a7ca';
   function returnArrow(x:number,y:number,side:boolean,weight:number){
     const wing=(s:number)=>side?point(x+s,y+6):point(x+6,y+s);
     line('M'+wing(-4)+' L'+point(x,y)+' L'+wing(4),tint,weight);
@@ -247,16 +254,20 @@ function connect(frame?:Frame){
     const target=key==='lead'?{pos:rows[0][0],lane:0}:nodes.get(key);
     if(!target||target.lane>=acceptance)continue;
     const {pos,lane}=target;
-    // Keep the baseline clear by approaching the lead from the adjacent gap.
+    // With a baseline, approach the lead from the outside so the lines don't cross.
     const direct=key==='lead'&&(vertical||rows[0].length===1);
+    const outside=key==='lead'&&!direct;
     const side=direct||stacked(lane);
-    const turn=direct?(pos.start+pos.end)/2:side?pos.centerY-12:pos.end+15;
-    const x=side?turn:pos.end+3,y=side?pos.outer+3:pos.mid+20;
-    const d=returnBend(turn,y)+(side?'':' L'+point(x,y));
+    const turn=outside?pos.start-16:direct?(pos.start+pos.end)/2:side?pos.centerY-12:pos.end+15;
+    const x=outside?pos.start-3:side?turn:pos.end+3,y=side?pos.outer+3:outside?pos.mid:pos.mid+20;
+    const d='M'+point(u,source.outer)+' L'+point(u,edge)+' L'+point(turn,edge)+' L'+point(turn,y)+(side?'':' L'+point(x,y));
     const path=line(d,tint,weight);
     path.setAttribute('stroke-dasharray','5 7');
     path.dataset.from='acceptance';path.dataset.to=key;
-    returnArrow(x,y,side,weight);
+    path.dataset.state=returnRoute?'active':loop.classList.contains('used')?'passed':'waiting';
+    if(outside)arrow(x,y,tint);
+    else returnArrow(x,y,side,weight);
+    if(returnRoute&&streaming)path.classList.add('stream');
     nearest=Math.max(nearest,turn);
     if(route?.kind==='rework')travel(d,tint);
   }
@@ -495,11 +506,13 @@ function paint(animate:boolean|Frame=false){
   el('learning').hidden=replay;
   el('briefs').parentElement!.hidden=replay;
   el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
-  el('flow').classList.toggle('frozen',replay&&!timer);
+  const live=mode==='current'&&j?.state==='running'&&!refreshError;
+  el('liveFlag').hidden=!live;
+  el('flow').classList.toggle('frozen',replay?!timer:!live);
   draw(rows,j);
   el('flow').querySelectorAll('.phase').forEach(group=>{
     group.classList.toggle('returning',action==='rework'&&group.matches('#acceptance'));
-    group.classList.toggle('finished',group.matches('#result')&&!!j&&['merged','ready'].includes(j.state));
+    group.classList.toggle('finished',!!group.querySelector('button')&&!group.querySelector('button:not(.passed)'));
   });
   inspect(t,j,rows);
   const info=el('eventLine');
@@ -807,7 +820,7 @@ el('diagram').addEventListener('click',e=>{
 initAnalytics(()=>paint());
 let projectOwner:string|undefined,defaultTarget:Index["target"]=null;
 const repositoryKey=(name:string)=>name.toLowerCase().replace(/\.git$/,'');
-let refreshing=0;
+let refreshing=0,refreshQueued=false,refreshError='';
 async function refresh(){
   const ticket=++epoch;
   refreshing=ticket;
@@ -831,6 +844,9 @@ async function refresh(){
       j=assignmentView(updated);
     }
     if(ticket!==epoch)return;
+    const reconnected=!!refreshError;
+    if(reconnected&&el('error').textContent===refreshError)el('error').textContent='';
+    refreshError='';
     const overviewChanged=!el('overview').hidden&&JSON.stringify(teams)!==JSON.stringify(data.teams);
     teams=data.teams;
     const previousOwner=projectOwner;
@@ -873,13 +889,26 @@ async function refresh(){
         setMode(j?'current':'design');
         if(el('diagram').hidden)showPanel('diagram');
       }else if(overviewChanged)overview();
-      else if(mode!=='replay'&&(update||experience)){
+      else if(mode!=='replay'&&(update||experience||reconnected)){
         paint(mode==='current'&&liveHandoff(j?.timeline??[],last));
       }
     }
     el('live').textContent='Обновлено '+new Date().toLocaleTimeString('ru');
-  }catch(e){el('live').textContent='Связь прервана';el('error').textContent=String(e)}
-  finally{if(refreshing===ticket)refreshing=0}
+  }catch(e){
+    if(ticket!==epoch)return;
+    refreshError='Не удалось обновить фабрику. '+String(e);
+    el('liveFlag').hidden=true;
+    if(mode==='current')el('flow').classList.add('frozen');
+    el('live').textContent='Связь прервана';
+    el('error').textContent=refreshError;
+  }finally{
+    if(refreshing===ticket){
+      refreshing=0;
+      const again=refreshQueued&&!busy&&!document.hidden;
+      refreshQueued=false;
+      if(again)void refresh();
+    }
+  }
 }
 async function send(action:string,body:object){
   if(busy)return;
@@ -927,7 +956,14 @@ async function init(){
   // polling for out-of-process CLI changes, background learning and older servers.
   let pending=0;
   function notify(){
-    if(!busy&&!document.hidden&&!pending)pending=window.setTimeout(()=>{pending=0;if(!busy&&!refreshing)void refresh()},100);
+    if(busy||document.hidden||pending)return;
+    pending=window.setTimeout(()=>{
+      pending=0;
+      if(busy||document.hidden)return;
+      // A checkpoint can arrive after the index read but before the job loads.
+      if(refreshing)refreshQueued=true;
+      else void refresh();
+    },100);
   }
   if('EventSource' in window){
     const changes=new EventSource('/api/factories/watch/events');
