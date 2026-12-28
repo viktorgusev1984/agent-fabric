@@ -1,6 +1,6 @@
-import {badge,initAnalytics,openStats,renderTask} from './analytics.js';
+import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
+import {correction,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
 import type {Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type Team={lead_model?:string;projects?:{id:string;repository:string;base:string}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
@@ -31,7 +31,6 @@ function staffing(t:Team,j?:Job){
   const history=j?.history??[];
   const events=history.filter(e=>e.parts||e.role==='lead'&&/Назначил разработчиков|подключил помощь|Разделил работу/.test(e.text));
   const hired=parts.length===1?1:Math.max(0,parts.length-1);
-  const returns=history.filter(e=>e.kind==='rework'||(!e.kind&&e.role!=='owner'&&e.text.startsWith('На доработку.'))).length;
   const source=el('sourceJob') as HTMLAnchorElement;
   source.hidden=!j?.improvement;
   if(j?.improvement){
@@ -40,13 +39,9 @@ function staffing(t:Team,j?:Job){
   }
   el('taskName').textContent=j?.improvement?'В фоне · '+(j.messages[0]??'Оценка улучшения'):history.find(e=>e.role==='owner')?.text??'Состав фабрики';
   el('progress').textContent=parts.length?'Готово частей '+a!.current+' из '+parts.length+' · Приглашено '+hired:'';
-  const action=movement(j?.timeline?.at(-1));
-  const returning=action==='rework';
-  el('loop').hidden=!!j&&!action;
-  el('loop').classList.toggle('used',returning);
-  el('loop').textContent=action==='retry'?'↻ Повтор вызова':action==='handoff'?'Новое назначение':
-    returning?(verticalLayout.matches?'Возврат':'Вернули задачу разработчикам'):
-    returns?'На доработку · '+returns:'На доработку';
+  const back=correction(j?.timeline??[]);
+  el('loop').classList.toggle('used',!!back);
+  el('loop').textContent=!back?'На доработку':back.seq===j?.rev?'↶ На доработку':'↶ Идёт доработка';
   el('appointments').hidden=!events.length;
   el('hires').replaceChildren(...events.map(e=>node('p',new Date(e.time).toLocaleString('ru')+' · '+e.text+
     (e.parts??[]).map((files,i)=>'\nРазработчик '+(e.parts!.length===1?2:i+1)+' — '+files.join(', ')).join(''))));
@@ -81,6 +76,8 @@ function cancelMotion(){
   cancelAnimationFrame(animation);
   svg.querySelectorAll('.moving,.halo').forEach(n=>n.remove());
 }
+let workLinks:Link[]=[];
+let recovering=false;
 function connect(frame?:Frame){
   if(!svg.clientWidth)return;
   cancelMotion();
@@ -92,16 +89,18 @@ function connect(frame?:Frame){
   const phases=[...el('flow').querySelectorAll<HTMLElement>('.phase')];
   // Work in flow / cross-axis coordinates. On a phone the flow goes down.
   const point=(u:number,v:number)=>vertical?v+' '+u:u+' '+v;
-  const rows=phases.map(group=>[...group.querySelectorAll(':scope > .tier > button,:scope > .check-panel')].map(b=>{
+  function boundsOf(b:Element){
     const rect=b.getBoundingClientRect();
     const x=(rect.left-bounds.left)*scale,y=(rect.top-bounds.top)*scale;
     const w=rect.width*scale,h=rect.height*scale;
     return {
       start:vertical?y:x,end:vertical?y+h:x+w,
+      left:x,right:x+w,centerY:y+h/2,
       mid:vertical?x+w/2:y+h/2,outer:vertical?x+w:y+h,
-      centerX:x+w/2,top:y,bottom:y+h,active:b.classList.contains('active'),failed:b.classList.contains('failed')
+      centerX:x+w/2,top:y,bottom:y+h,active:b.matches('.active,:has(.active)'),failed:b.matches('.failed,:has(.failed)')
     };
-  }));
+  }
+  const rows=phases.map(group=>[...group.querySelectorAll(':scope > .tier > :is(button,.snapshot),:scope > .check-panel')].map(boundsOf));
   if(rows.some(r=>!r.length))return;
   const ns='http://www.w3.org/2000/svg';
   function dot(color:string,r:number){
@@ -127,9 +126,9 @@ function connect(frame?:Frame){
     }
     markers.push({path,length,tail,halo,head});
   }
-  function arrow(u:number,v:number,sign=1,color='#97acce'){
+  function arrow(u:number,v:number,color='#97acce'){
     const size=vertical?4:6;
-    line('M'+point(u-sign*size,v-size*.64)+' L'+point(u,v)+' L'+point(u-sign*size,v+size*.64),color,2);
+    line('M'+point(u-size,v-size*.64)+' L'+point(u,v)+' L'+point(u-size,v+size*.64),color,2);
   }
   const streaming=!motion.matches&&!el('flow').classList.contains('frozen');
   const plan=planRoute(rows[0]);
@@ -141,59 +140,104 @@ function connect(frame?:Frame){
     line('M'+(x-4)+' '+(tip-6)+' L'+x+' '+tip+' L'+(x+4)+' '+(tip-6),'#97acce',2);
     if(to.active&&streaming)line(d,'#4166e8',2.4).classList.add('stream');
   }
-  // Шина, стрелки и анимация передачи начинаются только от последнего узла.
-  rows[0]=plan.outgoing;
-  const buses:number[]=[];
-  for(let i=1;i<rows.length;i++){
-    const left=rows[i-1],right=rows[i];
-    const mid=(Math.max(...left.map(p=>p.end))+Math.min(...right.map(p=>p.start)))/2;
-    buses.push(mid);
-    const ys=left.concat(right).map(p=>p.mid);
-    line('M'+point(mid,Math.min(...ys))+' L'+point(mid,Math.max(...ys)));
-    for(const a of left)line('M'+point(a.end,a.mid)+' L'+point(mid,a.mid));
-    for(const b of right){
-      line('M'+point(mid,b.mid)+' L'+point(b.start-4,b.mid));
-      arrow(b.start-4,b.mid);
-    }
-    if(i<3){
-      const cross=i===1?left[0].mid:right[0].mid;
-      const hub=dot('white',vertical?3:4.7);
-      hub.setAttribute('stroke',i===1&&el('loop').classList.contains('used')?'#b6530c':'#90a8ce');
-      hub.setAttribute('cx',String(vertical?cross:mid));hub.setAttribute('cy',String(vertical?mid:cross));
-    }
-    for(let k=0;k<Math.max(left.length,right.length);k++){
-      const a=left[k%left.length],b=right[k%right.length];
-      const d='M'+point(a.end,a.mid)+' L'+point(mid,a.mid)+' L'+point(mid,b.mid)+' L'+point(b.start-5,b.mid);
-      const busy=phases[i].querySelector('.active');
-      if(busy&&streaming&&
-        (i!==1||phases[i].querySelectorAll('button')[k].classList.contains('active'))){
-        line(d,'#4166e8',2.4).classList.add('stream');
+  const acceptance=rows.length-2;
+  const nodes=new Map<string,{pos:ReturnType<typeof boundsOf>;lane:number}>();
+  const entry=recovering?rows[0][0]:plan.outgoing[0];
+  nodes.set('plan',{pos:entry,lane:0});
+  nodes.set('acceptance',{pos:rows[acceptance][0],lane:acceptance});
+  nodes.set('github',{pos:rows.at(-1)![0],lane:acceptance+1});
+  phases.forEach((group,lane)=>{
+    if(!lane||lane>=acceptance)return;
+    group.querySelectorAll<HTMLElement>('button,.snapshot').forEach((b,k)=>{
+      nodes.set(b.dataset.id?.slice(2)??'snapshot',{pos:rows[lane][k],lane});
+    });
+  });
+  const selectedKey=selected.startsWith('1/')?selected.slice(2):'';
+  const links=[...workLinks,{from:'acceptance',to:'github'}];
+  // Draw a dependency only when both endpoints exist in this frame.
+  // Bypass intermediate columns in the empty margin above/below the nodes.
+  const joins=new Map<string,[number,number]>();
+  const junction=((vertical?rows[0].at(-1)!:entry).end+rows[1][0].start)/2,dest=entry.mid;
+  // Stacked phone cards use side ports. Route between groups in the gap,
+  // never through other specialists in the same column.
+  const stacked=(lane:number)=>vertical&&lane>0&&lane<acceptance&&
+    rows[lane].some(p=>p.top>rows[lane][0].bottom);
+  const split=links.filter(l=>l.from==='plan').length>1;
+  for(const link of links){
+    const {from,to}=link;
+    const a=nodes.get(from),b=nodes.get(to);
+    if(!a||!b||a.lane>=b.lane)continue;
+    const incoming=links.filter(l=>l.to===to);
+    const offset=to==='acceptance'?0:(incoming.indexOf(link)-(incoming.length-1)/2)*10;
+    const out=stacked(a.lane),into=stacked(b.lane);
+    const viaLead=vertical&&recovering&&from==='plan'&&rows[0].length>1;
+    const x=a.pos.end,y=a.pos.mid,u=b.pos.start-5,v=b.pos.mid+offset;
+    const fork=from==='plan'&&split,merge=to==='acceptance'&&incoming.length>1;
+    const branch=fork?junction:(Math.max(...rows[b.lane-1].map(p=>p.end))+b.pos.start)/2;
+    const adjacent=b.lane===a.lane+1;
+    let d='M'+point(x,y);
+    if(out||into||viaLead){
+      const gap=(rows[a.lane].at(-1)!.end+rows[a.lane+1][0].start)/2;
+      if(out||viaLead){
+        const right=a.pos.right;
+        d='M'+point(a.pos.centerY,right)+' L'+point(a.pos.centerY,right+9)+' L'+point(gap,right+9);
+      }else d+=' L'+point(gap,y);
+      if(into){
+        const left=b.pos.left;
+        d+=' L'+point(gap,left-12)+' L'+point(b.pos.centerY+offset,left-12)+' L'+point(b.pos.centerY+offset,left-3);
+      }else{
+        if(!adjacent)d+=' L'+point(gap,svg.clientWidth-30)+' L'+point(branch,svg.clientWidth-30);
+        d+=' L'+point(branch,v)+' L'+point(u,v);
       }
-      if(route&&phase(route.from)===i-1&&phase(route.to)===i)
-        travel(d,route.kind==='experience'?'#7546c7':'#3155e6');
+    }else if(!adjacent){
+      const bypass=from==='plan'?(vertical?35:46):(vertical?svg.clientWidth-29:svg.clientHeight-66);
+      const end=merge?branch:u-10;
+      d+=' L'+point(x+10,y)+' L'+point(x+10,bypass)+' L'+point(end,bypass)+' L'+point(end,v)+' L'+point(u,v);
+    }else if(fork||merge){
+      d+=' L'+point(branch,y)+' L'+point(branch,v)+' L'+point(u,v);
+    }else{
+      const distance=(u-x)*.48;
+      d+=' C'+point(x+distance,y)+' '+point(u-distance,v)+' '+point(u,v);
     }
+    if(fork&&!viaLead)joins.set('fork',[branch,y]);
+    if(merge)joins.set('merge',[branch,v]);
+    const focused=!!selectedKey&&(from===selectedKey||to===selectedKey);
+    const busy=b.pos.active&&(!a.pos.failed||from==='plan');
+    const color=focused?'#3155e6':busy?'#7993ee':'#97acce';
+    const path=line(d,color,focused?3:1.75);
+    path.dataset.from=from;path.dataset.to=to;
+    if(selectedKey&&!focused)path.setAttribute('opacity','.35');
+    if(into){
+      const tip=b.pos.left-3,mid=b.pos.centerY+offset;
+      line('M'+(tip-4)+' '+(mid-3)+' L'+tip+' '+mid+' L'+(tip-4)+' '+(mid+3),color);
+    }else if(!merge||incoming[0]===link)arrow(u,v,color);
+    if(busy&&streaming)line(d,'#4166e8',2.4).classList.add('stream');
+    if(route&&((route.from===0&&from==='plan')||(route.from===1&&to==='acceptance')||
+        (route.from===4&&to==='github'))&&route.kind!=='rework'&&!a.pos.failed)
+      travel(d,route.kind==='experience'?'#7546c7':'#3155e6');
   }
-  const origin=rows[phase(feedbackOrigin)];
-  const source=origin.find(p=>p.failed)??origin.at(-1)!;
-  const edge=vertical?svg.clientWidth-9:svg.clientHeight-45;
-  const junction=buses[0],dest=rows[0][0].mid;
+  for(const [x,y] of joins.values()){
+    const circle=dot('white',4);
+    circle.setAttribute('stroke','#97acce');
+    circle.setAttribute('cx',String(vertical?y:x));
+    circle.setAttribute('cy',String(vertical?x:y));
+  }
+  const source=rows[acceptance][0];
+  const edge=vertical?svg.clientWidth-13:svg.clientHeight-36;
   const u=(source.start+source.end)/2;
   const d='M'+point(u,source.outer)+' L'+point(u,edge)+' L'+point(junction,edge)+' L'+point(junction,dest+7);
-  const used=el('loop').classList.contains('used');
-  const tint=used?'#bd570e':'#acbfdc';
-  const drawReturn=used||mode==='design';
-  if(drawReturn)line(d,tint,used?2.3:1.6).setAttribute('stroke-dasharray','5 7');
-  if(vertical){
-    const loop=el('loop');
-    loop.style.top=(junction+7)+'px';
-    loop.style.height=Math.max(0,u-junction-14)+'px';
-  }else{
-    el('loop').style.removeProperty('height');
-    el('loop').style.removeProperty('top');
+  const loop=el('loop');
+  const used=loop.classList.contains('used'),tint=used?'#d96a16':'#acbfdc';
+  loop.hidden=!links.some(l=>l.from==='plan')||vertical&&recovering&&rows[0].length>1;
+  if(!loop.hidden){
+    line(d,tint,used?2.3:1.6).setAttribute('stroke-dasharray','5 7');
+    loop.style.left=(vertical?edge:(junction+u)/2)+'px';
+    loop.style.top=(vertical?(junction+u)/2:edge)+'px';
+    if(used){
+      line('M'+point(junction-5,dest+14)+' L'+point(junction,dest+7)+' L'+point(junction+5,dest+14),tint);
+      if(route?.kind==='rework')travel(d,tint);
+    }
   }
-  const tip=point(junction,dest+7);
-  if(drawReturn)line('M'+point(junction-5,dest+14)+' L'+tip+' L'+point(junction+5,dest+14),tint);
-  if(route?.kind==='rework')travel(d,'#c15708');
   if(!markers.length)return;
   const startTime=performance.now(),duration=mode==='replay'?1120/Number(select('speed').value):950;
   function tick(now:number){
@@ -213,7 +257,7 @@ function connect(frame?:Frame){
   }
   animation=requestAnimationFrame(tick);
 }
-let geometry='',feedbackOrigin=4;
+let geometry='';
 new ResizeObserver(()=>{
   const key=[svg.clientWidth,svg.clientHeight].join('/');
   if(geometry!==key){geometry=key;connect()}
@@ -234,19 +278,48 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   }
   const local=j?.improvement&&!j.improvement.auto_merge;
   const title=i===5&&!local?'GitHub':c.title;
-  const sub=c.key===baselineKey?'Тестировщик · до разработки':
+  const sub=c.key===baselineKey?'До разработки':
     i===0?(j?.stage==='assess'?'Оценка улучшения':'План и критерии'):
     i===5?(local?'Ветка improvement':j?.pr?'PR #'+j.pr:'Pull request'):
+    c.files.length?c.files[0].split('/').at(-1)!+(c.files.length>1?' +'+(c.files.length-1):''):
+    i===1&&!c.key.startsWith('developer')?'По файлам':
     c.invited?'Приглашён':'В команде';
-  const status=c.state==='passed'?(c.key==='lead'?'План готов':c.key===baselineKey?'Завершена':i===5&&j?label(j):'Готово'):(c.waitReason??c.status).replace(/^↶ /,'');
-  button.replaceChildren(node('strong',title),node('span',sub,'sub'),node('small',status));
+  const status=c.state==='passed'?(c.key==='lead'?'План готов':c.key===baselineKey?'Готово':i===5&&j?label(j):'Готово'):(c.waitReason??c.status).replace(/^[↶!] /,'');
+  const state=node('small','');
+  state.append(node('span',status,'reason'));
+  button.replaceChildren(node('strong',title),node('span',sub,'sub'),state);
   if(i===1)button.prepend(signal);
   button.title=[title,sub,status].join(' · ');
 }
 function draw(rows:Card[][],j?:Job){
-  const tiers=el('flow').querySelectorAll<HTMLElement>('.tier');
-  rows.forEach((row,i)=>{
-    const group=tiers[i];
+  const flow=el('flow'),acceptance=el('acceptance');
+  const {lanes,links,snapshot}=assignmentChains(rows[1],j);
+  workLinks=links;
+  el('checksTotal').textContent=checksTotal();
+  recovering=j?.stage==='develop'&&!!j.workers?.recovery?.length;
+  const layout=JSON.stringify([snapshot,...lanes.map(l=>l.title)]);
+  if(flow.dataset.layout!==layout){
+    flow.dataset.layout=layout;
+    flow.querySelectorAll('.work').forEach(n=>n.remove());
+    for(const lane of lanes){
+      const group=node('div','','phase work');
+      group.append(node('h3',lane.title),node('div','','tier developers'));
+      if(snapshot&&lane===lanes[0]){
+        const source=node('div','Снимок файлов','snapshot');
+        source.title='Текущая версия файлов с сохранёнными правками прошлых попыток';
+        group.lastElementChild!.append(source);
+      }
+      flow.insertBefore(group,acceptance);
+    }
+    flow.style.setProperty('--lanes',String(lanes.length));
+  }
+  const columns=[rows[0],...lanes.map(l=>l.cards),...rows.slice(2)];
+  const tiers=flow.querySelectorAll<HTMLElement>('.tier');
+
+  columns.forEach((row,n)=>{
+    const i=n===0?0:n<=lanes.length?1:n-lanes.length+1;
+    const group=tiers[n];
+    group.dataset.stage=String(i);
     if(i===0){
       const sequential=row.length>1;
       group.style.display=sequential?'grid':'';
@@ -261,9 +334,9 @@ function draw(rows:Card[][],j?:Job){
       const button=existing.get(id)??document.createElement('button');
       existing.delete(id);
       button.dataset.id=id;
-      button.className=c.state;
+      button.className=c.planned?'planned':c.state;
       button.setAttribute('aria-pressed',String(selected===id));
-      const usage=badge(j,c.key);
+      const usage=badge(c.key,i);
       const key=JSON.stringify([usage,c,i===5?j?.state:i===0?j?.stage:null]);
       if(button.dataset.view!==key){
         button.dataset.view=key;
@@ -279,7 +352,7 @@ function draw(rows:Card[][],j?:Job){
         paint();
         if(selected)el('detail').scrollIntoView({block:'nearest'});
       };
-      const target=group.children[k];
+      const target=group.children[k+Number(snapshot&&n===1)];
       if(target!==button)group.insertBefore(button,target??null);
     }
     existing.forEach(b=>b.remove());
@@ -291,15 +364,30 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   box.hidden=!c;
   if(!c){selected='';box.replaceChildren();return}
   const role=c.key.split('#')[0];
-  const events=j?.history.filter(e=>e.role===c.key)??[];
-  const calls=j?.usage?j.usage.ops.filter(op=>op.role===c.key)
+  const stage=Number(selected.split('/')[0]);
+  const events=j?.history.filter((e,i)=>{
+    if(e.role!==c.key)return false;
+    if(role!=='tester'||!c.key.includes('#'))return true;
+    const frame=j.timeline?.find(f=>f.history_len>i);
+    return matchesAssignment(c.key,stage,frame?.from??frame?.stage);
+  })??[];
+  const assigned=(op:{role:string;stage?:string})=>c.key==='system'?op.stage==='check':
+    op.role===c.key&&matchesAssignment(c.key,stage,op.stage);
+  const calls=j?.usage?j.usage.ops.filter(assigned)
     .map(op=>({op,time:op.time,iteration:op.iteration??'—'})):
     (j?.timeline??[]).flatMap(f=>(f.operations??[])
-      .filter(op=>op.role===c.key).map(op=>({op,time:f.time,iteration:f.iteration})));
-  const key=JSON.stringify([selected,t.id,j?.id,mode,c,events.length,calls.at(-1),t.roles[role]]);
+      .filter(op=>assigned({...op,stage:op.stage??f.from??f.stage})).map(op=>({op,time:f.time,iteration:f.iteration})));
+  const inputs=workLinks.filter(link=>stage===1&&link.to===c.key);
+  const snapshot=inputs.some(link=>link.from==='snapshot');
+  const authors=inputs.map(link=>rows[1].find(item=>item.key===link.from)?.title).filter(Boolean);
+  const key=JSON.stringify([selected,t.id,j?.id,mode,c,snapshot,authors,events.length,calls.at(-1),t.roles[role]]);
   if(box.dataset.key===key&&box.childElementCount)return;
   box.dataset.key=key;
   box.replaceChildren(node('strong',c.title+' · '+(c.waitReason??c.status)));
+  if(c.planned){
+    box.append(node('p',['','','Проверка патча и запуск проверок проекта.','После автопроверок фабрика назначит тестирование по критериям задачи.','После тестирования фабрика назначит итоговое ревью.'][stage]));
+    if(!calls.length)return;
+  }
   if(!['system','github','check'].includes(role)){
     const lead=j?j.lead_model:t.lead_model;
     const strong=role==='lead'||role==='critic'||(role==='developer'&&j?.adaptation?.strong_parts?.includes(Number(c.key.split('#')[1]??1)));
@@ -307,6 +395,13 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
     else box.append(node('p',strong&&lead?lead:[t.model.client,t.model.model].filter(Boolean).join(' · ')));
     if(mode!=='replay'&&t.roles[role])box.append(node('p','Текущая роль · '+t.roles[role]));
   }
+  if(selected.startsWith('1/')&&!c.key.startsWith('developer')){
+    box.append(node('p',snapshot?
+      'Проверяет текущую версию назначенных файлов с учётом сохранённых правок. В этой попытке их никто не меняет.':
+      'Проверяет назначенные файлы до общей приёмки.'+(authors.length?' Источники правок — '+authors.join(', ')+'.':'')));
+  }
+  if(c.key===baselineKey)box.append(node('p','Входной тестировщик воспроизводит проблему до разработки.'));
+  if(selected.startsWith('3/'))box.append(node('p','Проверяет решение после общих проверок проекта.'));
   if(c.files.length)box.append(node('p',c.files.join('\n')));
   if(!j)return;
   const operations=node('div','');operations.id='operations';
@@ -342,32 +437,28 @@ function paint(animate:boolean|Frame=false){
   if(j&&replay&&source?.usage)j.usage=projection({...j,usage:source.usage},true);
   const roles=j?.role_keys?.length?j.role_keys:Object.keys(t.roles);
   const action=movement(frame);
-  const recent=action==='rework'?frame:undefined;
-  feedbackOrigin=recent?.from&&column(recent.from)>=1?column(recent.from):4;
   const rows=handoffRows(roles,j);
-  el('flow').querySelectorAll('.phase').forEach((group,i)=>{
-    group.classList.toggle('returning',action==='rework'&&phase(feedbackOrigin)===i);
-    group.classList.toggle('finished',i===3&&!!j&&['merged','ready'].includes(j.state));
-  });
   for(const id of ['design','current','replay'])btn(id).setAttribute('aria-pressed',String(id===mode));
   btn('current').disabled=!job;
+  btn('assignments').hidden=mode!=='current'||latestAssignments(events)<0;
   btn('replay').disabled=!job?.timeline?.length;
   btn('replay').title=btn('replay').disabled?'Нет записанных событий':'Воспроизвести события задачи';
   el('chatTitle').textContent=replay?'Чат задачи · текущие данные':'Чат задачи';
   btn('editDesign').hidden=!design;
   btn('editDesign').disabled=t.jobs.some(x=>!['merged','stopped'].includes(x.state));
-  el('player').hidden=!replay;
+  el('player').hidden=design||!events.length;
   el('repo').textContent=[j?.target?.repository??t.repository,j?.target?.base??t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
   const step=movementTitle(rows,j);
-  el('state').textContent=step||(j?label(j):'Состав команды');
+  el('state').textContent=j?label(j):'Состав команды';
   el('jobRef').hidden=!j;
   el('jobRef').textContent=j?'#'+j.id.slice(0,6):'';
   el('iteration').textContent=j?.iteration?'Итерация '+String(j.iteration).padStart(2,'0'):'';
   el('counter').hidden=!replay;
   el('taskDetails').hidden=design;
-  el('mapTask').textContent=design?'Маршрут задачи':j?.messages[0]?.slice(0,100)??'Фоновая задача';
+  el('mapTask').textContent=design?'Маршрут задачи':j?.messages[0]?.split('\n')[0]??'Фоновая задача';
+  el('mapTask').title=el('mapTask').textContent;
   staffing(t,j);
-  renderTask(j,t.id,replay,!!action);
+  renderTask(j,t.id,replay);
   const used=j?.history.some(e=>e.kind==='experience');
   el('applied').hidden=!used;
   el('learning').hidden=replay;
@@ -375,6 +466,10 @@ function paint(animate:boolean|Frame=false){
   el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
   el('flow').classList.toggle('frozen',replay&&!timer);
   draw(rows,j);
+  el('flow').querySelectorAll('.phase').forEach(group=>{
+    group.classList.toggle('returning',action==='rework'&&group.matches('#acceptance'));
+    group.classList.toggle('finished',group.matches('#result')&&!!j&&['merged','ready'].includes(j.state));
+  });
   inspect(t,j,rows);
   const info=el('eventLine');
   info.className=frame?.kind??'';
@@ -386,9 +481,10 @@ function paint(animate:boolean|Frame=false){
     const title=step||(frame.kind==='experience'?'Применён опыт команды':label(frame));
     const seconds=Math.max(0,Math.floor((Date.parse(frame.time)-Date.parse(events[0].time))/1000));
     const clock=replay&&events[0].kind==='start'?
-      String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0'):
+      [...(seconds>=3600?[Math.floor(seconds/3600)]:[]),Math.floor(seconds/60)%60,seconds%60]
+        .map(n=>String(n).padStart(2,'0')).join(':'):
       new Date(frame.time).toLocaleTimeString('ru');
-    const heading=node('strong',title);
+    const heading=node('strong','');
     heading.prepend(node('time',clock));
     info.classList.toggle('complete',['merged','ready'].includes(frame.state));
     info.append(heading);
@@ -398,32 +494,33 @@ function paint(animate:boolean|Frame=false){
     const failed=rows.flat().filter(c=>c.state==='failed').map(c=>c.title);
     const status=failed.length?'Ошибка · '+failed.join(', '):active.length?'В работе · '+active.join(', '):label(j);
     const description=note?.kind==='rework'?note.text.replace(/^На доработку[.]\s*/,''):note?.text;
-    const noteText=description||status;
-    if(noteText!==title)info.append(node('p',noteText));
-    if(replay&&events[0].kind!=='start')info.append(node('small','Показана только доступная часть истории.'));
-    if(replay){
-      seek.max=String(events.length-1);seek.value=String(index);
-      const ticks=el('ticks'),total=Math.max(1,events.length-1);
-      ticks.style.setProperty('--played',(index/total*100)+'%');
-      seek.style.setProperty('--pointer',getComputedStyle(heading).color);
-      const stride=Math.ceil(events.length/(verticalLayout.matches?14:36));
-      ticks.replaceChildren(...events.flatMap((e,n)=>{
-        const event=movement(e);
-        if(n%stride&&n!==total&&!event&&e.kind!=='experience')return [];
-        const dot=node('i','',(event??e.kind)+(n<=index?' visited':''));
-        dot.style.left=(n/total*100)+'%';
-        return [dot];
-      }));
-      el('counter').textContent=(index+1)+' / '+events.length;
-      btn('back').disabled=index===0;btn('next').disabled=index===events.length-1;
-      btn('play').disabled=events.length<2;
-      btn('play').textContent=timer?'Пауза':index===events.length-1?'Сначала':'Пуск';
-    }
+    const noteText=step||description||status||title;
+    info.append(node('p',noteText));
+    info.title=description||noteText;
+    seek.title=events[0].kind==='start'?'Событие':'Показана только доступная часть истории';
+    seek.max=String(events.length-1);seek.value=String(index);
+    const ticks=el('ticks'),total=Math.max(1,events.length-1);
+    ticks.style.setProperty('--played',(index/total*100)+'%');
+    seek.style.setProperty('--pointer',getComputedStyle(heading).color);
+    const stride=Math.ceil(events.length/(verticalLayout.matches?14:36));
+    ticks.replaceChildren(...events.flatMap((e,n)=>{
+      const event=movement(e);
+      if(n%stride&&n!==total&&event!=='rework')return [];
+      const dot=node('i','',(event??e.kind)+(n<=index?' visited':''));
+      dot.style.left=(n/total*100)+'%';
+      return [dot];
+    }));
+    el('counter').textContent=(index+1)+' / '+events.length;
+    btn('back').disabled=index===0;btn('next').disabled=index===events.length-1;
+    btn('play').disabled=events.length<2;
+    btn('play').textContent=timer?'Ⅱ':'▶';
+    btn('play').title=timer?'Пауза':index===events.length-1?'Воспроизвести сначала':'Продолжить';
+    btn('play').setAttribute('aria-label',btn('play').title);
   }
   const canvas=el('flow').parentElement!;
   if(frame&&canvas.scrollWidth>canvas.clientWidth&&(!selected||animate)){
-    const focus=action==='rework'?feedbackOrigin:frame.stage==='done'?(frame.state==='skipped'?0:5):column(frame.stage);
-    const target=el('flow').querySelectorAll('.tier')[focus];
+    const focus=action==='rework'?2:frame.stage==='done'?(frame.state==='skipped'?0:5):column(frame.stage);
+    const target=el('flow').querySelector('.tier[data-stage="'+focus+'"] .active')??el('flow').querySelector('.tier[data-stage="'+focus+'"]');
     if(target)canvas.scrollLeft+=target.getBoundingClientRect().left-canvas.getBoundingClientRect().left-22;
   }
   geometry=[svg.clientWidth,svg.clientHeight].join('/');
@@ -432,18 +529,20 @@ function paint(animate:boolean|Frame=false){
 function pause(){
   clearTimeout(timer);timer=0;cancelMotion();
 }
-function setMode(next:Mode){
+function setMode(next:Mode,start=0){
   if(next==='replay'&&!job?.timeline?.length)return;
-  pause();mode=next;cursor=0;selected='';
+  pause();mode=next;cursor=start;selected='';
   recording=next==='replay'?job:undefined;
   paint();
 }
 function step(n:number){
+  if(mode==='current')return setMode('replay',Math.max(0,n));
   const count=recording?.timeline?.length??0;
   if(!count)return;
   pause();cursor=Math.max(0,Math.min(n,count-1));paint();
 }
 function play(){
+  if(mode==='current')setMode('replay');
   const count=recording?.timeline?.length??0;
   if(!count)return;
   if(cursor===count-1)cursor=0;
@@ -453,8 +552,12 @@ function play(){
   }
   schedule(false);
 }
+btn('assignments').onclick=()=>{
+  const index=latestAssignments(job?.timeline??[]);
+  if(index>=0)setMode('replay',index);
+};
 btn('play').onclick=()=>timer?step(cursor):play();
-btn('back').onclick=()=>step(cursor-1);
+btn('back').onclick=()=>step(seek.valueAsNumber-1);
 btn('next').onclick=()=>step(cursor+1);
 seek.oninput=()=>step(seek.valueAsNumber);
 select('speed').onchange=()=>{if(timer){pause();play()}};
@@ -640,11 +743,13 @@ function showStatistics(){
 el('diagram').addEventListener('click',e=>{
   if(timer&&e.target instanceof Element&&e.target.closest('#loop,[data-formula]'))step(cursor);
 });
-initAnalytics();
+initAnalytics(()=>paint());
 let projectOwner:string|undefined;
 const repositoryKey=(name:string)=>name.toLowerCase().replace(/\.git$/,'');
+let refreshing=0;
 async function refresh(){
   const ticket=++epoch;
+  refreshing=ticket;
   try{
     const data=await request<Index>('factories');
     if(ticket!==epoch)return;
@@ -708,6 +813,7 @@ async function refresh(){
     }
     el('live').textContent='Обновлено '+new Date().toLocaleTimeString('ru');
   }catch(e){el('live').textContent='Связь прервана';el('error').textContent=String(e)}
+  finally{if(refreshing===ticket)refreshing=0}
 }
 async function send(action:string,body:object){
   if(busy)return;
@@ -754,7 +860,7 @@ async function init(){
   // polling for out-of-process CLI changes, background learning and older servers.
   let pending=0;
   function notify(){
-    if(!busy&&!document.hidden&&!pending)pending=window.setTimeout(()=>{pending=0;if(!busy)void refresh()},100);
+    if(!busy&&!document.hidden&&!pending)pending=window.setTimeout(()=>{pending=0;if(!busy&&!refreshing)void refresh()},100);
   }
   if('EventSource' in window){
     const changes=new EventSource('/api/factories/watch/events');

@@ -3,6 +3,7 @@ import {
   category,
   closed,
   count,
+  cumulative,
   day,
   defaults,
   elapsed,
@@ -21,7 +22,7 @@ import {
   type Report,
   type Sample,
 } from './metrics.js';
-import { labels, type Job, type Summary } from './timeline.js';
+import { column, correction, labels, matchesAssignment, type Job, type Summary } from './timeline.js';
 
 const el = (id: string) => document.getElementById(id)!;
 const select = (id: string) => el(id) as HTMLSelectElement;
@@ -65,6 +66,8 @@ const role = (id: string) =>
       tester: 'Тестировщик',
       developer: 'Разработчик',
       critic: 'Критик',
+      reviewer: 'Рецензент',
+      'tester#baseline': 'Входная проверка',
       'check#project': 'Проверка проекта',
       'check#diff': 'Проверка патча',
     }) as Record<string, string>
@@ -79,7 +82,6 @@ let jobReport: Report | undefined,
 let team = '',
   limit = 10,
   activity = false,
-  pinned = false,
   rates = defaults.slice(),
   cash = false,
   requestId = 0;
@@ -157,6 +159,22 @@ const table = (heads: string[], rows: string[], total?: string) =>
   '</tbody>' +
   (total ? '<tfoot>' + total + '</tfoot>' : '') +
   '</table></div>';
+function groupSamples(ops: Sample[], kind: string) {
+  const groups = new Map<string, Sample[]>();
+  for (const o of ops) {
+    const id =
+      kind === 'phase'
+        ? o.rework
+          ? 'Доработка'
+          : (labels[o.stage] ?? o.stage)
+        : kind === 'role'
+          ? role(o.role.split('#')[0] === 'check' ? 'Проверки' : o.role.split('#')[0])
+          : role(o.role);
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id)!.push(o);
+  }
+  return groups;
+}
 function breakdown(jobs: Report[], area: Area) {
   const ops = flat(jobs),
     s = totals(ops),
@@ -251,19 +269,7 @@ function breakdown(jobs: Report[], area: Area) {
       row('Итого', jobs),
     );
   } else {
-    const groups = new Map<string, Sample[]>();
-    for (const o of ops) {
-      const id =
-        k === 'phase'
-          ? o.rework
-            ? 'Доработка'
-            : (labels[o.stage] ?? o.stage)
-          : k === 'role'
-            ? role(o.role.split('#')[0] === 'check' ? 'Проверки' : o.role.split('#')[0])
-            : role(o.role);
-      if (!groups.has(id)) groups.set(id, []);
-      groups.get(id)!.push(o);
-    }
+    const groups = groupSamples(ops, k);
     const row = (name: string, a: Sample[], total = false) => {
       const t = totals(a);
       const bar = total
@@ -311,12 +317,84 @@ function breakdown(jobs: Report[], area: Area) {
     '</b></div>'
   );
 }
-export function badge(j: Job | undefined, id: string) {
-  const ops = j?.usage?.ops.filter((o) => o.role === id) ?? [];
-  if (!ops.length) return '';
-  if (id === 'github') return 'API × ' + ops.length;
+function usageText(ops: Sample[]) {
+  if (!ops.length) return '—';
+  if (cash) return price(ops);
   const m = totals(ops);
-  return m.calls ? known(m.total) + ' ток.' : time(m.time / 1000);
+  if (!m.calls) return time(m.time / 1000);
+  const value = known(m.total);
+  return value === '—' ? value : value + ' ток.';
+}
+export function badge(id: string, stage: number) {
+  if (!jobReport) return '';
+  const ops = jobReport.ops.filter((o) => id === 'system' ? o.stage === 'check' :
+    o.role === id && matchesAssignment(id, stage, o.stage));
+  if (id === 'github' && ops.length && !cash) return 'API × ' + ops.length;
+  return usageText(ops);
+}
+export function checksTotal() {
+  const ops = jobReport?.ops.filter((o) => [2, 3, 4].includes(column(o.stage)));
+  return ops ? usageText(ops) : '';
+}
+
+function liveBars(r: Report) {
+  const groups = [...groupSamples(r.ops, select('liveGroup').value)];
+  const rows = groups.map(([name, ops]) => {
+    const cost = cash ? estimate(ops, rates) : undefined;
+    const value = cost ? (cost.partial ? 0 : cost.kopecks) : totals(ops).total.value;
+    return { name, value, text: usageText(ops) };
+  });
+  const max = Math.max(1, ...rows.map(row => row.value));
+  el('liveBars').innerHTML = rows.map(({ name, value, text }) =>
+    '<div><span>' + escapeHtml(name) + '</span><i><i style="width:' + (100 * value / max) +
+    '%"></i></i><b>' + text + '</b></div>').join('') || '<small>Пока нет операций</small>';
+}
+
+function liveChart(r: Report, returned?: string) {
+  const { points, missing } = cumulative(r, cash ? rates : undefined);
+  const plot = el('livePlot');
+  el('liveUnit').textContent = cash ? 'Стоимость во времени' : 'Токены во времени';
+  el('liveTime').textContent = time(elapsed(r));
+  if (!points.length) {
+    plot.textContent = 'Нет измерений';
+    return;
+  }
+  const first = points[0].at, last = points.at(-1)!;
+  const start = Math.min(Date.parse(r.started ?? '') || first, first);
+  const end = Math.max(Date.parse(r.last ?? '') || last.at, last.at);
+  const x = (at: number) => 4 + 332 * (at - start) / Math.max(1, end - start);
+  const y = (v: number) => 92 - 75 * v / Math.max(1, last.value);
+  const since = Date.parse(returned ?? '');
+  const shade = since >= start && since <= end
+    ? '<rect x="' + x(since) + '" y="8" width="' + (336 - x(since)) + '" height="84" fill="#ffebd4"/>' +
+      '<path d="M' + x(since) + ' 8V92" stroke="#d96a16" stroke-dasharray="3 3"><title>На доработку</title></path>'
+    : '';
+  const line = 'M4 92' + points.map(p => 'H' + x(p.at) + 'V' + y(p.value)).join('') + 'H336';
+  const amount = cash ? decimal(last.value / 100, 2) + ' ₽' : fmt(last.value) + ' ток.';
+  plot.innerHTML = '<svg viewBox="0 0 340 100" preserveAspectRatio="none" role="img" aria-label="Накоплено ' +
+    (missing ? 'по неполным данным ' : '') + amount + '"><defs><linearGradient id="wash" x2="0" y2="1"><stop stop-color="#4467ff" stop-opacity=".16"/>' +
+    '<stop offset="1" stop-color="#4467ff" stop-opacity=".02"/></linearGradient></defs>' +
+    shade + '<path d="M4 17H336M4 54H336M4 92H336" stroke="#d7e1f4" stroke-dasharray="4 5"/>' +
+    '<path d="' + line + ' V92Z" fill="url(#wash)"/><path d="' + line +
+    '" stroke="currentColor" stroke-width="2.5" vector-effect="non-scaling-stroke" fill="none"/>' +
+    '<circle cx="336" cy="' + y(last.value) + '" r="4.5" fill="currentColor" stroke="white"/></svg>' +
+    '<small>' + (r.started ? '00:00' : 'Первый замер') + '</small><small>' +
+    (missing ? 'Неполные данные' : amount) + '</small>';
+}
+
+function liveStats(r: Report, returned?: string) {
+  const m = totals(r.ops);
+  const part = (title: string, v: Count) => '<div><span>' + title + '</span><b>' +
+    (v.size ? known(v) : '—') + '</b></div>';
+  const total = m.calls ? known(m.total) : '—';
+  const recorded = r.partial ? 'Неполная история' : 'Вызовов модели · ' + m.calls;
+  el('liveTotal').innerHTML = '<div class="liveHead"><h3>Учтено по задаче</h3><small>' + recorded +
+    '</small></div><div class="amount"><strong>' + (cash ? usageText(r.ops) : total) + '</strong> ' +
+    (cash ? total + ' ток.' : 'токенов') + '</div>' +
+    part('Вход', m.input) + part('Из них из кэша', m.cache) + part('Выход', m.output) +
+    part('Доработка · возвратов ' + r.returns, m.rework);
+  liveBars(r);
+  liveChart(r, returned);
 }
 function taskStrip(r: Report, replay: boolean) {
   const m = totals(r.ops),
@@ -336,23 +414,20 @@ function taskStrip(r: Report, replay: boolean) {
     ) + coverage([r])
   );
 }
-export function renderTask(j: Job | undefined, id: string, replay = false, showingAction = false) {
+export function renderTask(j: Job | undefined, id: string, replay = false) {
   loadSettings(id);
   const r = j ? projection(j, replay) : undefined;
   jobReport = r;
-  pinned = replay;
-  el('taskMetrics').hidden = !r;
-  (el('loop') as HTMLButtonElement).disabled = showingAction || !r?.ops.some((o) => o.rework);
+
+  el('liveStats').hidden = el('taskMetrics').hidden = !r;
+  (el('loop') as HTMLButtonElement).disabled = !r?.ops.some((o) => o.rework);
   if (!r) return;
+  liveStats(r, correction(j?.timeline ?? [])?.time);
   el('taskSummary').innerHTML = taskStrip(r, replay);
   el('taskBreakdown').innerHTML =
     '<div class="between"><h2>Разбивка по задаче</h2><button data-formula>ƒx Формула</button></div><div id="taskTable">' +
     breakdown([r], 'task') +
     '</div>';
-  if (!showingAction && r.returns && r.ops.some((o) => o.rework)) {
-    el('loop').hidden = false;
-    el('loop').textContent = 'Расход на доработки · ' + known(totals(r.ops).rework) + ' ток.';
-  }
 }
 function factoryStrip(jobs: Report[]) {
   const m = metrics(jobs);
@@ -883,10 +958,7 @@ function formula() {
     }
     d.close();
     if (!el('statsPanel').hidden) render();
-    if (jobReport) {
-      el('taskSummary').innerHTML = taskStrip(jobReport, pinned);
-      el('taskTable').innerHTML = breakdown([jobReport], 'task');
-    }
+    else repaint();
   };
   preview();
   d.showModal();
@@ -919,7 +991,10 @@ export function openStats(
   visible = [];
   void reload();
 }
-export function initAnalytics() {
+let repaint: () => void;
+export function initAnalytics(refresh: () => void) {
+  repaint = refresh;
+  select('liveGroup').onchange = () => { if (jobReport) liveBars(jobReport); };
   el('loop').onclick = showRework;
   for (const id of ['period', 'kind', 'basis']) select(id).onchange = render;
   select('sort').onchange = list;

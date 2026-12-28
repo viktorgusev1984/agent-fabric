@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
+import {correction,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
 const team=['a.ts','b.ts'].map(path=>[path]);
@@ -124,6 +124,12 @@ test('входная проверка сохраняется по журналу
   const rework=handoffRows(roles,atFrame(source,returned));
   assert.deepEqual(rework[0].map(c=>c.state),['passed','passed']);
   assert.equal(rework[3][1].state,'returned');
+  assert.equal(correction([testing]),undefined);
+  assert.equal(correction([testing,returned,retry]),returned);
+  for(const kind of ['retry','handoff','rework']){
+    assert.equal(correction([returned,retry,{...retry,kind}]),undefined);
+  }
+  assert.equal(correction([returned,retry,testing]),undefined);
   const next=handoffRows(roles,atFrame(source,retry));
   assert.deepEqual(next[0].map(c=>c.key),['lead','tester#baseline']);
   assert.equal(next[0][1].state,'passed');
@@ -234,6 +240,10 @@ test('recovery shows individual blockers, handoffs and retries without changing 
     ...atFrame(source,{...choice,workers:{recovery:workers}}),timeline:[{...choice,kind:'retry'}],history:[{role,kind:'retry'}]
   });
   assert.deepEqual(rows([lead])[1].map(c=>c.waitReason),['Ждёт решения руководителя','Ждёт решения руководителя']);
+  const planning=atFrame(source,choice);
+  assert.deepEqual(assignmentChains(graph(roles,planning)[1],planning).links.map(l=>l.from+'>'+l.to),[
+    'plan>developer#1','developer#1>acceptance','plan>developer#2','developer#2>acceptance'
+  ]);
   const active=[
     {...lead,status:'passed'},
     {key:'developer#3',title:'Разработчик 3',files:['b.ts'],status:'running'},
@@ -258,4 +268,47 @@ test('waiting reasons in replay use dependencies recorded at that revision',()=>
   assert.equal(history[3][0].waitReason,'Ждёт общих проверок');
   assert.equal(graph(roles,atFrame(source,{...split,depends_on:undefined}))[1][1].waitReason,'В очереди на запуск');
   assert.equal(graph(roles,atFrame(source,{...split,completed:[0],running:[1]}))[1][1].waitReason,undefined);
+});
+
+test('file checks consume only their writers or an independent snapshot before acceptance',()=>{
+  const recovery=[
+    {key:'developer#1',title:'Разработчик 1',status:'running',waiting_for:[]},
+    {key:'developer#2',title:'Разработчик 2',status:'running',waiting_for:[]},
+    {key:'tester#1',title:'Тестировщик 1',status:'waiting',waiting_for:['developer#1','developer#2']},
+    {key:'critic#1',title:'Критик 1',status:'failed',waiting_for:[]}
+  ];
+  const f={...frame,workers:{recovery}};
+  const current={...atFrame(job,f),history:[{role:'critic#1',text:'Есть замечания'}]};
+  const rows=graph(roles,current);
+  const result=assignmentChains(rows[1],current);
+  assert.deepEqual(result.lanes.map(l=>l.cards.map(c=>c.key)),[
+    ['developer#1','developer#2'],['critic#1','tester#1']
+  ]);
+  assert.equal(result.lanes[1].cards[0].status,'Есть замечания');
+  assert.deepEqual(result.links.map(l=>l.from+'>'+l.to),[
+    'plan>developer#1','plan>developer#2','developer#1>tester#1','developer#2>tester#1',
+    'tester#1>acceptance','snapshot>critic#1','critic#1>acceptance'
+  ]);
+  assert.ok(rows.slice(2,5).flat().every(c=>c.planned&&!c.state));
+  assert.deepEqual(rows.slice(2,5).map(row=>row[0].title),['Тесты CI','Тестировщик','Критик']);
+  assert.equal(latestAssignments([frame,f,frame]),1);
+  assert.equal(latestAssignments([frame]),-1);
+  assert.equal(matchesAssignment('tester#1',3,'develop'),false);
+  assert.equal(matchesAssignment('tester#1',1,'test'),false);
+  assert.equal(matchesAssignment('tester#1',3,'test'),true);
+});
+
+test('recorded dependencies create sequential work lanes and do not leak across attempts',()=>{
+  const current=atFrame(job,{...frame,depends_on:[[],[1]]});
+  const result=assignmentChains(graph(roles,current)[1],current);
+  assert.equal(result.lanes.length,2);
+  assert.deepEqual(result.links.map(l=>l.from+'>'+l.to),[
+    'plan>developer#1','developer#1>developer#2','developer#2>acceptance'
+  ]);
+  for(const waiting_for of [undefined,['developer#1']]){
+    const legacy={...current,workers:{recovery:[{key:'tester#1',title:'Тестировщик',status:'blocked',waiting_for}]}};
+    const old=assignmentChains(graph(roles,legacy)[1],legacy);
+    assert.ok(!old.snapshot);
+    assert.ok(!old.links.some(l=>l.to==='tester#1'));
+  }
 });

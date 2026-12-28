@@ -37,6 +37,7 @@ impl Experience {
 pub(super) struct Adaptation {
     pub(super) parts: Vec<Vec<String>>,
     pub(super) depends_on: Vec<Vec<usize>>,
+    pub(super) parallel_tests: bool,
     pub(super) strong_parts: Vec<usize>,
     // current remains the completed count for existing clients and learning.
     pub(super) current: usize,
@@ -62,6 +63,7 @@ impl Adaptation {
     }
     pub(super) fn reset(&mut self) {
         self.parts.clear();
+        self.parallel_tests = false;
         self.depends_on.clear();
         self.strong_parts.clear();
         self.restart();

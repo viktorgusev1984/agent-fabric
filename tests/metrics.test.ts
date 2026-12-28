@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   metrics,
+  cumulative,
   projection,
   totals,
   defaults,
@@ -119,6 +120,32 @@ test('replay has no future or detached charges, live includes both', () => {
   };
   assert.deepEqual(projection(j, true).ops, [sample]);
   assert.equal(projection(j, false).ops.length, 3);
+  assert.equal(cumulative(projection(j, true)).points.at(-1)?.value, 12000);
+  assert.equal(cumulative(projection(j, false)).points.at(-1)?.value, 36000);
+});
+
+test('the chart groups simultaneous measurements and flags gaps without inventing zeroes', () => {
+  const ops = [
+    { ...sample, time: iso(3) },
+    { ...sample, time: iso(2), tokens: null, input_tokens: null },
+    sample, sample,
+  ];
+  assert.deepEqual(cumulative({ ...task, ops }), {
+    points: [{ at: start + 1, value: 24000 }, { at: start + 3, value: 36000 }],
+    missing: true,
+  });
+  assert.equal(cumulative({ ...task, ops }, defaults).missing, true);
+  assert.equal(ops[0].time, iso(3));
+});
+
+test('the last cost step uses the same rounding as the task total', () => {
+  const ops = Array.from({ length: 100 }, (_, i) => ({
+    ...sample, time: iso(i), input_tokens: 1, cached_tokens: 0, output_tokens: 0,
+  }));
+  const chart = cumulative({ ...task, ops, partial: false }, defaults);
+  assert.equal(chart.missing, false);
+  assert.equal(chart.points.at(-1)?.value, 2);
+  assert.equal(chart.points.at(-1)?.value, estimate(ops, defaults).kopecks);
 });
 
 test('projection keeps the frame boundary in history and includes every op live', () => {

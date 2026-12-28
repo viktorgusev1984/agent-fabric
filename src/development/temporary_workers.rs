@@ -76,7 +76,7 @@ struct Proposal {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Verdict {
-    verdicts: Vec<bool>,
+    verdicts: Vec<Option<bool>>,
     reason: String,
 }
 
@@ -103,11 +103,11 @@ pub(super) enum Outcome {
         result_hash: String,
     },
     Passed {
-        verdicts: Vec<bool>,
+        verdicts: Vec<Option<bool>>,
         reason: String,
     },
     Rejected {
-        verdicts: Vec<bool>,
+        verdicts: Vec<Option<bool>>,
         reason: String,
     },
     Failed {
@@ -143,8 +143,43 @@ impl Worker {
         );
         let mut next = current.to_vec();
         let mut selected = Vec::new();
-        for assignment in additions {
+        for (i, assignment) in additions.iter().enumerate() {
             assignment.validate(allowed)?;
+            ensure!(
+                !additions[..i].iter().any(|a| a.same_slot(assignment)),
+                "Повторное назначение одной роли"
+            );
+        }
+        for assignment in additions {
+            // Only combine new, read-only work in the exact same scope.
+            // Existing slots carry independent results and retry history.
+            if assignment.role != Role::Developer
+                && !current.iter().any(|w| w.assignment.same_slot(&assignment))
+            {
+                let same = next[current.len()..].iter_mut().find(|w| {
+                    let a = &w.assignment;
+                    a.role == assignment.role
+                        && a.files.len() == assignment.files.len()
+                        && a.files.iter().all(|p| assignment.files.contains(p))
+                });
+                if let Some(worker) = same {
+                    let join = |a: &str, b: &str| {
+                        if a == b {
+                            a.to_owned()
+                        } else {
+                            format!("{a}\n{b}")
+                        }
+                    };
+                    let a = &mut worker.assignment;
+                    let instructions = join(&a.instructions, &assignment.instructions);
+                    let reason = join(&a.reason, &assignment.reason);
+                    if valid_text(&instructions) && valid_text(&reason) {
+                        a.instructions = instructions;
+                        a.reason = reason;
+                        continue;
+                    }
+                }
+            }
             let index = next
                 .iter()
                 .position(|w| w.assignment.same_slot(&assignment));
@@ -153,7 +188,6 @@ impl Worker {
                 outcome: Outcome::Pending,
             };
             let i = if let Some(i) = index {
-                ensure!(!selected.contains(&i), "Повторное назначение одной роли");
                 next[i] = worker;
                 i
             } else {
@@ -344,10 +378,10 @@ impl Worker {
         }
         let Verdict { verdicts, reason } = serde_json::from_value(reply)?;
         ensure!(
-            verdicts.len() == count && valid_text(&reason),
+            verdicts.len() == count && verdicts.iter().any(Option::is_some) && valid_text(&reason),
             "Нужен вердикт по каждому критерию"
         );
-        Ok(if verdicts.iter().all(|v| *v) {
+        Ok(if !verdicts.contains(&Some(false)) {
             Outcome::Passed { verdicts, reason }
         } else {
             Outcome::Rejected { verdicts, reason }
@@ -409,7 +443,7 @@ impl Worker {
     }
 }
 
-const REVIEW: &str = r#"Независимо проверь назначенные файлы с учётом своей специализации. Верни {"verdicts":[true,false],"reason":"обоснование"} с одним логическим значением на каждый критерий по порядку. Не предлагай правки и не выполняй команд."#;
+const REVIEW: &str = r#"Независимо проверь назначенные файлы с учётом своей специализации. Верни {"verdicts":[true,false,null],"reason":"обоснование"} с одним значением на каждый критерий по порядку. true означает подтверждение, false — конкретный дефект в назначенных файлах, null — критерий вне области проверки или для вывода нужны другие файлы. Обоснуй замечания. Нужен хотя бы один проверенный критерий. Итоговая проверка всех критериев пройдёт отдельно. Не предлагай правки и не выполняй команд."#;
 
 #[cfg(test)]
 mod tests {
@@ -438,6 +472,24 @@ mod tests {
         };
         let files = Files::from([("a.rs".into(), "a".into()), ("b.rs".into(), "b".into())]);
         (worker, team, files)
+    }
+
+    #[test]
+    fn scoped_review_can_defer_unrelated_criteria_but_not_ignore_a_defect() {
+        let (worker, _, files) = review_fixture();
+        let review =
+            |values: V| worker.parse(json!({"verdicts":values,"reason":"a.rs"}), 2, &files);
+        assert!(matches!(
+            review(json!([true, null])),
+            Ok(Outcome::Passed { .. })
+        ));
+        assert!(matches!(
+            review(json!([null, false])),
+            Ok(Outcome::Rejected { .. })
+        ));
+        assert!(review(json!([null, null])).is_err());
+        assert!(review(json!([true])).is_err());
+        assert!(review(json!([true, "yes"])).is_err());
     }
 
     #[test]

@@ -673,13 +673,32 @@ test('baseline failure on the original tree never replaces post-change testing',
   assert.equal(git('show',done.merged+':index.ts'),'fixed');
 });
 
+test('multiple developers share a single acceptance test unless the lead requests separate checks',async t=>{
+  const {answers,calls,request,until}=await developmentFixture(t);
+  const files=['index.ts','extra.ts'];
+  const edit=(d:any)=>{
+    const first=d.specialist==='developer#1';
+    return JSON.stringify({summary:'edit',edits:[{path:files[first?0:1],old:first?'initial':'untouched',new:'reviewed'}]});
+  };
+  const pass=JSON.stringify({verdicts:[true,true],reason:'ok'});
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}),
+    JSON.stringify({criteria:['first','second'],files,parts:files.map(x=>[x])}),edit,edit,pass,pass);
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'update both files'});
+  await until(j.id,j=>j.state==='merged');
+  const steps=calls.slice(1).map(call=>JSON.parse(call.messages[1].content));
+  assert.deepEqual(steps.map(d=>d.specialist).slice(3),['tester','critic']);
+  for(const path of files)assert.ok(steps[3].context.patch.includes(path));
+  assert.deepEqual(steps[3].task.criteria,['first','second']);
+});
+
 test('parallel tests and independent reviews all have to finish before publishing',async t=>{
   const {answers,request,until,url}=await developmentFixture(t);
   await request('api/factories/watch/events',undefined,403,{origin:'https://other.invalid'});
   answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review',auditor:'audit'}}));
   const team=await request('api/factories/create',{message:'build a software team'});
   const files=['index.ts','extra.ts'];
-  answers.push(JSON.stringify({criteria:['first','second'],files,parts:files.map(x=>[x])}));
+  answers.push(JSON.stringify({criteria:['first','second'],files,parts:files.map(x=>[x]),parallel_tests:true}));
   const edit=(d:any)=>{const first=d.specialist==='developer#1';return JSON.stringify({summary:'edit',edits:[{path:files[first?0:1],old:first?'initial':'untouched',new:'reviewed'}]})};
   const pass=JSON.stringify({verdicts:[true,true],reason:'ok'});
   const stops=['tester#1','critic'].map(key=>{
