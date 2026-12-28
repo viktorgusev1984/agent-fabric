@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) struct LeadProject {
+    pub(super) inventory: BTreeMap<String, usize>,
+    pub(super) directory: Option<tempfile::TempDir>,
+}
+
 // Never include an untrusted path, matching line or rejected value in an error.
 impl Workspace<'_> {
     // A policy may list individual files. Do not reintroduce a rejected
@@ -17,19 +22,36 @@ impl Workspace<'_> {
             .collect())
     }
 
-    pub(super) fn candidates(&self) -> Result<BTreeMap<String, usize>> {
+    // The coordinator owns an index, not a checked-out working tree. Never
+    // share its .git directory, credentials, or another task's checkout.
+    pub(super) fn lead_project(&self, model: &V) -> Result<LeadProject> {
+        let directory = (model["kind"] == "qwen-code")
+            .then(tempfile::tempdir)
+            .transpose()?;
         let mut inventory = self.inventory()?;
         inventory.retain(|_, n| *n <= 110000);
         // Test the actual indexed contents before offering paths to the planner.
         // Each read/edit/diff is independently checked again.
         let mut allowed = BTreeMap::new();
+        let rules = self.policy.path_rules();
         for (path, size) in inventory {
+            if projects::check_paths(&rules, [path.as_str()]).is_err() {
+                continue;
+            }
             let body = self.git(&["show", &format!(":{path}")], "")?;
             if self.safe(&body).is_ok() {
+                if let Some(dir) = &directory {
+                    let file = dir.path().join(&path);
+                    fs::create_dir_all(file.parent().unwrap())?;
+                    fs::File::create_new(file)?.write_all(body.as_bytes())?;
+                }
                 allowed.insert(path, size);
             }
         }
-        Ok(allowed)
+        Ok(LeadProject {
+            inventory: allowed,
+            directory,
+        })
     }
 }
 #[cfg(test)]
@@ -74,7 +96,16 @@ mod tests {
                 "",
             )?;
         }
-        assert_eq!(w.candidates()?.keys().collect::<Vec<_>>(), [public]);
+        let project = w.lead_project(&json!({"kind":"qwen-code"}))?;
+        assert_eq!(project.inventory.keys().collect::<Vec<_>>(), [public]);
+        let dir = project.directory.unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(public))?,
+            "pub fn ok() {}"
+        );
+        assert!(!dir.path().join(".git").exists());
+        assert_eq!(fs::read_dir(dir.path().join("src"))?.count(), 1);
+        assert!(w.lead_project(&V::Null)?.directory.is_none());
         let paths = vec![public.into(), "src/new.rs".into()];
         let safe = w.read(&paths)?;
         assert!(!json!(safe).to_string().contains("password"));
