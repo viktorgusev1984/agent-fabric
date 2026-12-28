@@ -108,13 +108,14 @@ function loadSettings(id: string) {
     /* disabled browser storage */
   }
 }
-const price = (a: Sample[], r = rates) => {
-  const cost = estimate(a, r);
-  return cost.partial
-    ? 'Неполно'
-    : (cost.kopecks / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) +
-        ' ₽';
-};
+const rubles = (n: number) =>
+  (n / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const amountText = (low: number, high?: number) =>
+  (high == null ? rubles(low) : high === low ? '≈ ' + rubles(low) : rubles(low) + '–' + rubles(high)) + ' ₽';
+const costText = (cost: ReturnType<typeof estimate>) =>
+  cost.partial && cost.maxKopecks == null ? 'Неполно' : amountText(cost.kopecks, cost.maxKopecks);
+const price = (a: Sample[], r = rates) => costText(estimate(a, r));
+const rangeNote = 'Доля входных токенов из кэша неизвестна. Границы рассчитаны по обеим ставкам за вход.';
 const metric = (name: string, value: string, info: string) =>
   '<div class="metric"><small>' +
   name +
@@ -342,13 +343,14 @@ function liveBars(r: Report) {
   const groups = [...groupSamples(r.ops, select('liveGroup').value)];
   const rows = groups.map(([name, ops]) => {
     const cost = cash ? estimate(ops, rates) : undefined;
-    const value = cost ? (cost.partial ? 0 : cost.kopecks) : totals(ops).total.value;
-    return { name, value, text: usageText(ops) };
+    const value = cost ? (cost.maxKopecks ?? (cost.partial ? 0 : cost.kopecks)) : totals(ops).total.value;
+    const solid = cost && value ? 100 * cost.kopecks / value : 100;
+    return { name, value, solid, text: cost ? costText(cost) : usageText(ops) };
   });
   const max = Math.max(1, ...rows.map(row => row.value));
-  el('liveBars').innerHTML = rows.map(({ name, value, text }) =>
+  el('liveBars').innerHTML = rows.map(({ name, value, solid, text }) =>
     '<div><span>' + escapeHtml(name) + '</span><i><i style="width:' + (100 * value / max) +
-    '%"></i></i><b>' + text + '</b></div>').join('') || '<small>Пока нет операций</small>';
+    '%;--solid:' + solid + '%"></i></i><b>' + text + '</b></div>').join('') || '<small>Пока нет операций</small>';
 }
 
 function liveChart(r: Report, returned?: string) {
@@ -364,18 +366,23 @@ function liveChart(r: Report, returned?: string) {
   const start = Math.min(Date.parse(r.started ?? '') || first, first);
   const end = Math.max(Date.parse(r.last ?? '') || last.at, last.at);
   const x = (at: number) => 4 + 332 * (at - start) / Math.max(1, end - start);
-  const y = (v: number) => 92 - 75 * v / Math.max(1, last.value);
+  const y = (v: number) => 92 - 75 * v / Math.max(1, last.upper ?? last.value);
   const since = Date.parse(returned ?? '');
   const shade = since >= start && since <= end
     ? '<rect x="' + x(since) + '" y="8" width="' + (336 - x(since)) + '" height="84" fill="#ffebd4"/>' +
       '<path d="M' + x(since) + ' 8V92" stroke="#d96a16" stroke-dasharray="3 3"><title>На доработку</title></path>'
     : '';
-  const line = 'M4 92' + points.map(p => 'H' + x(p.at) + 'V' + y(p.value)).join('') + 'H336';
-  const amount = cash ? decimal(last.value / 100, 2) + ' ₽' : fmt(last.value) + ' ток.';
+  const path = (upper: boolean) => 'M4 92' + points.map(p =>
+    'H' + x(p.at) + 'V' + y(upper ? p.upper ?? p.value : p.value)).join('') + 'H336';
+  const line = path(false);
+  const band = last.upper == null ? '' : '<path d="' + path(true) + ' V92Z ' + line +
+    ' V92Z" fill="currentColor" fill-rule="evenodd" opacity=".18"/><path d="' + path(true) +
+    '" fill="none" stroke="currentColor" stroke-dasharray="4 3"/>';
+  const amount = cash ? amountText(last.value, last.upper) : fmt(last.value) + ' ток.';
   plot.innerHTML = '<svg viewBox="0 0 340 100" preserveAspectRatio="none" role="img" aria-label="Накоплено ' +
     (missing ? 'по неполным данным ' : '') + amount + '"><defs><linearGradient id="wash" x2="0" y2="1"><stop stop-color="#4467ff" stop-opacity=".16"/>' +
     '<stop offset="1" stop-color="#4467ff" stop-opacity=".02"/></linearGradient></defs>' +
-    shade + '<path d="M4 17H336M4 54H336M4 92H336" stroke="#d7e1f4" stroke-dasharray="4 5"/>' +
+    shade + '<path d="M4 17H336M4 54H336M4 92H336" stroke="#d7e1f4" stroke-dasharray="4 5"/>' + band +
     '<path d="' + line + ' V92Z" fill="url(#wash)"/><path d="' + line +
     '" stroke="currentColor" stroke-width="2.5" vector-effect="non-scaling-stroke" fill="none"/>' +
     '<circle cx="336" cy="' + y(last.value) + '" r="4.5" fill="currentColor" stroke="white"/></svg>' +
@@ -388,10 +395,12 @@ function liveStats(r: Report, returned?: string) {
   const part = (title: string, v: Count) => '<div><span>' + title + '</span><b>' +
     (v.size ? known(v) : '—') + '</b></div>';
   const total = m.calls ? known(m.total) : '—';
+  const range = cash && estimate(r.ops, rates).maxKopecks != null;
   const recorded = r.partial ? 'Неполная история' : 'Вызовов модели · ' + m.calls;
   el('liveTotal').innerHTML = '<div class="liveHead"><h3>Учтено по задаче</h3><small>' + recorded +
     '</small></div><div class="amount"><strong>' + (cash ? usageText(r.ops) : total) + '</strong> ' +
     (cash ? total + ' ток.' : 'токенов') + '</div>' +
+    (range ? '<small class="rangeNote">' + rangeNote + '</small>' : '') +
     part('Вход', m.input) + part('Из них из кэша', m.cache) + part('Выход', m.output) +
     part('Доработка · возвратов ' + r.returns, m.rework);
   liveBars(r);
@@ -560,9 +569,11 @@ function graph() {
             (o.tokens != null && o.input_tokens + o.output_tokens !== o.tokens)),
       ),
     );
-  const colors = ['#375de9', line ? '#c86c1f' : '#16a58c'];
+  const costs = monetary ? bins.map(b => estimate(flat(b.jobs), rates)) : [];
+  const ranged = costs.some(c => c.maxKopecks != null);
+  const colors = ['#375de9', monetary ? '#acbffd' : line ? '#c86c1f' : '#16a58c'];
   const labs = monetary
-    ? ['Оценка · ₽']
+    ? ranged ? ['Минимум · ₽', 'До максимума · ₽'] : ['Оценка · ₽']
     : overall
       ? ['Всего токенов']
       : sp
@@ -590,13 +601,14 @@ function graph() {
     output = 0,
     total = 0,
     partial = false;
-  const data = bins.map((b) => {
-    const m = metrics(b.jobs);
+  const data = bins.map((b, i) => {
     if (monetary) {
-      const cost = estimate(flat(b.jobs), rates);
+      const cost = costs[i];
+      if (cost.maxKopecks != null) return [cost.kopecks / 100, (cost.maxKopecks - cost.kopecks) / 100];
       partial ||= cost.partial;
       return [cost.partial ? null : cost.kopecks / 100];
     }
+    const m = metrics(b.jobs);
     if (overall) {
       total += m.total.value;
       partial ||= !!m.total.missing;
@@ -670,7 +682,7 @@ function graph() {
     const tag =
       span(b.start, b.end) +
       ' · ' +
-      labs
+      (monetary ? costText(costs[i]) : labs
         .map(
           (l, k) =>
             l +
@@ -681,11 +693,11 @@ function graph() {
                 ? time(pair[k])
                 : ql
                   ? percent(pair[k])
-                  : run || monetary
+                  : run
                     ? decimal(pair[k]!, 3)
                     : fmt(pair[k])),
         )
-        .join(' · ');
+        .join(' · '));
     html +=
       '<g data-bin="' +
       i +
@@ -760,6 +772,7 @@ function graph() {
             ? 'P90 — срок завершения 90% задач. '
             : '') +
     (overall ? 'Разбивка входа и выхода неполная. ' : '') +
+    (ranged ? rangeNote + ' ' : '') +
     (partial && !line ? 'По известным измерениям.' : '');
 }
 function tasks(jobs: Report[], take: number) {
@@ -940,7 +953,8 @@ function formula() {
         ' = ' +
         price(a, rr) +
         ' · ' +
-        (!el('statsPanel').hidden ? 'за выбранный период' : 'по задаче')
+        (!el('statsPanel').hidden ? 'за выбранный период' : 'по задаче') +
+        (estimate(a, rr).maxKopecks == null ? '' : '. ' + rangeNote)
       : 'Проверьте значения коэффициентов';
   };
   form.querySelector<HTMLButtonElement>('.bare')!.onclick = () => {
