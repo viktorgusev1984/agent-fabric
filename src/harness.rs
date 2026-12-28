@@ -227,10 +227,10 @@ pub fn report_usage(result: &V, calls: u64) {
 }
 
 pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) -> Result<String> {
-    inference(config, messages, object, timeout, false, false)
+    inference(config, messages, object, timeout, false, false, None)
 }
 
-pub fn development_request(config: &V, messages: &V) -> Result<String> {
+pub fn development_request(config: &V, messages: &V, project: Option<&Path>) -> Result<String> {
     if config["kind"] == "qwen-code" {
         let enabled =
             |key: &str| development_profile(config, &std::env::var(key).unwrap_or_default());
@@ -250,6 +250,7 @@ pub fn development_request(config: &V, messages: &V) -> Result<String> {
             Duration::from_secs(120),
             enabled("FABRIC_DEVELOPMENT_AUTO_EDIT"),
             enabled("FABRIC_DEVELOPMENT_STREAM"),
+            project,
         );
     }
     provider::request(config, messages, true, false)
@@ -269,6 +270,7 @@ fn inference(
     timeout: Duration,
     auto_edit: bool,
     stream: bool,
+    project: Option<&Path>,
 ) -> Result<String> {
     let start = std::time::Instant::now();
     let dir = tempfile::tempdir()?;
@@ -305,6 +307,15 @@ fn inference(
             cmd.args(["--sandbox", s]);
         }
         cmd.arg("--safe-mode");
+        if let Some(dir) = project {
+            // CLI directory lists accept commas as separators. A single
+            // temporary snapshot must never open additional directories.
+            ensure!(
+                dir.is_absolute() && !dir.to_string_lossy().contains(','),
+                "Некорректный каталог проекта"
+            );
+            cmd.arg("--include-directories").arg(dir);
+        }
         // This preference never enables tools. The coordinator still owns
         // the index and independently validates every proposed edit.
         if auto_edit {
@@ -319,7 +330,7 @@ fn inference(
             cmd.arg("--include-partial-messages");
         }
         let instruction = if stream {
-            "Work only with the supplied JSON snapshot. The workspace is empty. Reply directly and concisely. Never call tools, read files or execute commands."
+            "Work only with the supplied JSON snapshot. Reply directly and concisely. Never call tools, read files or execute commands."
         } else {
             "Never call tools."
         };
