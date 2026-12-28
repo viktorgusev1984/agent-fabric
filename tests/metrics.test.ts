@@ -13,7 +13,7 @@ import {
   elapsed,
   closed,
 } from '../dist/metrics.js';
-import { renderTask, tasks } from '../dist/analytics.js';
+import { renderTask, tasks, avgSamples, avgLabel, lacksBreakdown } from '../dist/analytics.js';
 
 const start = Date.UTC(2026, 0, 1);
 const iso = (ms: number) => new Date(start + ms).toISOString();
@@ -445,4 +445,117 @@ test('R46 tasks rows mark incomplete history and keep unmeasured cells distinct 
     if (realDocument === undefined) delete global.document;
     else global.document = realDocument;
   }
+});
+
+test('R47 per-task averages keep separate input and output samples across intervals', () => {
+  const unsplit = { ...sample, input_tokens: null, output_tokens: null, cached_tokens: null, tokens: 3000 };
+  const mismatched = { ...sample, tokens: 3000, input_tokens: 1100, output_tokens: 100 };
+  const zeroIn = { ...sample, tokens: 50, input_tokens: 0, cached_tokens: 0, output_tokens: 50 };
+  const jobs = [
+    { ...task, id: 'a', last: iso(day), ops: [sample] },
+    { ...task, id: 'b', last: iso(day), ops: [unsplit] },
+    { ...task, id: 'c', last: iso(2 * day), ops: [mismatched] },
+    { ...task, id: 'd', last: iso(2 * day), ops: [zeroIn] },
+  ];
+  const bins = series(jobs, start, start + 3 * day, false);
+  const points = avgSamples(bins);
+  // An empty interval keeps both averages unknown and no coverage.
+  assert.deepEqual(points[0], { input: null, inputN: 0, output: null, outputN: 0, total: 0 });
+  // A task without a breakdown does not remove the known other series.
+  assert.deepEqual(points[1], { input: 11000, inputN: 1, output: 1000, outputN: 1, total: 2 });
+  // A mismatched total and a measured zero both feed their own averages.
+  assert.deepEqual(points[2], { input: 550, inputN: 2, output: 75, outputN: 2, total: 2 });
+  // Each average matches metrics() over the interval's completed tasks.
+  const m = metrics(bins[1].jobs);
+  assert.equal(points[1].input, m.avgIn.value);
+  assert.equal(points[1].inputN, m.avgIn.n);
+  assert.equal(points[1].output, m.avgOut.value);
+  assert.equal(points[1].outputN, m.avgOut.n);
+  assert.equal(points[1].total, m.n);
+});
+
+test('R47 per-task labels show averages with coverage, dashes and zeros distinctly', () => {
+  const full = avgLabel({ input: 11000, inputN: 1, output: 1000, outputN: 1, total: 2 });
+  assert.ok(full.includes('Входные'));
+  assert.ok(full.includes('Выходные'));
+  assert.ok(full.includes('1 из 2'));
+  assert.ok(!full.includes('Всего'));
+  const gap = avgLabel({ input: null, inputN: 0, output: 0, outputN: 2, total: 2 });
+  assert.ok(gap.includes('Входные —'));
+  assert.ok(gap.includes('Выходные 0'));
+  assert.ok(gap.includes('0 из 2'));
+  assert.ok(gap.includes('2 из 2'));
+  assert.ok(!gap.includes('Всего'));
+  assert.equal(
+    avgLabel({ input: null, inputN: 0, output: null, outputN: 0, total: 0 }),
+    'Входные — · 0 из 0 · Выходные — · 0 из 0',
+  );
+});
+
+test('R47 only summed modes fall back to exact totals, per-task keeps both series', () => {
+  const unsplit = { ...sample, input_tokens: null, output_tokens: null, cached_tokens: null, tokens: 3000 };
+  const mismatched = { ...sample, tokens: 3000, input_tokens: 1100, output_tokens: 100 };
+  assert.equal(lacksBreakdown([{ ...task, ops: [sample] }]), false);
+  assert.equal(lacksBreakdown([{ ...task, ops: [unsplit] }]), true);
+  assert.equal(lacksBreakdown([{ ...task, ops: [mismatched] }]), true);
+  const jobs = [
+    { ...task, id: 'a', ops: [sample] },
+    { ...task, id: 'b', ops: [unsplit] },
+    { ...task, id: 'c', ops: [mismatched] },
+  ];
+  const t = metrics(jobs);
+  // The exact total survives a missing or inconsistent breakdown and is never
+  // replaced by the sum of the incomplete input and output components.
+  assert.equal(t.total.value, 18000);
+  assert.notEqual(t.total.value, t.input.value + t.output.value);
+  const points = avgSamples(series(jobs, start, start + day, false));
+  assert.equal(points.length, 1);
+  assert.deepEqual(points[0], { input: 6050, inputN: 2, output: 550, outputN: 2, total: 3 });
+});
+
+test('R47 one-sided gaps drop only the missing side and stay inside their interval', () => {
+  const inputOnly = { ...sample, tokens: 400, input_tokens: 400, cached_tokens: 0, output_tokens: null };
+  const outputOnly = { ...sample, tokens: 60, input_tokens: null, output_tokens: 60 };
+  const full = { ...sample, tokens: 110, input_tokens: 100, cached_tokens: 0, output_tokens: 10 };
+  const unsplit = { ...sample, tokens: 999, input_tokens: null, output_tokens: null, cached_tokens: null };
+  const next = { ...sample, tokens: 220, input_tokens: 200, cached_tokens: 0, output_tokens: 20 };
+  const jobs = [
+    { ...task, id: 'x', last: iso(day), ops: [inputOnly] },
+    { ...task, id: 'y', last: iso(day), ops: [outputOnly] },
+    { ...task, id: 'z', last: iso(day), ops: [full] },
+    { ...task, id: 'u', last: iso(2 * day), ops: [unsplit] },
+    { ...task, id: 'w', last: iso(2 * day), ops: [next] },
+  ];
+  const points = avgSamples(series(jobs, start, start + 3 * day, false));
+  // A missing side never excludes the known side from its own sample.
+  assert.deepEqual(points[1], { input: 250, inputN: 2, output: 35, outputN: 2, total: 3 });
+  // A one-sided gap does not affect the neighbouring interval.
+  assert.deepEqual(points[2], { input: 200, inputN: 1, output: 20, outputN: 1, total: 2 });
+  // The averages match metrics() over the same completed tasks.
+  const m = metrics(jobs.slice(0, 3));
+  assert.equal(points[1].input, m.avgIn.value);
+  assert.equal(points[1].inputN, m.avgIn.n);
+  assert.equal(points[1].output, m.avgOut.value);
+  assert.equal(points[1].outputN, m.avgOut.n);
+  // A measured zero still counts towards coverage and renders as 0, not a dash.
+  const zero = avgSamples(series(
+    [{ ...task, id: 'o', last: iso(day - 1), ops: [{ ...sample, tokens: 30, input_tokens: 30, cached_tokens: 0, output_tokens: 0 }] }],
+    start,
+    start + day,
+    false,
+  ))[0];
+  assert.deepEqual(zero, { input: 30, inputN: 1, output: 0, outputN: 1, total: 1 });
+  assert.equal(avgLabel(zero), 'Входные 30 · 1 из 1 · Выходные 0 · 1 из 1');
+  // An unmeasured side keeps its dash even when the other side is known.
+  const one = avgSamples(series(
+    [
+      { ...task, id: 'p', last: iso(day - 1), ops: [inputOnly] },
+      { ...task, id: 'q', last: iso(day - 1), ops: [unsplit] },
+    ],
+    start,
+    start + day,
+    false,
+  ))[0];
+  assert.deepEqual(one, { input: 400, inputN: 1, output: null, outputN: 0, total: 2 });
+  assert.equal(avgLabel(one), 'Входные 400 · 1 из 2 · Выходные — · 0 из 2');
 });

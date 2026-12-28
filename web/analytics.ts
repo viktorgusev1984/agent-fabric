@@ -546,6 +546,58 @@ function compare(start: number, end: number) {
     '</p>';
 }
 
+// R47: the per-task chart keeps one average per interval for input and output,
+// each over its own sample of completed tasks. Coverage is the number of tasks
+// that contribute to the average out of all completed tasks in the interval.
+export type AvgSample = {
+  input: number | null;
+  inputN: number;
+  output: number | null;
+  outputN: number;
+  total: number;
+};
+export function avgSamples(bins: Interval[]): AvgSample[] {
+  return bins.map((b) => {
+    const m = metrics(b.jobs);
+    return {
+      input: m.avgIn.value,
+      inputN: m.avgIn.n,
+      output: m.avgOut.value,
+      outputN: m.avgOut.n,
+      total: m.n,
+    };
+  });
+}
+export function avgLabel(s: AvgSample) {
+  return (
+    'Входные ' +
+    fmt(s.input) +
+    ' · ' +
+    s.inputN +
+    ' из ' +
+    s.total +
+    ' · Выходные ' +
+    fmt(s.output) +
+    ' · ' +
+    s.outputN +
+    ' из ' +
+    s.total
+  );
+}
+// Providers sometimes supply just total_tokens, or account for extra units.
+// Never present a stack with missing components as a complete sum. Only the
+// summed and cumulative modes fall back to the exact total then.
+export function lacksBreakdown(jobs: Report[]) {
+  return jobs.some((j) =>
+    j.ops.some(
+      (o) =>
+        o.name === 'model' &&
+        (o.input_tokens == null ||
+          o.output_tokens == null ||
+          (o.tokens != null && o.input_tokens + o.output_tokens !== o.tokens)),
+    ),
+  );
+}
 function graph() {
   const mode = select('measure').value,
     sp = mode === 'speed',
@@ -555,21 +607,9 @@ function graph() {
     cum = mode === 'cum',
     line = sp || ql || run;
   const monetary = mode === 'price';
-  // Providers sometimes supply just total_tokens, or account for extra units.
-  // Never present a stack with missing components as a complete sum.
-  const overall =
-    !line &&
-    !monetary &&
-    visible.some((j) =>
-      j.ops.some(
-        (o) =>
-          o.name === 'model' &&
-          (o.input_tokens == null ||
-            o.output_tokens == null ||
-            (o.tokens != null && o.input_tokens + o.output_tokens !== o.tokens)),
-      ),
-    );
+  const overall = !line && !monetary && mode !== 'avg' && lacksBreakdown(visible);
   const costs = monetary ? bins.map(b => estimate(flat(b.jobs), rates)) : [];
+  const avgData = avg ? avgSamples(bins) : [];
   const ranged = costs.some(c => c.maxKopecks != null);
   const colors = ['#375de9', monetary ? '#acbffd' : line ? '#c86c1f' : '#16a58c'];
   const labs = monetary
@@ -591,9 +631,11 @@ function graph() {
         ? 'Приёмка задач'
         : run
           ? 'Вычисления'
-          : cum
-            ? 'Накопленный расход'
-            : 'Расход токенов';
+          : avg
+            ? 'Вход и выход на задачу'
+            : cum
+              ? 'Накопленный расход'
+              : 'Расход токенов';
   el('chartLegend').innerHTML = labs
     .map((v, i) => '<span style="--c:' + colors[i] + '">' + v + '</span>')
     .join('');
@@ -608,11 +650,15 @@ function graph() {
       partial ||= cost.partial;
       return [cost.partial ? null : cost.kopecks / 100];
     }
+    if (avg) {
+      partial ||= avgData[i].inputN < avgData[i].total || avgData[i].outputN < avgData[i].total;
+      return [avgData[i].input, avgData[i].output];
+    }
     const m = metrics(b.jobs);
     if (overall) {
       total += m.total.value;
       partial ||= !!m.total.missing;
-      return [avg ? m.avg.value : cum ? total : m.total.value];
+      return [cum ? total : m.total.value];
     }
     input += m.input.value;
     output += m.output.value;
@@ -620,7 +666,6 @@ function graph() {
     if (sp) return [m.median, m.p90];
     if (ql) return [m.success, m.first];
     if (run) return [m.ci / 1e6, m.cpu.missing ? null : m.cpu.value / 1e6];
-    if (avg) return [m.avgIn.value, m.avgOut.value];
     if (cum) return [input, output];
     return [m.input.value, m.output.value];
   });
@@ -631,7 +676,7 @@ function graph() {
     P = H - 30,
     dx = (W - L - 3) / bins.length;
   const max = data.reduce(
-    (n, [x, y]) => Math.max(n, line ? Math.max(x ?? 0, y ?? 0) : (x ?? 0) + (y ?? 0)),
+    (n, [x, y]) => Math.max(n, line || avg ? Math.max(x ?? 0, y ?? 0) : (x ?? 0) + (y ?? 0)),
     1,
   );
   const unit = Math.pow(10, Math.floor(Math.log10(max))) / 2;
@@ -682,22 +727,26 @@ function graph() {
     const tag =
       span(b.start, b.end) +
       ' · ' +
-      (monetary ? costText(costs[i]) : labs
-        .map(
-          (l, k) =>
-            l +
-            ' ' +
-            (pair[k] == null
-              ? '—'
-              : sp
-                ? time(pair[k])
-                : ql
-                  ? percent(pair[k])
-                  : run
-                    ? decimal(pair[k]!, 3)
-                    : fmt(pair[k])),
-        )
-        .join(' · '));
+      (monetary
+        ? costText(costs[i])
+        : avg
+          ? avgLabel(avgData[i])
+          : labs
+              .map(
+                (l, k) =>
+                  l +
+                  ' ' +
+                  (pair[k] == null
+                    ? '—'
+                    : sp
+                      ? time(pair[k])
+                      : ql
+                        ? percent(pair[k])
+                        : run
+                          ? decimal(pair[k]!, 3)
+                          : fmt(pair[k])),
+              )
+              .join(' · '));
     html +=
       '<g data-bin="' +
       i +
@@ -718,7 +767,33 @@ function graph() {
             colors[k] +
             '" stroke="white" stroke-width="1.2"/>';
       });
-    else
+    else if (avg) {
+      // Side by side bars: the averages come from different samples and never
+      // stack into a total.
+      const w = width / 2 - 1;
+      html +=
+        '<rect x="' +
+        (x - w - 0.5) +
+        '" y="' +
+        Y(a) +
+        '" width="' +
+        w +
+        '" height="' +
+        (P - Y(a)) +
+        '" rx="3" fill="' +
+        colors[0] +
+        '"/><rect x="' +
+        (x + 0.5) +
+        '" y="' +
+        Y(h) +
+        '" width="' +
+        w +
+        '" height="' +
+        (P - Y(h)) +
+        '" rx="3" fill="' +
+        colors[1] +
+        '"/>';
+    } else
       html +=
         '<rect x="' +
         (x - width / 2) +
