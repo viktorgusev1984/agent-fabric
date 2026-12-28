@@ -134,6 +134,10 @@ function recipientsFor(f:Frame){
   return f.rework_to?.length?f.rework_to.map(key=>f.parts===1&&key==='developer#2'?'developer':key):['lead'];
 }
 
+export function returnedToLead(frames:Frame[]){
+  return frames.some(f=>movement(f)==='rework'&&recipientsFor(f).includes('lead'));
+}
+
 // A later developer assignment must not redirect the earlier review return.
 export function reworkRoute(frames:Frame[]){
   const event=correction(frames);

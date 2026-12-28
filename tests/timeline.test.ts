@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {assignmentView} from '../dist/timeline.js';
+import {assignmentView,returnedToLead} from '../dist/timeline.js';
 import {budgetBadges,budgetTerms,deliveryTerms,correction,reworkRoute,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
@@ -39,6 +39,17 @@ test('retry, reassignment and review return have distinct paths in live view and
   assert.equal(movementTitle(rows,{...atFrame(source,assign),history:[{role:'tester#1'}]}),'Руководитель → Тестировщик 1');
   const check={...legacy,timeline:[{...retry,kind:'rework',from:'check'}],history:[{role:'tester'}]};
   assert.equal(movementTitle(handoffRows(roles,check),check),'Общие проверки → Руководитель');
+});
+
+test('completed return stays visible only after a review sent work to the lead',()=>{
+  const retry={...frame,from:'develop',kind:'rework'};
+  const back={...retry,seq:3,from:'critic'};
+  const next={...frame,seq:4,from:'develop',stage:'check',kind:'stage'};
+  const source={...job,timeline:[retry,back,next]};
+  assert.equal(returnedToLead(atFrame(source,retry).timeline),false);
+  assert.equal(returnedToLead(atFrame(source,next).timeline),true);
+  assert.equal(reworkRoute(source.timeline),undefined);
+  assert.equal(returnedToLead([{...back,rework_to:['developer']},next]),false);
 });
 
 test('rework points to the lead before the baseline, or only to the assigned developers',()=>{
