@@ -486,3 +486,84 @@ test('live shows the actual tool and its outcome without exposing input or inven
   assert.equal(liveAction(card,j,{phase:'waiting'}),'Ждёт ответа');
   assert.equal(toolTrace({turns:1,tools:[]}),'Без вызовов инструментов');
 });
+
+test('live generation takes precedence over a completed tool and a previous failed session',()=>{
+  const card={key:'developer',state:'active',status:'↻ Повтор'};
+  const j={...job,...frame};
+  const session={turns:3,retries:4,tools:[{name:'glob',ok:true}]};
+  for(const [phase,status] of [['waiting','Ждёт ответа'],['generating','Анализирует'],['answering','Формирует ответ'],['retrying','Повторяет запрос №4']]){
+    assert.equal(liveAction(card,j,{phase,session}),status);
+  }
+  assert.equal(liveAction(card,j),card.status);
+});
+
+test('retry and tool errors move from live to stored journal once, scoped to role, stage and replay',async()=>{
+  const {jobJournal}=await import('../dist/timeline.js');
+  const at=n=>new Date(1000*n).toISOString();
+  const session={turns:3,retries:1,incidents:[
+    {time:at(2),turn:2,kind:'retry',number:1,delay_ms:1500},
+    {time:at(3),turn:2,kind:'tool_error',tool:'edit'}
+  ]};
+  const op={role:'developer',name:'model',stage:'develop',time:at(4),iteration:1,session,ok:false,error:'Незавершённый сеанс Nessy'};
+  const j={...job,...frame,history:[{role:'owner',time:at(1),text:'start'}]};
+  const live=jobJournal(j,{developer:{session,phase:'generating'}});
+  assert.equal(live.length,3);
+  assert.match(live[1].text,/Разработка · попытка 1 · Ход 2 · Повтор запроса №1 · задержка 1500 мс/);
+  assert.match(live[2].text,/Ошибка инструмента edit/);
+  const saved=jobJournal({...j,usage:{ops:[op]}});
+  assert.deepEqual(saved.slice(0,3).map(e=>e.text),live.map(e=>e.text));
+  assert.match(saved[3].text,/Ход 3 · Незавершённый сеанс Nessy/);
+  const next=jobJournal({...j,usage:{ops:[op,{...op,session:undefined,ok:true}]}},{developer:{session:{...session,incidents:[{...session.incidents[0],time:at(5)}]}}});
+  assert.match(next.at(-1).text,/попытка 3/);
+  const f={...frame,history_len:1,time:at(1)};
+  const replay={...j,timeline:[f,{...f,seq:3,time:at(4),operations:[op]}],usage:{ops:[op]}};
+  assert.equal(jobJournal(atFrame(replay,f)).length,1);
+  assert.equal(jobJournal(atFrame(replay,replay.timeline[1])).length,4);
+  assert.equal(j.history.length,1);
+});
+
+test('failed reads show a reason and project path only in the matching job and replay frame',async()=>{
+  const {jobJournal,withSessionDetails,incidentText}=await import('../dist/timeline.js');
+  const error={kind:'tool_error',tool:'read_file',time:new Date(1000).toISOString(),turn:3,
+    reason:'Файл не найден в рабочей папке агента'};
+  const op={id:'a',role:'developer',name:'model',stage:'develop',time:error.time,seq:4,iteration:2,
+    session:{turns:4,incidents:[error]},ok:true};
+  const full={...op,session:{turns:4,incidents:[{...error,file:'web/timeline.ts'}]}};
+  const j={...job,history:[],timeline:[{...frame,seq:4,operations:[full]}]};
+  const usage=withSessionDetails(j,{ops:[op]});
+  assert.match(jobJournal({...j,usage})[0].text,/Ход 3 · Ошибка инструмента read_file · web\/timeline.ts · Файл не найден/);
+  assert.equal(op.session.incidents[0].file,undefined);
+  assert.equal(withSessionDetails({...j,timeline:[]},{ops:[op]}).ops[0],op);
+  assert.match(incidentText({...error,reason:undefined}),/Причина не сохранена/);
+});
+
+test('legacy failures resolve only their own retry or pause, without future replay events',async()=>{
+  const {operationError}=await import('../dist/timeline.js');
+  const op={role:'tester',seq:3,name:'model',ok:false};
+  const j={...job,history:[{role:'system',text:'Пауза · tester — Невалидный JSON модели'}],
+    timeline:[{...frame,history_len:0},{...frame,seq:3,history_len:0,operations:[op]},
+      {...frame,seq:4,from:'develop',history_len:1,state:'paused'}]};
+  assert.equal(operationError(j,op),'Невалидный JSON модели');
+  assert.match(operationError(j,{...op,role:'developer'}),/Причина не сохранена/);
+  assert.match(operationError(atFrame(j,j.timeline[1]),op),/Причина не сохранена/);
+});
+
+test('a clarification highlights the lead and only the requester in live and replay',()=>{
+  const workers={
+    consultation:[{key:'lead',requester:'guest#1',title:'Руководитель',status:'running'}],
+    critic:[{key:'critic',title:'Критик',status:'passed'},{key:'guest#1',title:'Аудитор',status:'running'}]
+  };
+  const asking={...frame,stage:'critic',from:'critic',parts:0,kind:'consultation',workers};
+  const active={...job,...asking,workers,timeline:[asking]};
+  for(const view of [active,atFrame(active,asking)]){
+    const cards=graph(roles,view).flat();
+    const card=key=>cards.find(c=>c.key===key);
+    assert.equal(card('critic').state,'passed');
+    assert.equal(card('guest#1').status,'Ждёт руководителя');
+    assert.equal(liveAction(card('lead'),view),'Отвечает на вопрос');
+    assert.equal(liveAction(card('lead'),view,{phase:'answering'}),'Формирует ответ');
+  }
+  const answered=graph(roles,{...active,workers:{critic:workers.critic}});
+  assert.equal(answered[0][0].state,'passed');
+  assert.equal(answered[4][1].state,'active');
+});

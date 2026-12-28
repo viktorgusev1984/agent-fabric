@@ -5,7 +5,7 @@ pub(super) enum Event {
     Scheduled(Vec<V>),
     Progress(Worker),
     Retry(String),
-    Operation(timeline::Operation),
+    Consultation(consultation::Event),
 }
 pub(super) type Report<'a> = dyn FnMut(Event) -> Result<()> + 'a;
 pub(super) type Client<'a> = dyn Fn(&V, &str, &V, &mut Report<'_>) -> Result<V> + Sync + 'a;
@@ -348,10 +348,7 @@ impl RecoveryPlan {
 
 pub(super) fn report(j: &mut Job, w: &Workspace, db: &Connection, event: Event) -> Result<()> {
     match event {
-        Event::Operation(op) => {
-            j.pending_operations.push(op);
-            return Ok(());
-        }
+        Event::Consultation(event) => return event.record(j, db),
         Event::Retry(key) => {
             j.log(
                 &key,

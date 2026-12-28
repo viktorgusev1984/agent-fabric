@@ -19,6 +19,58 @@ pub(crate) struct Session {
     pub turns: u64,
     pub setup: specialists::Setup,
     pub tools: Vec<Tool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incidents: Vec<Incident>,
+    #[serde(default)]
+    pub retries: u64,
+}
+
+impl Session {
+    pub fn record(&mut self, incident: Incident) {
+        // Bound stored diagnostics independently of the client's retry policy.
+        if self.incidents.len() >= 256 {
+            self.incidents.remove(0);
+        }
+        self.incidents.push(incident);
+    }
+}
+
+// Keep only protocol metadata. Client messages may contain file contents and secrets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Incident {
+    Retry {
+        time: String,
+        turn: u64,
+        number: u64,
+        delay_ms: Option<u64>,
+    },
+    ToolError {
+        time: String,
+        turn: u64,
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+    },
+}
+
+// Keep only a relative source path for failed reads. Never log the input block.
+pub(crate) fn source_path(root: &Path, path: &str) -> Option<String> {
+    let path = Path::new(path);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root).ok()?
+    } else {
+        path
+    };
+    let name = relative.to_str()?;
+    if !workspace::valid(name) || outbound::check(&json!(name)).is_err()
+        || re!(r"(?i)secret|credential|token|keychain").is_match(name)
+    {
+        return None;
+    }
+    Some(name.into())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

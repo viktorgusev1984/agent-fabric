@@ -6,6 +6,7 @@ mod adaptation;
 mod admission;
 pub(crate) mod analytics;
 mod budget;
+mod consultation;
 mod context_guard;
 mod cycle;
 mod delivery;
@@ -256,6 +257,40 @@ impl Job {
         self.history
             .push(json!({"role":role,"text":message,"time":now(),"iteration":self.iteration}));
     }
+    // Advice applies to the current plan. A new task clarification supersedes it.
+    fn recommendation(&self) -> Option<&str> {
+        let event = self.history.iter().rev().find(|e| e["role"] == "owner")?;
+        (event["kind"] == "recommendation").then(|| event["text"].as_str()).flatten()
+    }
+
+    fn resume(&mut self, body: &V) -> Result<()> {
+        ensure!(self.state == "paused", "Задача не на паузе");
+        if body.get("message").is_some() {
+            ensure!(
+                self.improvement.is_none() && !matches!(self.stage, Stage::Merge | Stage::Publish),
+                "Рекомендации недоступны на этом этапе"
+            );
+            let note = message(body)?;
+            outbound::check(&json!(note))?;
+            ensure!(
+                self.messages.iter().map(String::len).sum::<usize>() + note.len() <= 32768,
+                "Слишком длинная переписка"
+            );
+            self.log("owner", &note);
+            self.history.last_mut().unwrap()["kind"] = json!("recommendation");
+        }
+        self.workers.remove("consultation");
+        self.recovery = self.recovery.take()
+            .and_then(|plan| plan.resume_for_job(&self.adaptation, &self.files));
+        self.retries = 0;
+        if let Some(signal) = &mut self.improvement {
+            signal.limit = self.iteration + 3;
+        }
+        self.state = "running".into();
+        self.log("lead", "Продолжаю с сохранённого этапа.");
+        Ok(())
+    }
+
     fn view(&self, t: &Team) -> V {
         let mut v = serde_json::to_value(self).unwrap();
         for k in [
@@ -647,18 +682,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
                     "Остановлено владельцем. Уже опубликованные изменения остаются в GitHub.",
                 )
             }
-            "resume" if j.state == "paused" => {
-                j.recovery = j
-                    .recovery
-                    .take()
-                    .and_then(|plan| plan.resume_for_job(&j.adaptation, &j.files));
-                j.retries = 0;
-                if let Some(signal) = &mut j.improvement {
-                    signal.limit = j.iteration + 3;
-                }
-                j.state = "running".into();
-                j.log("lead", "Продолжаю с сохранённого этапа.")
-            }
+            "resume" => j.resume(b)?,
             "message"
                 if j.improvement.is_none() && !matches!(j.stage, Stage::Merge | Stage::Publish) =>
             {
@@ -937,9 +961,9 @@ pub fn tools() -> V {
         ),
         (
             "resume",
-            "Retry paused stage on owner request.",
+            "Resume the saved stage, optionally giving advice without revising criteria.",
             "job rev",
-            "",
+            "message",
         ),
     ] {
         let keys = required.split_whitespace().collect::<Vec<_>>();

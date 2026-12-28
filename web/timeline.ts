@@ -1,13 +1,18 @@
 // Pure projection shared by the live view and read-only replay.
-export type Worker = {key:string;title:string;status:string;files?:string[];waiting_for?:string[]};
-export type Log = {parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string;round?:number};
+export type Worker = {key:string;requester?:string;title:string;status:string;files?:string[];waiting_for?:string[]};
+export type Log = {recipient?:string;parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string;round?:number};
 type Workers = Record<string,Worker[]>;
 type Batch = {completed?:number[];running?:number[];failed?:number[];depends_on?:number[][]};
 export type Setup={skills:string[];tools:string[];max_turns:number;max_tools:number};
-type Session={setup:Setup;turns:number;tools:{name:string;ok:boolean|null}[]};
+type Incident={time:string;turn:number}&(
+  {kind:'retry';number:number;delay_ms?:number|null}|{kind:'tool_error';tool:string;file?:string;reason?:string}
+);
+type Session={setup:Setup;turns:number;tools:{name:string;ok:boolean|null}[];retries?:number;incidents?:Incident[]};
 type Signal={phase:'waiting'|'answering'|'generating'|'retrying'|'tool';session?:Session};
 export type Operation = {
+  id?:string|null;seq?:number|null;
   session?:Session;
+  error?:string;
   input_tokens?:number|null;cached_tokens?:number|null;output_tokens?:number|null;cpu_us?:number|null;stage?:string;rework?:boolean;
   role:string;name:string;elapsed_us:number;tokens:number|null;cost_micros:number|null;ok:boolean;
 };
@@ -70,7 +75,7 @@ export function atFrame(j:Job,f:Frame):Job {
     id:j.id,team:j.team,title:j.title,rev:f.seq,state:f.state,stage:f.stage,iteration:f.iteration,
     timeline:j.timeline?.filter(e=>e.seq<=f.seq),
     lead_model:j.lead_model,improvement:j.improvement,history,pr:f.pr,url:f.pr?j.url:null,workers:f.workers,role_keys:j.role_keys,
-    messages:history.filter(e=>e.role==='owner').map(e=>e.text),head:'',merged:'',files:[],
+    messages:history.filter(e=>e.role==='owner'&&e.kind!=='recommendation').map(e=>e.text),head:'',merged:'',files:[],
     adaptation:{parts,current:f.completed?.length??0,completed:f.completed,running:f.running,failed:f.failed,depends_on:f.depends_on,setbacks:0}
   };
 }
@@ -82,12 +87,79 @@ export const baselineKey='tester#baseline';
 export function toolTrace(s:Session){
   return s.tools.map(t=>t.name+(t.ok===false?' ×':t.ok===null?' …':'')).join(' → ')||'Без вызовов инструментов';
 }
+export function incidentText(e:Incident){
+  const action=e.kind==='tool_error'?
+    ['Ошибка инструмента '+e.tool,e.file,e.reason??'Причина не сохранена в этом сеансе'].filter(Boolean).join(' · '):
+    'Повтор запроса №'+e.number+(e.delay_ms==null?'':' · задержка '+e.delay_ms+' мс');
+  return 'Ход '+e.turn+' · '+action;
+}
+
+// Only the job timeline keeps safe relative paths. Rejoin by operation ID,
+// without importing anything outside the selected replay checkpoint.
+export function withSessionDetails(j:Job,report:NonNullable<Job['usage']>){
+  const sessions=new Map<string,Session>();
+  for(const frame of j.timeline??[])for(const op of frame.operations??[]){
+    if(op.id&&op.session?.incidents?.length)sessions.set(op.id,op.session);
+  }
+  return {...report,ops:report.ops.map(op=>op.id&&sessions.has(op.id)?{...op,session:sessions.get(op.id)}:op)};
+}
+
+export function operationError(j:Job,op:Operation){
+  if(op.error&&op.error!=='Не удалось получить или проверить ответ модели')return op.error;
+  // Older sessions recorded the cause only in the system log. A worker
+  // checkpoint can be followed by a separate retry/pause without another call.
+  const frames=j.timeline??[];
+  const i=frames.findIndex(f=>f.seq===op.seq);
+  if(i>=0){
+    const frame=frames[i],next=frames[i+1];
+    const end=next&&!next.operations?.length&&next.from===frame.stage&&
+      (next.kind==='retry'||next.state==='paused')?next:frame;
+    const start=frames[i-1]?.history_len??(frame.kind==='start'?0:frame.history_len);
+    for(const entry of j.history.slice(start,end.history_len)){
+      if(entry.role!=='system'||!/^(Повтор этапа|Пауза) · /.test(entry.text))continue;
+      const reason=entry.text.replace(/^(Повтор этапа|Пауза) · /,'');
+      if(reason.startsWith(op.role+' — '))return reason.slice(op.role.length+3);
+      if(!reason.includes(' — ')&&frame.operations?.filter(o=>!o.ok).length===1)return reason;
+    }
+  }
+  if(op.name==='model'&&op.role==='tester#baseline')return 'Не удалось получить оценку входной проверки. Причина не сохранена';
+  return op.error??'Причина не сохранена в этом сеансе';
+}
+
+// Use the measured operations as the journal. Never inject diagnostic rows into
+// the conversation passed to the agents or change checkpoint history offsets.
+export function jobJournal(j:Job,activity?:Summary['activity']){
+  const entries:Log[]=[...j.history];
+  const attempts=new Map<string,number>();
+  const operations=j.usage?.ops??(j.timeline??[]).flatMap(f=>(f.operations??[]).map(o=>({
+    ...o,seq:f.seq,time:f.time,stage:o.stage??f.from??f.stage,iteration:f.iteration
+  })));
+  function append(role:string,stage:string,iteration:number,session?:Session,error?:string,time?:string){
+    const key=stage+'/'+role;
+    const attempt=(attempts.get(key)??0)+1;
+    attempts.set(key,attempt);
+    const line=(time:string,text:string)=>entries.push({role,time,iteration,kind:'diagnostic',
+      text:(labels[stage]??stage)+' · попытка '+attempt+' · '+text});
+    for(const e of session?.incidents??[])line(e.time,incidentText(e));
+    if(error&&time)line(time,(session?'Ход '+session.turns+' · ':'')+error);
+  }
+  for(const op of operations){
+    if(op.name==='model')append(op.role,op.stage,op.iteration??0,op.session,
+      op.ok?undefined:operationError(j,op),op.time);
+    else if(!op.ok)entries.push({role:op.role,iteration:op.iteration??0,time:op.time,kind:'diagnostic',
+      text:(labels[op.stage]??op.stage)+' · '+operationError(j,op)});
+  }
+  for(const [role,signal] of Object.entries(activity??{})){
+    if(signal.session)append(role,j.stage,j.iteration,signal.session);
+  }
+  return entries.sort((a,b)=>Date.parse(a.time)-Date.parse(b.time));
+}
 export function liveAction(c:Card,j:Job,signal?:Signal){
-  if(j.state!=='running'||c.state!=='active'||c.status!=='В работе')return c.status;
+  if(j.state!=='running'||c.state!=='active'||(c.status!=='В работе'&&!(signal&&c.status==='↻ Повтор')))return c.status;
   if(signal){
     const tool=signal.session?.tools.at(-1);
-    if(signal.phase==='retrying')return 'Повторяет запрос';
-    if(tool){
+    if(signal.phase==='retrying')return 'Повторяет запрос'+(signal.session?.retries?' №'+signal.session.retries:'');
+    if(signal.phase==='tool'&&tool){
       const actions:Record<string,string[]>={read_file:['Читает файл','Прочитал файл'],edit:['Правит файл','Изменил файл'],write_file:['Записывает файл','Записал файл'],grep_search:['Ищет в коде','Проверил код'],glob:['Ищет файлы','Завершил поиск'],list_directory:['Смотрит каталог','Проверил каталог'],todo_write:['Обновляет план','Обновил план']};
       return tool.ok===false?'Сбой · '+tool.name:actions[tool.name]?.[tool.ok?1:0]??tool.name;
     }
@@ -100,7 +172,7 @@ export function liveAction(c:Card,j:Job,signal?:Signal){
   if(c.key==='check#diff')return 'Сверяет изменения';
   if(c.key==='check#project')return 'Проверяет проект';
   switch(c.key.split('#')[0]){
-    case 'lead':return j.stage==='assess'?'Оценивает задачу':'Составляет план';
+    case 'lead':return j.workers?.consultation?.length?'Отвечает на вопрос':j.stage==='assess'?'Оценивает задачу':'Составляет план';
     case 'developer':return j.timeline?.some(f=>movement(f)==='rework')?'Дорабатывает код':'Готовит правки';
     case 'tester':return 'Сверяет критерии';
     case 'critic':return 'Проверяет решение';
@@ -183,6 +255,12 @@ export function reworkRoute(frames:Frame[]){
 export function movementTitle(rows:Card[][],j?:Job){
   const frame=j?.timeline?.at(-1);
   if(!frame)return '';
+  if(frame.kind==='redirect')return 'Руководитель → '+(labels[frame.stage]??frame.stage);
+  if(frame.kind==='consultation'){
+    const event=j?.history.at(-1),key=event?.recipient??event?.role;
+    const title=rows.flat().find(c=>c.key===key)?.title??'Исполнитель';
+    return event?.recipient?'Руководитель → '+title:title+' → Руководитель';
+  }
   const action=movement(frame);
   const back=reworkRoute(j?.timeline??[]);
   if(action==='rework'||back?.seq===frame.seq){
@@ -339,6 +417,12 @@ export function graph(roles:string[],j?:Job):Card[][] {
     workers('check',[card(2,'system','Общие проверки')]),
     workers('test',[card(3,'tester','Тестировщик')]),
     workers('critic',reviewers),[card(5,'github',result)]];
+  const requester=j?.workers?.consultation?.[0]?.requester;
+  if(requester&&j?.state==='running'){
+    Object.assign(plan[0],{state:'active',status:'В работе'});
+    const waiting=rows[active]?.find(c=>c.key===requester);
+    if(waiting)Object.assign(waiting,{state:'hold',status:'Ждёт руководителя',waitReason:undefined});
+  }
   const gate=['','','Ждёт правок','Ждёт общих проверок','Ждёт тестирования','Ждёт одобрения'];
   rows.forEach((row,i)=>row.forEach(c=>{
     if(c.state||!j)return;

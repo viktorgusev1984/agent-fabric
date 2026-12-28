@@ -28,30 +28,52 @@ impl Workspace<'_> {
         let directory = (model["kind"] == "qwen-code")
             .then(tempfile::tempdir)
             .transpose()?;
+        let mut allowed = BTreeMap::new();
+        self.visit_sources(110000, |path, size, body| {
+            if let Some(dir) = &directory {
+                let file = dir.path().join(&path);
+                fs::create_dir_all(file.parent().unwrap())?;
+                fs::File::create_new(file)?.write_all(body.as_bytes())?;
+            }
+            allowed.insert(path, size);
+            Ok(())
+        })?;
+        Ok(LeadProject {
+            inventory: allowed,
+            directory,
+        })
+    }
+
+    // One checked snapshot for the whole wave, before any sibling can edit the index.
+    pub(super) fn session_sources(&self) -> Result<temporary_workers::Files> {
+        let mut files = BTreeMap::new();
+        self.visit_sources(workspace::FILE_CONTEXT_BYTES, |path, _, body| {
+            files.insert(path, body);
+            Ok(())
+        })?;
+        Ok(files)
+    }
+
+    fn visit_sources(
+        &self,
+        limit: usize,
+        mut visit: impl FnMut(String, usize, String) -> Result<()>,
+    ) -> Result<()> {
         let mut inventory = self.inventory()?;
-        inventory.retain(|_, n| *n <= 110000);
+        inventory.retain(|_, n| *n <= limit);
         // Test the actual indexed contents before offering paths to the planner.
         // Each read/edit/diff is independently checked again.
-        let mut allowed = BTreeMap::new();
         let rules = self.policy.path_rules();
         for (path, size) in inventory {
             if projects::check_paths(&rules, [path.as_str()]).is_err() {
                 continue;
             }
             let body = self.git(&["show", &format!(":{path}")], "")?;
-            if self.safe(&body).is_ok() {
-                if let Some(dir) = &directory {
-                    let file = dir.path().join(&path);
-                    fs::create_dir_all(file.parent().unwrap())?;
-                    fs::File::create_new(file)?.write_all(body.as_bytes())?;
-                }
-                allowed.insert(path, size);
+            if body.len() == size && !body.contains('\0') && self.safe(&body).is_ok() {
+                visit(path, size, body)?;
             }
         }
-        Ok(LeadProject {
-            inventory: allowed,
-            directory,
-        })
+        Ok(())
     }
 }
 #[cfg(test)]
@@ -103,6 +125,7 @@ mod tests {
         }
         let project = w.lead_project(&json!({"kind":"qwen-code"}))?;
         assert_eq!(project.inventory.keys().collect::<Vec<_>>(), [public]);
+        assert_eq!(w.session_sources()?.keys().collect::<Vec<_>>(), [public]);
         let dir = project.directory.unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join(public))?,
