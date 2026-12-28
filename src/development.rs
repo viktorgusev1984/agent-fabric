@@ -2,6 +2,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 mod adaptation;
+mod admission;
 pub(crate) mod analytics;
 mod context_guard;
 mod cycle;
@@ -41,6 +42,12 @@ struct Policy {
     git_auth: bool,
     #[serde(default)]
     exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merge: Option<admission::MergePolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    protected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_iterations: Option<usize>,
 }
 impl Policy {
     // Older single-project files use exclude for arbitrary content markers,
@@ -62,6 +69,15 @@ fn policy() -> Result<Policy> {
     Ok(p)
 }
 fn validate_policy(p: &Policy) -> Result<()> {
+    p.merge_policy().validate()?;
+    ensure!(
+        p.max_iterations.is_none_or(|n| (1..=10000).contains(&n)),
+        "Выберите лимит от 1 до 10000 итераций"
+    );
+    ensure!(
+        p.protected.iter().all(|s| projects::valid_rule(s)),
+        "Некорректный защищённый путь"
+    );
     ensure!(
         re!(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]+$").is_match(&p.repository)
             && re!(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$").is_match(&p.base)
@@ -147,6 +163,8 @@ struct Job {
     base: String,
     head: String,
     pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merge_deadline: Option<i64>,
     merged: String,
     feedback: String,
     tests: String,
@@ -205,6 +223,7 @@ impl Job {
             base: String::new(),
             head: String::new(),
             pr: None,
+            merge_deadline: None,
             merged: String::new(),
             feedback: String::new(),
             tests: String::new(),
@@ -241,6 +260,9 @@ impl Job {
             .map_or(t.repository.as_str(), |p| p.repository.as_str());
         if let Some(p) = &self.resources {
             v["target"] = projects::public_target(p);
+            if let Some(limit) = p.max_iterations {
+                v["remaining_iterations"] = json!(limit.saturating_sub(self.iteration));
+            }
         }
         v["url"] = self
             .pr
@@ -844,7 +866,7 @@ pub fn tools() -> V {
         ),
         (
             "start",
-            "Start a separate job, even when other jobs in this project are open. Implement explicit owner requirements including GitHub PR and merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
+            "Start a separate job, even when other jobs in this project are open. Explain the selected project merge policy before starting. Publication opens a GitHub PR. Only local or github mode allows automatic merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
             "project category",
         ),
@@ -917,6 +939,9 @@ mod tests {
             paths: vec!["src/".into()],
             check: vec!["/bin/true".into()],
             git_auth: false,
+            merge: None,
+            protected: vec![],
+            max_iterations: None,
             exclude: vec!["src/private/".into(), "src/local.rs".into()],
         };
         assert!(validate_policy(&p).is_ok());
@@ -976,6 +1001,9 @@ mod tests {
             paths: vec!["src/".into()],
             check: vec!["/bin/true".into()],
             git_auth: false,
+            merge: None,
+            protected: vec![],
+            max_iterations: None,
             exclude: vec![],
         };
         assert!(clone_team(&db, "source", &p).is_err());
@@ -1055,6 +1083,9 @@ mod tests {
             paths: vec!["src/".into()],
             check: vec!["/bin/true".into()],
             git_auth: false,
+            merge: None,
+            protected: vec![],
+            max_iterations: None,
             exclude: vec![],
         };
         let legacy_index = "CREATE UNIQUE INDEX IF NOT EXISTS one_active_job

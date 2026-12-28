@@ -48,6 +48,13 @@ impl Job {
     pub(super) fn rework(&mut self, role: &str, reason: &str) {
         self.profile.through = Some(self.profile.through.unwrap_or(self.stage).max(self.stage));
         self.workers.clear();
+        let rejection = (matches!(self.stage, Check | Test | Critic) && !self.tree.is_empty())
+            .then(|| hash(&json!([self.base, self.tree, self.stage, reason])));
+        let repeated = rejection.as_ref().is_some_and(|key| {
+            self.history.iter().rev()
+                .take_while(|event| event["role"] != "owner")
+                .any(|event| event["rejection"].as_str() == Some(key.as_str()))
+        });
         if matches!(self.stage, Check | Test | Critic | Merge) {
             self.adaptation.rejected_tree.clone_from(&self.tree);
         }
@@ -60,6 +67,13 @@ impl Job {
         } else {
             self.log(role, &format!("На доработку. {reason}"));
             self.history.last_mut().unwrap()["kind"] = json!("rework");
+        }
+        if let Some(key) = rejection {
+            self.history.last_mut().unwrap()["rejection"] = json!(key);
+        }
+        if repeated {
+            self.state = "paused".into();
+            self.log("system", "Те же изменения повторно отклонены по той же причине. Уточните задачу или проверьте условия приёмки.");
         }
         if hired {
             self.adaptation.switches = 0;
@@ -583,6 +597,9 @@ fn develop(
         if split {
             j.adaptation.running = requests.iter().map(|r| r.0).collect();
             j.adaptation.failed.clear();
+        }
+        // Reserve the entire wave before dispatch, including a solo developer.
+        if split || w.policy.max_iterations.is_some() {
             j.save(db)?;
         }
         // Only model I/O runs concurrently. One coordinator owns the index and
@@ -836,6 +853,16 @@ pub(super) fn step(
     meter: analytics::Meter,
 ) -> Result<()> {
     projects::revalidate(t, j, &w.policy)?;
+    if matches!(j.stage, Plan | Develop)
+        && let Some(limit) = w.policy.max_iterations
+        && j.iteration >= limit
+    {
+        j.state = "paused".into();
+        j.adaptation.running.clear();
+        j.workers.clear();
+        j.log("system", &format!("Общий лимит разработки исчерпан · {} из {limit} итераций. Проверьте результат и остановите задачу. Для продолжения потребуется новая задача.", j.iteration));
+        return Ok(());
+    }
     // A clarification can resume an untouched job after the project has
     // removed a protected fixture. Never replace a baseline or a saved patch.
     let refresh = j.stage == Plan
@@ -1204,7 +1231,7 @@ pub(super) fn step(
         }
         Merge => {
             projects::revalidate(t, j, &w.policy)?;
-            w.deliver(j, meter)?;
+            w.deliver(t, j, meter)?;
         }
         Done => bail!("Задача завершена"),
     }
@@ -1346,6 +1373,29 @@ mod tests {
             assert!(!message.contains("Исходное замечание проверки —"));
         }
     }
+    #[test]
+    fn repeat_rejection_survives_replanning_and_restart() -> Result<()> {
+        let mut job = sample_job();
+        job.tree = "candidate".into();
+        job.stage = Test;
+        job.rework("tester", "missing zero");
+        assert_ne!(job.state, "paused");
+        job.adaptation.reset();
+        for change in ["same", "base", "reason", "owner", "tree"] {
+            let mut next: Job = serde_json::from_value(json!(job))?;
+            next.stage = Test;
+            match change {
+                "base" => next.base = "new".into(),
+                "owner" => next.log("owner", "clarification"),
+                "tree" => next.tree = "new".into(),
+                _ => {}
+            }
+            next.rework("tester", if change == "reason" { "wrong format" } else { "missing zero" });
+            assert_eq!(next.state == "paused", change == "same");
+        }
+        Ok(())
+    }
+
     fn sample_job() -> Job {
         serde_json::from_value(json!({
             "id": "test",
@@ -1445,6 +1495,9 @@ fn main() {
             paths: vec!["first.rs".into(), "second.rs".into()],
             check: vec!["/bin/true".into()],
             git_auth: false,
+            merge: None,
+            protected: vec![],
+            max_iterations: None,
             exclude: vec![],
         };
         let Some(root) = std::env::var_os("FABRIC_CYCLE_TEST_ROOT") else {

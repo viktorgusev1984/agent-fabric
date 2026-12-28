@@ -107,6 +107,9 @@ pub(super) fn sample_policy() -> Policy {
         paths: vec!["src/".into()],
         check: vec!["/bin/true".into()],
         git_auth: false,
+        merge: None,
+        protected: vec![],
+        max_iterations: None,
         exclude: vec![],
     }
 }

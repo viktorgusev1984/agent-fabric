@@ -553,7 +553,7 @@ exec git "$service" "$HOME/project"
   git('add','index.ts','extra.ts');
   git('commit','-qm','Initial');
   writeFileSync(settings.FABRIC_DEVELOPMENT_FILE!, JSON.stringify({
-    repository:'example/project',base:'main',paths:['index.ts','extra.ts'],check,exclude
+    repository:'example/project',base:'main',paths:['index.ts','extra.ts'],check,exclude,merge:{mode:'local'}
   }));
   writeFileSync(join(dir,'gh'), `#!/usr/bin/env node
 const fs=require('node:fs'), {execFileSync}=require('node:child_process');
@@ -572,10 +572,14 @@ else if(method==='POST' && path==='pulls'){
   if(path==='pulls/7') emit({state:'open',head:{ref,sha,repo:{full_name:'example/project'}},
     base:{ref:'main',sha:git('rev-parse','main')},mergeable:true,mergeable_state:'clean',
     merged:fs.existsSync(file+'.merged'),merge_commit_sha:sha});
-  else if(path.endsWith('/status')) emit({total_count:0,state:'pending'});
-  else if(path.includes('/check-runs')) emit({total_count:0,check_runs:[]});
+  else if(path.endsWith('/status')) emit({total_count:0,state:'pending',sha});
+  else if(path.includes('/check-runs')){
+    fs.appendFileSync(file+'.polls','1');
+    const runs=fs.existsSync(file+'.green')?[{name:'build',app:{id:42},head_sha:sha,status:'completed',conclusion:'success'}]:[];
+    emit({total_count:runs.length,check_runs:runs});
+  }
   else if(method==='PUT' && path==='pulls/7/merge' && JSON.parse(fs.readFileSync(0,'utf8')).sha===sha){
-    fs.writeFileSync(file+'.merged',sha);emit({merged:true,sha});
+    fs.appendFileSync(file+'.writes','1');fs.writeFileSync(file+'.merged',sha);emit({merged:true,sha});
   } else process.exit(1);
 }`,{mode:0o755});
   const { request, url, dir:db }=await start(t,settings);
@@ -2447,4 +2451,131 @@ test('parallel recovery starts both developers and releases a review before the 
   assert.ok(snapshots.some((rows:any[])=>rows[1]?.status==='running'&&rows[2].status==='running'&&rows[3].status==='passed'));
   for(const file of files)assert.equal(git('show',done.merged+':'+file),'fixed');
   assert.equal(answers.length,0);
+});
+
+async function admissionFixture(t:TestContext,changes:object){
+  const fixture=await developmentFixture(t);
+  const {answers,policy,request}=fixture;
+  writeFileSync(policy,JSON.stringify({...JSON.parse(readFileSync(policy,'utf8')),...changes}));
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fixed'],files:['index.ts']},
+    {summary:'edit',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},
+    pass,pass
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix index'});
+  return {...fixture,id:job.id,pr:join(policy,'..','pr')};
+}
+
+test('PR admission waits for registration on a clean PR and merges exactly once',async t=>{
+  const merge={mode:'github',timeout_seconds:120,required:[
+    {name:'build',app_id:42,paths:['index.ts']},
+    {name:'other',app_id:45,paths:['extra.ts']}
+  ]};
+  const {id,until,pr,request,calls}=await admissionFixture(t,{merge,max_iterations:1});
+  assert.deepEqual((await request('api/factories')).target.merge,merge);
+  const waiting=await until(id,j=>j.history.some((e:any)=>e.text.includes('Ожидаю CI')));
+  assert.equal(waiting.pr,7);
+  assert.equal(waiting.remaining_iterations,0);
+  assert.match(waiting.history.at(-1).text,/build/);
+  assert.ok(waiting.history.some((e:any)=>e.text.includes('other')&&e.text.includes('не требуется')));
+  assert.equal(existsSync(pr+'.writes'),false);
+  writeFileSync(pr+'.green','ok');
+  const done=await until(id,j=>j.state==='merged');
+  assert.equal(done.merge_deadline,waiting.merge_deadline);
+  assert.equal(readFileSync(pr+'.writes','utf8'),'1');
+  assert.equal(calls.length,5);
+});
+
+test('PR admission without a policy allows publication and reconciles a manual merge',async t=>{
+  const {id,until,pr,request}=await admissionFixture(t,{merge:undefined});
+  const paused=await until(id,j=>j.state==='paused');
+  assert.equal(paused.pr,7);
+  assert.equal(paused.target.merge.mode,'manual');
+  assert.match(paused.history.at(-1).text,/Автослияние отключено/);
+  writeFileSync(pr+'.merged',paused.head);
+  await request('api/factories/resume',{job:id,rev:paused.rev});
+  assert.equal((await until(id,j=>j.state==='merged')).merged,paused.head);
+  assert.equal(existsSync(pr+'.writes'),false);
+});
+
+test('PR admission expiry survives resume without merge or code rework',async t=>{
+  const {id,until,pr,request,calls}=await admissionFixture(t,{
+    merge:{mode:'github',timeout_seconds:9,required:[{name:'build',app_id:42}]}
+  });
+  const paused=await until(id,j=>j.state==='paused');
+  assert.match(paused.history.at(-1).text,/Срок ожидания CI/);
+  writeFileSync(pr+'.green','ok');
+  await request('api/factories/resume',{job:id,rev:paused.rev});
+  const again=await until(id,j=>j.state==='paused');
+  assert.equal(again.merge_deadline,paused.merge_deadline);
+  assert.equal(existsSync(pr+'.writes'),false);
+  assert.equal(calls.length,5);
+});
+
+test('development budget survives resume and replanning after a rejection', async t=>{
+  const {answers,request,policy,until,calls}=await developmentFixture(t);
+  writeFileSync(policy,JSON.stringify({...JSON.parse(readFileSync(policy,'utf8')),max_iterations:1}));
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fixed'],files:['index.ts']},
+    {summary:'edit',edits:[{path:'index.ts',old:'initial',new:'wrong'}]},
+    {verdicts:[false],reason:'incorrect'}
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const {id}=await request('api/factories/start',{team:team.id,message:'fix index'});
+  for(const action of ['resume','message',null]){
+    const paused=await until(id,j=>j.state==='paused');
+    assert.match(paused.history.at(-1).text,/Общий лимит разработки/);
+    assert.equal(paused.remaining_iterations,0);
+    assert.equal(paused.iteration,1);
+    assert.equal(paused.pr,null);
+    assert.equal(calls.length,4);
+    if(action)await request('api/factories/'+action,{job:id,rev:paused.rev,...(action==='message'?{message:'clarification'}:{})});
+  }
+});
+
+test('replacement developer inherits protected paths and the last recovery iteration',async t=>{
+  const {answers,request,until,calls,policy,git}=await developmentFixture(t);
+  const files=['index.ts'];
+  writeFileSync(policy,JSON.stringify({
+    ...JSON.parse(readFileSync(policy,'utf8')),protected:files,max_iterations:4
+  }));
+  const edit={summary:'weaken check',edits:[{path:'index.ts',old:'initial',new:'changed'}]};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fix index'],files},edit,edit,edit,
+    {strategy:'assign',assignments:[{role:'developer',slot:2,files,instructions:'apply fix',reason:'retry'}]},
+    edit
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const {id}=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const paused=await until(id,j=>j.state==='paused');
+  assert.match(paused.history.at(-1).text,/Общий лимит разработки/);
+  assert.ok(paused.history.some((e:any)=>e.text.includes('Защищённый файл')));
+  assert.equal(paused.iteration,4);
+  assert.equal(paused.remaining_iterations,0);
+  assert.equal(paused.tree,paused.base);
+  assert.equal(paused.pr,null);
+  assert.equal(git('branch','--list','factory/*'),'');
+  assert.equal(calls.length,7);
+  assert.equal(JSON.parse(calls.at(-1)!.messages[1].content).assignment.slot,2);
+});
+
+test('protected baseline drift while CI is pending blocks automatic merge',async t=>{
+  const merge={mode:'github',timeout_seconds:120,required:[{name:'build',app_id:42}]};
+  const {id,git,until,pr,calls}=await admissionFixture(t,{merge,protected:['extra.ts']});
+  const waiting=await until(id,j=>j.history.some((e:any)=>e.text.includes('Ожидаю CI')));
+  git('mv','extra.ts','renamed.ts');
+  git('commit','-qm','Replace acceptance fixture');
+  writeFileSync(pr+'.green','ok');
+  const paused=await until(id,j=>j.state==='paused');
+  assert.match(paused.history.at(-1).text,/изменились защищённые файлы/);
+  assert.equal(paused.base,waiting.base);
+  assert.equal(paused.head,waiting.head);
+  assert.equal(git('rev-parse','factory/'+id),waiting.head);
+  assert.equal(existsSync(pr+'.writes'),false);
+  assert.equal(calls.length,5);
 });

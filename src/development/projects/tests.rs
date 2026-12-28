@@ -20,6 +20,9 @@ fn assignment(repository: &str) -> Policy {
         paths: vec!["src/".into(), "Cargo.toml".into()],
         check: vec!["/usr/bin/true".into()],
         git_auth: false,
+        merge: None,
+        protected: vec![],
+        max_iterations: None,
         exclude: vec!["src/private/".into()],
     }
 }
@@ -95,6 +98,9 @@ fn start_schema_accepts_only_an_identifier_not_routing_fields() -> Result<()> {
         "paths",
         "check",
         "git_auth",
+        "merge",
+        "max_iterations",
+        "protected",
         "resources",
     ] {
         request[key] = json!("other");
@@ -153,6 +159,9 @@ fn restored_job_requires_the_exact_live_assignment() -> Result<()> {
         "check",
         "exclude",
         "git_auth",
+        "merge",
+        "max_iterations",
+        "protected",
     ] {
         let mut changed = p.clone();
         match field {
@@ -161,6 +170,9 @@ fn restored_job_requires_the_exact_live_assignment() -> Result<()> {
             "paths" => changed.paths.push("other/".into()),
             "check" => changed.check.push("different".into()),
             "exclude" => changed.exclude.clear(),
+            "merge" => changed.merge = Some(admission::MergePolicy::Local {}),
+            "max_iterations" => changed.max_iterations = Some(1),
+            "protected" => changed.protected.push("src/check.rs".into()),
             _ => changed.git_auth = true,
         }
         let current = registry_with(&changed, &p);
@@ -961,4 +973,63 @@ fn only_unbound_legacy_jobs_block_switching_project_modes() -> Result<()> {
     )?;
     ensure_available(&db, "team", None)?;
     Ok(())
+}
+
+#[test]
+fn pinned_protections_cover_index_deletion_rename_and_new_regressions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let mut p = assignment("owner/base");
+    let file = "src/oracle.rs";
+    let w = Workspace::open(&f, &p, "job")?;
+    let base = w.edit(
+        &[file.into()],
+        &json!([{"path":file,"old":"","new":"assert!(ok)"}]),
+    )?;
+    p.protected = vec![file.into(), "src/control/".into()];
+    let w = Workspace::open(&f, &p, "job")?;
+    assert_eq!(w.read(&[file.into()])?[file], "assert!(ok)");
+    assert!(
+        w.edit(
+            &[file.into()],
+            &json!([{"path":file,"old":"ok","new":"true"}])
+        )
+        .is_err()
+    );
+    assert!(p.check_writable("src/control/a.rs").is_err());
+    assert!(p.check_writable("src/Oracle.rs").is_err());
+    let extra = "src/regression.rs";
+    w.edit(
+        &[extra.into()],
+        &json!([{"path":extra,"old":"","new":"assert!(ok)"}]),
+    )?;
+    check_index(&base, &w)?;
+    let next = w.git(&["write-tree"], "")?;
+    assert!(protected_base_unchanged(&w, &base, next.trim())?);
+    w.git(&["update-index", "--force-remove", file], "")?;
+    assert!(check_index(&base, &w).is_err());
+    let next = w.git(&["write-tree"], "")?;
+    assert!(!protected_base_unchanged(&w, &base, next.trim())?);
+    w.git(&["update-index", "--force-remove", extra], "")?;
+    assert!(check_index(&base, &w).is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_requirements_never_fall_back_to_local_merge() {
+    let check = json!({"name":"build","app_id":42});
+    for invalid in [
+        json!({"mode":"local","required":[check]}),
+        json!({"mode":"manual","timeout_seconds":10}),
+        json!({"mode":"github","timeout_seconds":0,"required":[check]}),
+        json!({"mode":"github","timeout_seconds":30,"required":[]}),
+        json!({"mode":"github","timeout_seconds":30,"required":[check,check]}),
+        json!({"mode":"github","timeout_seconds":30,"required":[{"name":"build","app_id":0}]}),
+        json!({"mode":"github","timeout_seconds":30,"required":[{"name":"build","app_id":42,"paths":["src/../other"]}]}),
+    ] {
+        let mut project = json!(assignment("owner/base"));
+        project["merge"] = invalid;
+        let config = json!({"teams":{"team":{"project":project}}}).to_string();
+        assert!(Registry::parse_document(&config).is_err(), "{config}");
+    }
 }

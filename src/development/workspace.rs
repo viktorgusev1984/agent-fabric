@@ -272,6 +272,7 @@ impl<'a> Workspace<'a> {
         let mut changed = HashSet::new();
         for e in edits {
             let path = text(&e["path"])?;
+            self.policy.check_writable(path)?;
             let s = data.get_mut(path).context("Сначала запросите файл")?;
             let old = text(&e["old"])?;
             let new = text(&e["new"])?;
@@ -401,6 +402,9 @@ mod tests {
             paths: vec!["web/".into()],
             check: vec!["/bin/cat".into(), "web/index.ts".into()],
             git_auth: false,
+            merge: None,
+            protected: vec![],
+            max_iterations: None,
             exclude: vec!["private-marker".into()],
         };
         let w = Workspace::open(&factory, &p, "job")?;

@@ -7,19 +7,19 @@ pub(super) struct Registry {
     teams: BTreeMap<String, BTreeMap<String, Policy>>,
 }
 
+pub(super) fn valid_rule(rule: &str) -> bool {
+    let path = rule.strip_suffix('/').unwrap_or(rule);
+    workspace::valid(path)
+}
+
 fn validate_rules(p: &Policy) -> Result<()> {
-    for rule in p.paths.iter().chain(&p.exclude) {
-        let path = rule.strip_suffix('/').unwrap_or(rule);
-        ensure!(
-            !path.is_empty()
-                && path == path.trim()
-                && !path.contains('\\')
-                && !path.contains(['*', '?'])
-                && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
-                && workspace::valid(path),
-            "Некорректное правило разрешения или исключения пути"
-        );
-    }
+    ensure!(
+        p.paths
+            .iter()
+            .chain(&p.exclude)
+            .all(|rule| valid_rule(rule)),
+        "Некорректное правило разрешения или исключения пути"
+    );
     Ok(())
 }
 
@@ -85,7 +85,7 @@ pub(super) fn registry() -> Result<Option<Registry>> {
 }
 
 pub(super) fn public_target(p: &Policy) -> V {
-    json!({"repository":p.repository,"base":p.base,"paths":p.paths})
+    json!({"repository":p.repository,"base":p.base,"paths":p.paths,"merge":p.merge_policy(),"max_iterations":p.max_iterations})
 }
 
 pub(super) fn select(
@@ -312,12 +312,12 @@ pub(super) fn fetch(t: &Team, j: &Job, w: &Workspace) -> Result<String> {
     Ok(actual)
 }
 
-fn valid_oid(value: &str) -> bool {
+pub(super) fn valid_oid(value: &str) -> bool {
     re!(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$").is_match(value)
 }
 
 // Проверяем обе стороны переименования и сохраняем границы имён через NUL.
-fn check_index(base: &str, w: &Workspace) -> Result<()> {
+pub(super) fn changed_paths(base: &str, w: &Workspace) -> Result<String> {
     let changed = w.git(
         &[
             "--no-replace-objects",
@@ -333,10 +333,16 @@ fn check_index(base: &str, w: &Workspace) -> Result<()> {
         ],
         "",
     )?;
+    Ok(changed)
+}
+
+fn check_index(base: &str, w: &Workspace) -> Result<()> {
+    let changed = changed_paths(base, w)?;
     let paths: Vec<_> = changed.split_terminator('\0').collect();
     check_paths(&w.policy.path_rules(), paths.iter().copied())?;
     // Workspace remains authoritative for additional protected-file rules.
     for path in paths {
+        w.policy.check_writable(path)?;
         w.read(&[path.to_owned()])?;
     }
     Ok(())
@@ -423,6 +429,30 @@ fn expected_base(expected: &str, actual: &str) -> Result<()> {
     Ok(())
 }
 
+fn protected_base_unchanged(w: &Workspace, base: &str, actual: &str) -> Result<bool> {
+    if w.policy.protected.is_empty() {
+        return Ok(true);
+    }
+    let changes = w.git(
+        &[
+            "--no-replace-objects",
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            "--name-only",
+            "-z",
+            base,
+            actual,
+            "--",
+        ],
+        "",
+    )?;
+    Ok(!changes
+        .split_terminator('\0')
+        .any(|path| w.policy.check_writable(path).is_err()))
+}
+
 pub(super) fn refresh_base(j: &mut Job, w: &Workspace, actual: &str) -> Result<()> {
     ensure!(
         matches!(j.stage, Stage::Publish | Stage::Merge),
@@ -443,6 +473,11 @@ pub(super) fn refresh_base(j: &mut Job, w: &Workspace, actual: &str) -> Result<(
         "",
     )?;
     ensure!(resolved.trim() == actual, "Некорректный коммит новой базы");
+    if !protected_base_unchanged(w, &j.base, actual)? {
+        j.state = "paused".into();
+        j.log("github", "В базовой ветке изменились защищённые файлы. Проверьте новые условия приёмки и запустите отдельную задачу.");
+        return Ok(());
+    }
     // После fetch --depth=1 Git считает новую вершину границей истории.
     // Проверяем также настоящих родителей коммита, не доверяя его сообщению.
     let mut forward = w
@@ -619,7 +654,7 @@ pub(super) fn publish(t: &Team, j: &mut Job, w: &Workspace, meter: analytics::Me
     publish_at_base(j, w, &actual, |j| {
         revalidate(t, j, &w.policy)?;
         check_remote(w)?;
-        w.deliver(j, meter)
+        w.deliver(t, j, meter)
     })
 }
 

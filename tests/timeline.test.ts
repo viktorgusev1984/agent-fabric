@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {correction,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
+import {deliveryTerms,correction,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
 const team=['a.ts','b.ts'].map(path=>[path]);
@@ -311,4 +311,13 @@ test('recorded dependencies create sequential work lanes and do not leak across 
     assert.ok(!old.snapshot);
     assert.ok(!old.links.some(l=>l.to==='tester#1'));
   }
+});
+
+test('owner sees project-specific authority and required checks before delivery',()=>{
+  assert.match(deliveryTerms(),/L2.*владелец/);
+  assert.equal(deliveryTerms({mode:'manual'}),deliveryTerms());
+  assert.match(deliveryTerms({mode:'local'}),/L3.*автоматически.*CI не задан/);
+  assert.match(deliveryTerms({mode:'github',timeout_seconds:300,required:[
+    {name:'build',app_id:42,paths:['web/']}
+  ]}),/L3.*build.*App 42.*web\/.*300/);
 });

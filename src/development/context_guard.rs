@@ -67,6 +67,9 @@ mod tests {
             paths: vec!["src/".into()],
             check: vec!["/usr/bin/true".into()],
             git_auth: false,
+            merge: None,
+            protected: vec![],
+            max_iterations: None,
             exclude: vec!["excluded-value".into()],
         };
         let w = Workspace::open(&f, &p, "context")?;
