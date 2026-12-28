@@ -93,6 +93,9 @@ impl Workspace<'_> {
             "Изменилось проверенное дерево"
         );
         projects::revalidate(t, j, self.policy)?;
+        if j.task_expired()? {
+            return Ok(());
+        }
         self.git(
             &[
                 "push",
@@ -103,6 +106,9 @@ impl Workspace<'_> {
         )?;
         if j.pr.is_none() {
             projects::revalidate(t, j, self.policy)?;
+            if j.task_expired()? {
+                return Ok(());
+            }
             let pr = call(
                 "POST",
                 "pulls",
@@ -144,7 +150,7 @@ impl Workspace<'_> {
             j.pause_merge("Автослияние отключено. Проверьте и слейте PR в GitHub, затем продолжите задачу для сверки.");
             return Ok(false);
         }
-        if j.merge_expired() {
+        if j.task_expired()? || j.merge_expired() {
             return Ok(false);
         }
         if pr["base"]["sha"] != j.base {
@@ -222,7 +228,7 @@ impl Workspace<'_> {
             return Ok(());
         }
         authorize(j)?;
-        if j.merge_expired() {
+        if j.task_expired()? || j.merge_expired() {
             return Ok(());
         }
         let result = call(
@@ -260,6 +266,14 @@ impl Job {
         {
             self.log("github", message);
         }
+    }
+
+    fn task_expired(&mut self) -> Result<bool> {
+        if budget::Guard::for_job(self)?.expired() {
+            self.pause_merge("Истёк общий срок задачи. Проверьте ветку и PR вручную.");
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn merge_expired(&mut self) -> bool {
@@ -322,6 +336,26 @@ mod tests {
         j.save(&f.db()?)?;
         let mut restored = job(&f.db()?, &j.id)?;
         assert_eq!(restored.merge_deadline, j.merge_deadline);
+        // Expiry must stop a fresh write but allow a lost receipt to be recovered.
+        let mut late = job(&f.db()?, &j.id)?;
+        late.resources.as_mut().unwrap().budget =
+            Some(serde_json::from_value(json!({"seconds":1}))?);
+        late.profile.started = Some("2020-01-01T00:00:00Z".into());
+        let mut current = pr.clone();
+        for merged in [false, true] {
+            current["merged"] = json!(merged);
+            current["merge_commit_sha"] = json!(receipt);
+            late.state = "running".into();
+            w.merge(
+                &mut late,
+                &mut |method, path, _| {
+                    assert_eq!((method, path), ("GET", "pulls/7"));
+                    Ok(current.clone())
+                },
+                |_| panic!("no write after deadline"),
+            )?;
+            assert_eq!(late.state, if merged { "merged" } else { "paused" });
+        }
         let mut writes = 0;
         for scenario in [
             "head changed",

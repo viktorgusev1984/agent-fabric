@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {deliveryTerms,correction,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
+import {budgetBadges,budgetTerms,deliveryTerms,correction,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
 const team=['a.ts','b.ts'].map(path=>[path]);
@@ -320,4 +320,15 @@ test('owner sees project-specific authority and required checks before delivery'
   assert.match(deliveryTerms({mode:'github',timeout_seconds:300,required:[
     {name:'build',app_id:42,paths:['web/']}
   ]}),/L3.*build.*App 42.*web\/.*300/);
+});
+
+test('R21 shows the budget before dispatch and distinguishes unknown from zero',()=>{
+  assert.equal(budgetTerms(), '');
+  assert.match(budgetTerms({seconds:456,model:{total_micros:500000000,reserve_micros:23000000}}), /456.*500.*23/);
+  assert.deepEqual(budgetBadges({}), []);
+  assert.deepEqual(budgetBadges({deadline_ms:3000},1001), ['Осталось времени · 2 с']);
+  assert.deepEqual(budgetBadges({deadline_ms:3000},3001), ['Осталось времени · 0 с']);
+  assert.deepEqual(budgetBadges({remaining_micros:null}), ['Расход неизвестен']);
+  assert.deepEqual(budgetBadges({remaining_micros:0,remaining_iterations:0,remaining_seconds:0,reserved_micros:50}),
+    ['Осталось итераций · 0','Осталось времени · 0 с','Доступно · 0 ед.','В резерве · 0,00005 ед.']);
 });

@@ -85,7 +85,8 @@ pub(super) fn registry() -> Result<Option<Registry>> {
 }
 
 pub(super) fn public_target(p: &Policy) -> V {
-    json!({"repository":p.repository,"base":p.base,"paths":p.paths,"merge":p.merge_policy(),"max_iterations":p.max_iterations})
+    let checks: BTreeMap<_,_> = p.fix_checks.iter().map(|(id, suite)| (id, suite.public())).collect();
+    json!({"repository":p.repository,"base":p.base,"paths":p.paths,"merge":p.merge_policy(),"max_iterations":p.max_iterations,"fix_checks":checks,"budget":p.budget})
 }
 
 pub(super) fn select(

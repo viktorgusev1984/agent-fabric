@@ -23,6 +23,8 @@ fn assignment(repository: &str) -> Policy {
         merge: None,
         protected: vec![],
         max_iterations: None,
+        fix_checks: BTreeMap::new(),
+        budget: None,
         exclude: vec!["src/private/".into()],
     }
 }

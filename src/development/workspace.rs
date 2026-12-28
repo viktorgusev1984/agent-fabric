@@ -46,7 +46,11 @@ pub fn valid(name: &str) -> bool {
             .all(|s| re!(r"^[A-Za-z0-9_][a-zA-Z0-9._-]*$").is_match(s))
         && !name.to_lowercase().ends_with(".jsonl")
 }
-pub fn run(mut cmd: Command, input: &str, timeout: u64) -> Result<(bool, String)> {
+pub fn run(cmd: Command, input: &str, timeout: u64) -> Result<(bool, String)> {
+    let (code, output) = run_status(cmd, input, timeout)?;
+    Ok((code == Some(0), output))
+}
+fn run_status(mut cmd: Command, input: &str, timeout: u64) -> Result<(Option<i32>, String)> {
     let mut data = tempfile::tempfile()?;
     data.write_all(input.as_bytes())?;
     data.rewind()?;
@@ -62,7 +66,7 @@ pub fn run(mut cmd: Command, input: &str, timeout: u64) -> Result<(bool, String)
     loop {
         if let Some(s) = child.try_wait()? {
             output.rewind()?;
-            return Ok((s.success(), read_limited(output, LIMIT)?));
+            return Ok((s.code(), read_limited(output, LIMIT)?));
         }
         if start.elapsed().as_secs() >= timeout || output.metadata()?.len() > LIMIT as u64 {
             #[cfg(unix)]
@@ -90,6 +94,9 @@ impl<'a> Workspace<'a> {
         format!("https://github.com/{}.git", self.policy.repository)
     }
     pub fn git(&self, args: &[&str], data: &str) -> Result<String> {
+        self.git_with_index(args, data, None)
+    }
+    fn git_with_index(&self, args: &[&str], data: &str, index: Option<&Path>) -> Result<String> {
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.root)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -111,6 +118,9 @@ impl<'a> Workspace<'a> {
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         ] {
             cmd.env_remove(key);
+        }
+        if let Some(path) = index {
+            cmd.env("GIT_INDEX_FILE", path);
         }
         let (ok, s) = run(cmd, data, 120)?;
         ensure!(ok, "Git · {}. Проверьте доступ и состояние ветки", args[0]);
@@ -160,7 +170,10 @@ impl<'a> Workspace<'a> {
         outbound::check(&json!(s))
     }
     pub fn files(&self) -> Result<Vec<String>> {
-        let index = self.git(&["ls-files", "-s"], "")?;
+        self.index_files(None)
+    }
+    fn index_files(&self, path: Option<&Path>) -> Result<Vec<String>> {
+        let index = self.git_with_index(&["ls-files", "-s"], "", path)?;
         let mut result = vec![];
         for line in index.lines() {
             ensure!(
@@ -337,21 +350,37 @@ impl<'a> Workspace<'a> {
         self.safe(&s)?;
         Ok(s)
     }
+    // A separate index outside the export keeps both the accepted patch and
+    // the baseline untouched, even if the runner edits its working copy.
+    pub(super) fn probe(&self, revision: &str, runner: &str) -> Result<(Option<i32>, String)> {
+        let scratch = tempfile::tempdir()?;
+        let index = scratch.path().join("index");
+        let index = Some(index.as_path());
+        self.git_with_index(&["read-tree", revision], "", index)?;
+        self.index_files(index)?;
+        let dir = tempfile::tempdir()?;
+        let prefix = format!("--prefix={}/", dir.path().display());
+        self.git_with_index(&["checkout-index", "-a", &prefix], "", index)?;
+        Self::local_check(dir.path(), &[runner.to_owned()])
+    }
+    fn local_check(dir: &Path, args: &[String]) -> Result<(Option<i32>, String)> {
+        let mut cmd = Command::new(&args[0]);
+        cmd.args(&args[1..])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("CI", "1")
+            .stderr(Stdio::null());
+        run_status(cmd, "", 900)
+    }
     pub fn check(&self) -> Result<(bool, String)> {
         self.files()?;
         let dir = tempfile::tempdir()?;
         let prefix = format!("--prefix={}/", dir.path().display());
         self.git(&["checkout-index", "-a", &prefix], "")?;
-        let args = &self.policy.check;
-        let mut cmd = Command::new(&args[0]);
-        cmd.args(&args[1..])
-            .current_dir(dir.path())
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", dir.path())
-            .env("CI", "1")
-            .stderr(Stdio::null());
-        let (ok, s) = run(cmd, "", 900)?;
+        let (code, s) = Self::local_check(dir.path(), &self.policy.check)?;
+        let ok = code == Some(0);
         let summary = s
             .chars()
             .rev()
@@ -405,6 +434,8 @@ mod tests {
             merge: None,
             protected: vec![],
             max_iterations: None,
+            fix_checks: BTreeMap::new(),
+            budget: None,
             exclude: vec!["private-marker".into()],
         };
         let w = Workspace::open(&factory, &p, "job")?;
