@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {assignmentView} from '../dist/timeline.js';
 import {budgetBadges,budgetTerms,deliveryTerms,correction,reworkRoute,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
@@ -73,10 +74,50 @@ test('legacy rework waits for dispatch and keeps the first wave without replayin
   assert.equal(liveHandoff(events,4),undefined);
   const lead={...start,running:[],workers:{recovery:[{key:'lead',status:'running',title:'Руководитель'}]}};
   assert.deepEqual(reworkRoute([back,lead]).targets,['lead']);
-  assert.deepEqual(reworkRoute([back,{...start,parts:1,running:[0]}]).targets,['developer#2']);
+  assert.deepEqual(reworkRoute([back,{...start,parts:1,running:[0]}]).targets,['developer']);
   assert.equal(reworkRoute([back,lead,{...rest,kind:'handoff'}]),undefined);
   assert.equal(reworkRoute([back,{...start,kind:'retry'}]),undefined);
   assert.equal(liveHandoff([{...back,rework_to:['lead']},lead],3),undefined);
+});
+
+test('a solo retry never leaves a phantom developer beside the recovery worker',()=>{
+  const parts=[['adaptation.rs','recovery_plan.rs']];
+  const history=[{role:'lead',parts},{role:'developer#1',kind:'handoff'}];
+  const retry={...frame,parts:1,history_len:1,completed:[],running:[],failed:[0],kind:'retry'};
+  const source={...job,history,timeline:[retry]};
+  const usage={ops:[{role:'developer'},{role:'developer#2'},{role:'developer#1'}]};
+  const view=assignmentView({...source,history:[],usage});
+  assert.deepEqual(view.usage.ops.map(o=>o.role),['developer','developer','developer']);
+  assert.equal(usage.ops[1].role,'developer#2');
+  const multi={...source,timeline:[frame,retry]};
+  assert.equal(assignmentView(multi),multi);
+  assert.deepEqual(graph(roles,atFrame(source,retry))[1].map(c=>c.title),['Разработчик']);
+  for(const key of ['developer#1','developer']){
+    const recovery=[{key:'lead',title:'Руководитель',status:'passed'},
+      {key,title:'Разработчик 1',status:'running',files:['recovery_plan.rs']}];
+    const handoff={...retry,seq:3,kind:'handoff',history_len:2,workers:{recovery}};
+    const replay=atFrame({...source,timeline:[retry,handoff]},handoff);
+    const live={...replay,adaptation:{...replay.adaptation,parts:key==='developer'?[]:parts}};
+    for(const j of [replay,live]){
+      const cards=graph(roles,j)[1];
+      assert.deepEqual(cards.map(c=>[c.key,c.title,c.state,c.invited]),[[key,'Разработчик','active',false]]);
+      assert.deepEqual(cards[0].files,['recovery_plan.rs']);
+    }
+  }
+});
+
+test('waiting and blocked reviewers refer to the unnumbered developer',()=>{
+  for(const status of ['waiting','blocked']){
+    const recovery=[
+      {key:'developer',title:'Разработчик',status:'running',files:['module.ts']},
+      {key:'tester#1',title:'Тестировщик 1',status,waiting_for:['developer'],files:['module.ts']}
+    ];
+    const current={...frame,parts:0,workers:{recovery}};
+    const cards=graph(roles,atFrame({...job,timeline:[current]},current))[1];
+    assert.equal(cards.length,2);
+    const reviewer=cards.find(c=>c.key==='tester#1');
+    assert.equal(reviewer.waitReason??reviewer.status,status==='waiting'?'Ждёт разработчика':'Нет результата от разработчика');
+  }
 });
 
 test('seeking restores the original split and hides future results without mutating live state',()=>{

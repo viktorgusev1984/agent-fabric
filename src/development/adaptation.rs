@@ -112,72 +112,12 @@ impl Adaptation {
         Ok(())
     }
 
-    // File count and historical overlap are hints for the lead, not evidence
-    // of independent work. A replacement inherits the entire assignment.
-    pub(super) fn plan(&mut self, files: &[String], requested: bool) -> bool {
-        if files.is_empty() || !self.parts.is_empty() {
-            return false;
-        }
-        if requested && files.len() > 1 {
-            let mid = files.len().div_ceil(2);
-            self.parts = vec![files[..mid].to_vec(), files[mid..].to_vec()];
-            self.strong_parts.clear();
-        } else if self.setbacks >= 2 {
-            self.parts = vec![files.to_vec()];
-        } else {
-            return false;
-        }
-        self.delegated_after_stall = self.setbacks >= 2;
-        self.depends_on.clear();
-        self.restart();
-        true
-    }
-
-    // Pack adjacent paths using actual JSON sizes (including escapes).
-    // Greedy maximal prefixes minimize the number of order-preserving groups.
-    pub(super) fn fit_context(
-        &mut self,
-        paths: &[String],
-        sources: &BTreeMap<String, String>,
-    ) -> Result<bool> {
-        let mut groups = Vec::new();
-        let mut group = Vec::new();
-        let mut bytes = 2; // {}
-        for path in paths {
-            let body = sources.get(path).context("Нет файла назначения")?;
-            let entry = serde_json::to_vec(path)?.len() + 1 + serde_json::to_vec(body)?.len();
-            ensure!(
-                entry + 2 <= workspace::FILE_CONTEXT_BYTES,
-                "Файл превышает лимит контекста"
-            );
-            if bytes + usize::from(!group.is_empty()) + entry > workspace::FILE_CONTEXT_BYTES {
-                groups.push(std::mem::take(&mut group));
-                bytes = 2;
-            }
-            bytes += usize::from(!group.is_empty()) + entry;
-            group.push(path.clone());
-        }
-        if groups.is_empty() {
-            return Ok(false);
-        }
-        groups.push(group);
-        ensure!(groups.len() <= 4, "Выберите меньше файлов для изменения");
-        let strong = self.strong_parts.contains(&1);
-        self.assign(paths, groups)?;
-        if strong {
-            self.strong_parts = (1..=self.parts.len()).collect();
-        }
-        self.delegated_after_stall = self.setbacks >= 2 || self.switches >= 3;
-        Ok(true)
-    }
-
-    /// '#' cannot collide with a permanent specialist's identifier.
+    // A single saved group is a legacy solo retry, not a second developer.
     pub(super) fn role(&self, index: usize) -> String {
-        if self.parts.is_empty() {
-            return "developer".to_string();
+        if self.parts.len() <= 1 {
+            return "developer".into();
         }
-        let base = if self.parts.len() == 1 { 2 } else { 1 };
-        format!("developer#{}", base + index)
+        format!("developer#{}", index + 1)
     }
 }
 
@@ -342,12 +282,11 @@ mod tests {
             )?,
             2
         );
-        let mut next = Adaptation {
+        let next = Adaptation {
             experience: learned,
             ..Default::default()
         };
-        assert!(!next.plan(&["c".into(), "d".into()], false));
-        assert!(!next.plan(&["a".into(), "d".into()], false));
+        assert_eq!(next.role(0), "developer");
         insert("4", "a", "merged", &json!({"files":["a","b"]}))?;
         refresh(&f, &mut seen)?;
         assert!(Experience::load(&f, "a").learned.is_empty());
@@ -392,45 +331,16 @@ mod tests {
     }
 
     #[test]
-    fn hires_are_bounded_and_reset_on_replan() {
-        let mut a = Adaptation::default();
-        let paths: Vec<_> = (0..24).map(|i| format!("file{i}")).collect();
-        assert!(!a.plan(&paths[..1], true));
-        assert!(!a.plan(&paths[..3], false));
-        assert!(!a.plan(&paths, false));
-        a.reset();
-        a.setbacks = 2;
-        assert!(a.plan(&paths[..3], false));
-        assert_eq!(a.parts, [paths[..3].to_vec()]);
-        assert_eq!(a.role(0), "developer#2");
-        assert!(a.delegated_after_stall);
-        a.reset();
-        a.switches = 3;
-        assert!(!a.plan(&paths[..2], false));
-        a.reset();
-        assert!(!a.delegated_after_stall);
-        assert!(a.parts.is_empty());
-        assert_eq!(a.setbacks, 0);
-        for n in 2..=24 {
-            a.reset();
-            assert!(a.plan(&paths[..n], true));
-            assert_eq!(a.parts.len(), 2);
-            assert_eq!(a.parts.concat(), paths[..n]);
-        }
-    }
-
-    #[test]
-    fn context_groups_preserve_related_files_and_count_json_escapes() -> Result<()> {
+    fn only_explicit_groups_number_developers() -> Result<()> {
         let mut a = Adaptation::default();
         let paths = ["module", "tests", "other", "docs"].map(String::from);
-        let mut sources: BTreeMap<_, _> = paths
-            .iter()
-            .map(|p| (p.clone(), "a".repeat(30_000)))
-            .collect();
-        assert!(!a.fit_context(&paths, &sources)?);
-        sources.insert(paths[0].clone(), "\n".repeat(40_000));
-        assert!(a.fit_context(&paths, &sources)?);
-        assert_eq!(a.parts, [paths[..2].to_vec(), paths[2..].to_vec()]);
+        a.parts = vec![paths.to_vec()];
+        assert_eq!(a.role(0), "developer");
+        a.assign(&paths, vec![paths[..2].to_vec(), paths[2..].to_vec()])?;
+        assert_eq!(a.role(0), "developer#1");
+        assert_eq!(a.role(1), "developer#2");
+        a.reset();
+        assert_eq!(a.role(0), "developer");
         Ok(())
     }
 

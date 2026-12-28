@@ -37,21 +37,9 @@ impl Job {
         self.log("lead", message);
         self.history.last_mut().unwrap()["parts"] = json!(self.adaptation.parts);
     }
-    pub(super) fn setback(&mut self) -> bool {
+    pub(super) fn setback(&mut self) {
         self.adaptation.setbacks += 1;
         self.setbacks_total += 1;
-        let can_hire = self.adaptation.parts.is_empty() && self.adaptation.setbacks >= 2;
-        let hired = if can_hire {
-            self.adaptation.plan(&self.files, false)
-        } else {
-            false
-        };
-        if hired {
-            self.appointment(
-                "После повторных затруднений передал всё назначение одному разработчику.",
-            );
-        }
-        hired
     }
     pub(super) fn rework(&mut self, role: &str, reason: &str) {
         self.profile.through = Some(self.profile.through.unwrap_or(self.stage).max(self.stage));
@@ -66,7 +54,7 @@ impl Job {
         if matches!(self.stage, Check | Test | Critic | Merge) {
             self.adaptation.rejected_tree.clone_from(&self.tree);
         }
-        let hired = self.setback();
+        self.setback();
         self.stage = Develop;
         self.feedback = reason.to_owned();
         if role == "system" {
@@ -83,14 +71,7 @@ impl Job {
             self.state = "paused".into();
             self.log("system", "Те же изменения повторно отклонены по той же причине. Уточните задачу или проверьте условия приёмки.");
         }
-        if hired {
-            self.adaptation.switches = 0;
-        }
-        self.after = if hired {
-            0
-        } else {
-            Utc::now().timestamp() + self.iteration.min(30) as i64
-        };
+        self.after = Utc::now().timestamp() + self.iteration.min(30) as i64;
         if !self.adaptation.parts.is_empty()
             && self.adaptation.current >= self.adaptation.parts.len()
         {
@@ -561,20 +542,15 @@ fn develop(
         let mut context = shared_context.clone();
         let sources = w.recovery_snapshot(files)?;
         let oversized = serde_json::to_vec(&sources)?.len() > workspace::FILE_CONTEXT_BYTES;
-        if oversized && !split && files.len() > 1 && j.improvement.is_none() {
-            a.fit_context(&j.files, &sources)?;
-            j.appointment("Разделил назначение по размеру контекста.");
-            return Ok(());
-        }
-        if oversized && split && files.len() > 1 && j.improvement.is_none() {
-            // A previously valid group can grow beyond the per-worker limit
-            // after review. No calls have been launched for this wave yet.
-            a.failed = vec![i];
-            a.running.clear();
+        if oversized && files.len() > 1 && j.improvement.is_none() {
+            // Let the lead narrow the context without creating file-based jobs.
+            if split {
+                a.failed = vec![i];
+                a.running.clear();
+            }
             j.recovery = Some(recovery_plan::RecoveryPlan::for_job(j, vec![])?);
             let reason = format!(
-                "Разделите файлы части {} по исполнителям с учётом лимита контекста. {}",
-                i + 1,
+                "Уточните набор файлов для одного разработчика в пределах лимита контекста. {}",
                 j.feedback
             );
             j.rework("system", &reason);
@@ -610,7 +586,7 @@ fn develop(
         } else if a.context_limited {
             "The file selection is now fixed. Implement using only the supplied files. Do not request more files or reconstruct protected content."
         } else {
-            "Implement the task now. If needed first request different files with {\"files\":[\"...\"]}."
+            "Implement the task now. If needed request additional files with {\"files\":[\"...\"]}. Previously selected files stay in the same assignment."
         };
         requests.push((i,
                 format!(
@@ -682,9 +658,9 @@ fn develop(
                         );
                         let paths = unique_paths(&v["files"])?;
                         let available = w.requested_files(&paths)?;
+                        let mut combined = j.files.clone();
+                        combined.extend(available.iter().filter(|p| !j.files.contains(p)).cloned());
                         if available.len() != paths.len() {
-                            let mut combined = j.files.clone();
-                            combined.extend(available.into_iter().filter(|p| !j.files.contains(p)));
                             if combined.len() <= 24 && w.read(&combined).is_ok() {
                                 j.files = combined;
                             }
@@ -696,29 +672,13 @@ fn develop(
                             return Ok(());
                         }
                         ensure!(paths != j.files, "Повторный запрос тех же файлов");
+                        ensure!(combined.len() <= 24, "Слишком много запрошенных файлов");
+                        j.files = combined;
                         j.adaptation.switches += 1;
                         if j.adaptation.switches >= 3 {
-                            let mut combined = j.files.clone();
-                            for path in paths {
-                                if !combined.contains(&path) {
-                                    combined.push(path);
-                                }
-                            }
-                            ensure!(combined.len() <= 24, "Слишком много запрошенных файлов");
-                            let sources = w.recovery_snapshot(&combined)?;
-                            let grouped = j.adaptation.fit_context(&combined, &sources)?;
-                            j.files = combined;
                             j.adaptation.context_limited = true;
-                            if grouped {
-                                j.appointment("Общий контекст не помещается. Разделил по размеру.");
-                            } else {
-                                j.log(
-                                    "lead",
-                                    "Объединил файлы у одного разработчика после переключений.",
-                                );
-                            }
+                            j.log("lead", "Зафиксировал общий набор файлов для разработчика.");
                         } else {
-                            j.files = paths;
                             j.log(&role, "Уточнил набор файлов.");
                         }
                         return Ok(());
@@ -981,7 +941,7 @@ pub(super) fn step(
             let (response, op) = meter.measure("lead", "model", || {
                 ask_role(
                     "lead",
-                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. If task.fix_check is present, copy its criteria verbatim in order and omit reproduce. If these criteria do not cover the owner request, ask a question instead. Otherwise decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Default to a single developer for a complete change including its callers and tests. Neither file count nor past stalls are reasons to split. Each extra assignment starts another CLI. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for two independent contiguous groups. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. For tightly coupled changes use "split":false. Omitting both keeps a single developer. If essential information is absent return {"question":"..."}."#,
+                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. If task.fix_check is present, copy its criteria verbatim in order and omit reproduce. If these criteria do not cover the owner request, ask a question instead. Otherwise decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Default to a single developer for a complete change including its callers and tests. Neither file count nor past stalls are reasons to split. Each extra assignment starts another CLI. Developers work concurrently, each seeing only their assigned files. Only for independent outcomes that can each be verified separately, explicitly group the files by outcome in "parts":[["a"],["b"]] with 2 to 4 non-empty groups covering the selection exactly. Keep each change together with its tests and documentation, including during rework. Never partition by path, size or position. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. Omit parts for a single developer. If essential information is absent return {"question":"..."}."#,
                     json!({"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":allowed,"previous_error":j.feedback}),
                     project.directory.as_ref(),
                 )
@@ -994,28 +954,21 @@ pub(super) fn step(
                 return Ok(());
             }
             let paths = unique_paths(&v["files"])?;
-            let sources = w.recovery_snapshot(&paths)?;
+            w.recovery_snapshot(&paths)?;
             let criteria = strings(&v["criteria"])?;
             if let Some(suite) = suite {
                 ensure!(criteria == suite.criteria(), "План должен сохранить согласованные критерии исправления и их порядок");
             }
             j.adaptation.reset();
             j.workers.clear();
-            let reason = if !v["parts"].is_null() {
+            if !v["parts"].is_null() {
                 j.adaptation
                     .assign(&paths, serde_json::from_value(v["parts"].clone())?)?;
-                Some("план руководителя")
-            } else if j.adaptation.fit_context(&paths, &sources)? {
-                Some("лимит контекста")
-            } else if v["split"] == true && j.adaptation.plan(&paths, true) {
-                Some("решение руководителя")
-            } else {
-                None
-            };
+            }
             j.adaptation.configure(&v, j.strong.is_some())?;
-            if let Some(reason) = reason {
+            if !j.adaptation.parts.is_empty() {
                 j.appointment(&format!(
-                    "Назначил разработчиков по частям ({reason}). Количество частей — {}.",
+                    "Назначил разработчиков по частям (план руководителя). Количество частей — {}.",
                     j.adaptation.parts.len()
                 ));
             }
@@ -2211,13 +2164,18 @@ fn main() {
     }
 
     #[test]
-    fn setback_plans_only_when_can_hire() {
+    fn rework_preserves_one_assignment_and_model_until_recovery() {
         let mut job = sample_job();
-        assert!(!job.setback());
-        assert!(job.adaptation.parts.is_empty());
-        assert!(job.setback());
-        assert!(!job.adaptation.parts.is_empty());
-        assert!(!job.setback());
+        job.files = vec!["src/module.rs".into(), "tests/module.rs".into()];
+        job.adaptation.strong_parts = vec![1];
+        for attempt in 1..=3 {
+            job.rework("system", "timeout");
+            assert!(job.adaptation.parts.is_empty());
+            assert_eq!(job.adaptation.role(0), "developer");
+            assert_eq!(job.adaptation.strong_parts, [1]);
+            assert_eq!(job.needs_recovery(), attempt == 3);
+            assert!(job.history.iter().all(|e| e.get("parts").is_none()));
+        }
     }
 
     #[test]

@@ -104,6 +104,36 @@ export function correction(frames:Frame[]){
   }
 }
 
+// Older retries encoded a single assignment as developer#2.
+export function assignmentView(j:Job):Job{
+  const frames=j.timeline??[];
+  const multiple=(workers?:Workers)=>(workers?.recovery?.filter(w=>w.key.startsWith('developer')).length??0)>1;
+  if(!frames.some(f=>f.parts===1)||frames.some(f=>f.parts>1||multiple(f.workers))||
+    (j.adaptation?.parts.length??0)>1||multiple(j.workers))return j;
+  // Keep old call IDs in storage. The diagram, log and counters must agree on
+  // a single display identity, including when seeking through the recording.
+  const key=(id:string)=>id.replace(/^developer#\d+$/,'developer');
+  const operation=<T extends Operation>(op:T)=>({...op,role:key(op.role)});
+  const workers=(rows:Workers={}):Workers=>!rows.recovery?rows:{...rows,recovery:rows.recovery.map(w=>({
+    ...w,key:key(w.key),title:key(w.key)==='developer'?'Разработчик':w.title,waiting_for:w.waiting_for?.map(key)
+  }))};
+  return {...j,workers:j.workers&&workers(j.workers),
+    usage:j.usage&&{...j.usage,ops:j.usage.ops.map(operation)},
+    timeline:frames.map(f=>({...f,workers:workers(f.workers),rework_to:f.rework_to?.map(key),
+      operations:f.operations?.map(operation)})),
+    history:j.history.map(e=>{
+      let text=e.text;
+      if(e.role==='system')text=text.replace(/developer#\d+ — /g,'Разработчик — ');
+      if(e.role==='lead')text=text.replace(/^Разработчик \d+ · /,'Разработчик · ');
+      return {...e,text,role:key(e.role)};
+    })
+  };
+}
+
+function recipientsFor(f:Frame){
+  return f.rework_to?.map(key=>f.parts===1&&key==='developer#2'?'developer':key);
+}
+
 // Older recordings only identify the recipient when the first wave starts.
 // Stay within the displayed history, and keep that wave as workers finish.
 export function reworkRoute(frames:Frame[]){
@@ -113,10 +143,10 @@ export function reworkRoute(frames:Frame[]){
     const f=frames[i];
     const team=f.workers?.recovery?.filter(w=>w.status==='running').map(w=>w.key);
     const targets=team?.length?team:(f.running??[]).filter(n=>n>=0&&n<f.parts)
-      .map(n=>'developer#'+(f.parts===1?2:n+1));
+      .map(n=>f.parts===1?'developer':'developer#'+(n+1));
     if(targets.length)return {event,targets,seq:event.rework_to?.length?event.seq:f.seq};
   }
-  return {event,targets:event.rework_to??[],seq:event.seq};
+  return {event,targets:recipientsFor(event)??[],seq:event.seq};
 }
 
 export function movementTitle(rows:Card[][],j?:Job){
@@ -152,7 +182,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
   const a=j?.adaptation, parts=a?.parts??[];
   const frame=j?.timeline?.at(-1);
   const returning=movement(frame)==='rework'&&j?.state==='running';
-  const recipients=returning?frame?.rework_to:undefined;
+  const recipients=returning&&frame?recipientsFor(frame):undefined;
   const active=!j?-1:['merged','ready'].includes(j.state)?6:column(j.stage);
   function card(i:number,key:string,title:string,files:string[]=[],worker?:string):Card {
     let status=j?'Ожидает':'По плану',state='';
@@ -181,14 +211,19 @@ export function graph(roles:string[],j?:Job):Card[][] {
     plan.push(card(0,baselineKey,'Входная проверка',[],status));
   }
   const developers=parts.length?parts.map((files,i)=>{
-    const n=parts.length===1?2:i+1;
+    const n=i+1;
     const passed=a?.completed?.includes(i)||(!a?.completed?.length&&i<(a?.current??0));
     const status=passed?'passed':a?.failed?.includes(i)?'failed':a?.running?.includes(i)?'running':'waiting';
-    return card(1,'developer#'+n,'Разработчик '+n,files,status);
+    return parts.length===1?card(1,'developer','Разработчик',files,status):
+      card(1,'developer#'+n,'Разработчик '+n,files,status);
   }):[card(1,'developer','Разработчик',j?.files,returning?'waiting':undefined)];
   // Recovery takes place during development. Do not mark the later test
   // or approval stages complete when a temporary specialist participates.
   const recovery=j?.stage==='develop'?j.workers?.recovery:undefined;
+  const solo=parts.length<=1;
+  const writers=recovery?.filter(w=>w.key.split('#')[0]==='developer')??[];
+  // A recovery assignment supersedes the solo card, including a failed legacy retry.
+  if(solo&&recovery?.length)developers.length=0;
   const last=j?.history.at(-1);
   const nextRound=last?.kind==='retry'?last.round:undefined;
   const waitingFor=(ids:number[])=>'Ждёт '+(ids.length===1?'разработчика ':'разработчиков ')+ids.map(n=>'№'+n).join(', ');
@@ -207,14 +242,18 @@ export function graph(roles:string[],j?:Job):Card[][] {
     });
   }
   for(const w of recovery??[]){
-    const item=card(1,w.key,w.title,w.files,w.status);
+    const soleWriter=solo&&writers.length===1&&w===writers[0];
+    const item=card(1,w.key,soleWriter?'Разработчик':w.title,w.files,w.status);
     if((w.status==='waiting'&&!item.state)||w.status==='blocked'){
-      const pending=(w.waiting_for??[]).filter(key=>!recovery?.some(r=>r.key===key&&['passed','unchanged'].includes(r.status)))
-        .map(key=>Number(key.split('#')[1]));
+      const pending=(w.waiting_for??[]).filter(key=>!recovery?.some(r=>r.key===key&&['passed','unchanged'].includes(r.status)));
+      const single=pending.length===1&&(pending[0]==='developer'||solo&&writers.length===1);
+      const ids=pending.map(key=>Number(key.split('#')[1]));
       if(w.status==='blocked'){
         item.state='hold';
-        item.status=pending.length?'Нет результата от '+pending.map(n=>'№'+n).join(', '):'Зависимость не готова';
-      }else item.waitReason=pending.length?waitingFor(pending):'В очереди на запуск';
+        const waiting=single?'разработчика':ids.map(n=>'№'+n).join(', ');
+        item.status=pending.length?'Нет результата от '+waiting:'Зависимость не готова';
+      }else if(single)item.waitReason='Ждёт разработчика';
+      else item.waitReason=ids.length?waitingFor(ids):'В очереди на запуск';
     }
     if(w.status==='failed'){
       const message=j?.history.filter(e=>e.role===w.key).at(-1)?.text;
@@ -229,12 +268,11 @@ export function graph(roles:string[],j?:Job):Card[][] {
       if(nextRound&&j?.state==='running')Object.assign(plan[0],{state:'hold',status:'До раунда '+nextRound});
       continue;
     }
-    item.invited=true;
+    item.invited=!soleWriter;
     const at=developers.findIndex(c=>c.key===w.key);
     if(at<0)developers.push(item);
     else developers[at]=item;
   }
-  if(recovery?.length&&!parts.length)developers.shift();
   if(!developers.length)developers.push({...card(1,'developer','Разработчик',j?.files,'waiting'),
     waitReason:j?.state==='running'?'Ждёт решения руководителя':undefined});
   if(movement(j?.timeline?.at(-1))==='retry'&&active===1){

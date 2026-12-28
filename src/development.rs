@@ -794,8 +794,8 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
             if stage == Stage::Plan || (stage == Stage::Develop && j.feedback.is_empty()) {
                 j.feedback = e.to_string();
             }
-            if stage == Stage::Develop && j.setback() {
-                j.retries = 0;
+            if stage == Stage::Develop {
+                j.setback();
             }
         }
         result

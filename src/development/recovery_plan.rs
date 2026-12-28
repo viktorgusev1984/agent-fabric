@@ -8,7 +8,7 @@ mod rounds;
 pub(super) use rounds::restore_exhausted;
 
 const MAX_ATTEMPTS: usize = 3;
-const LEAD: &str = r#"Пересмотри стратегию после затруднения. Каждое назначение запускает отдельный CLI. При сбое повтори только упавшие назначения, сохрани все пригодные предложения. Для связанных файлов, включая тесты, оставь одного исполнителя. Не дроби задание из-за числа файлов, повторных ошибок или смены раунда. Разделяй работу только для независимых изменений или при нехватке контекста. Не дублируй предстоящую приёмку. Временная проверка нужна только для конкретного риска до сборки. Объединяй близкие вопросы в одном назначении. Учитывай уже занятые номера и заменяй неудачное назначение в том же слоте. Проверяющие дождутся правок своих файлов. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений вместе с сохранёнными. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
+const LEAD: &str = r#"Пересмотри стратегию после затруднения. Каждое назначение запускает отдельный CLI. При сбое повтори только упавшие назначения, сохрани все пригодные предложения. Для связанных файлов, включая тесты, оставь одного исполнителя. Не дроби задание из-за числа файлов, повторных ошибок или смены раунда. Сохраняй исходное распределение работы. При нехватке контекста уточни минимальный набор файлов исполнителя. Не дублируй предстоящую приёмку. Временная проверка нужна только для конкретного риска до сборки. Объединяй близкие вопросы в одном назначении. Учитывай уже занятые номера и заменяй неудачное назначение в том же слоте. Проверяющие дождутся правок своих файлов. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений вместе с сохранёнными. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
 
 #[derive(Deserialize)]
 #[serde(tag = "strategy", rename_all = "snake_case", deny_unknown_fields)]
@@ -63,6 +63,8 @@ pub(super) struct RecoveryPlan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     requested: Vec<String>,
     // Rebuilt from the live scheduler and project policy on each attempt.
+    #[serde(skip)]
+    solo: bool,
     #[serde(skip)]
     handoff: Option<V>,
     #[serde(skip)]
@@ -257,11 +259,23 @@ impl RecoveryPlan {
         })
     }
 
+    fn check_writers(&self, workers: &[Worker]) -> Result<()> {
+        if self.solo {
+            let mut writers = workers.iter().filter(|w| w.assignment.role == Role::Developer);
+            ensure!(
+                writers.nth(1).is_none(),
+                "Сохраните единое назначение одного разработчика для связной задачи"
+            );
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, decision: Decision, feedback: &str) -> Result<(Allocation, String)> {
         match decision {
             Decision::Assign { assignments } => {
                 let (mut next, mut allocation) =
                     Worker::assign(&self.temporary, assignments, &self.files)?;
+                self.check_writers(&next)?;
                 self.dependencies
                     .reuse_independent(&self.temporary, &mut next, &mut allocation);
                 self.dependencies
@@ -284,6 +298,7 @@ impl RecoveryPlan {
                 Ok((allocation, feedback.into()))
             }
             Decision::Rework { files, reason } => {
+                self.check_writers(&self.temporary)?;
                 ensure!(
                     valid_text(&reason) && valid_scope(&files, &self.files),
                     "Недопустимая доработка"
@@ -338,6 +353,11 @@ impl RecoveryPlan {
             }).collect::<Vec<_>>(),
             "has_patch":!self.saved_edits.is_empty() || self.temporary.iter().any(|w| Self::proposal_effect(w,snapshot).is_some())
         });
+        if self.solo {
+            request["developer_guidance"] = json!(
+                "У задачи один разработчик. Сохрани его слот и общий набор файлов, включая тесты. Если контекст превышен, выбери нужные файлы в пределах лимита для того же исполнителя. Не создавай дополнительные назначения разработчиков."
+            );
+        }
         if self.temporary.len() == temporary_workers::LIMIT {
             request["capacity_guidance"] = json!(
                 "Свободных мест нет. Используй только существующие пары role и slot из temporary. Для повторной проверки замени отказавшего специалиста в его слоте. Не запускай повторно успешные проверки без изменения их файлов."
@@ -543,6 +563,19 @@ mod tests {
     fn assignment(role: &str, slot: u8, file: &str) -> V {
         json!({"role":role,"slot":slot,"files":[file],
             "instructions":format!("Проверь {file}"),"reason":"Нужна помощь"})
+    }
+
+    #[test]
+    fn solo_recovery_rejects_disjoint_writers_before_dispatch() {
+        let (mut plan, team, files) = fixture();
+        plan.solo = true;
+        let split = assign(vec![
+            assignment("developer", 1, "a.rs"),
+            assignment("developer", 2, "b.rs"),
+        ]);
+        let error = run(&mut plan, &team, &files, vec![split]).unwrap_err();
+        assert!(error.to_string().contains("единое назначение"));
+        assert!(plan.temporary.is_empty());
     }
 
     fn assign(items: Vec<V>) -> V {
@@ -1861,9 +1894,12 @@ pub(super) fn recover(
     plan.current_size = Some(w.patch_size(&j.base, &plan.files)?);
     plan.round = plan.round.max(1);
     let feedback = rounds::feedback(&j.feedback);
+    let solo = j.adaptation.parts.len() <= 1;
+    plan.solo = solo;
     plan.dependencies = parallel::Dependencies::from_parts(&j.adaptation);
     j.iteration += 1;
     let lead_model = j.lead_model(t).clone();
+    let developer_model = j.developer_model(t, 0).clone();
     let project = w.lead_project(&lead_model)?;
     if part.is_none() && j.files.len() < 24 {
         plan.available_bytes = project
@@ -1893,11 +1929,14 @@ pub(super) fn recover(
             let assignment = &data["assignment"];
             let role = assignment["role"].as_str().unwrap_or("lead");
             let key = match assignment["slot"].as_u64() {
+                Some(_) if solo && role == "developer" => role.to_owned(),
                 Some(slot) => format!("{role}#{slot}"),
                 None => role.to_owned(),
             };
             let model = if matches!(role, "lead" | "critic") {
                 &lead_model
+            } else if solo && role == "developer" {
+                &developer_model
             } else {
                 &t.model
             };
@@ -1934,7 +1973,13 @@ pub(super) fn recover(
         }
         let owners = counts
             .iter()
-            .map(|(slot, n)| format!("разработчик №{slot} — {n}"))
+            .map(|(slot, n)| {
+                if solo {
+                    format!("разработчик — {n}")
+                } else {
+                    format!("разработчик №{slot} — {n}")
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         j.log("lead", &format!("Конфликт назначений разрешён автоматически. Распределение общих файлов по исполнителям — {owners}."));

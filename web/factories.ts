@@ -1,7 +1,7 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
 import {reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
-import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary} from './timeline.js';
+import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
 type Team={lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
@@ -31,7 +31,7 @@ function staffing(t:Team,j?:Job){
   const parts=a?.parts??[];
   const history=j?.history??[];
   const events=history.filter(e=>e.parts||e.role==='lead'&&/Назначил разработчиков|подключил помощь|Разделил работу/.test(e.text));
-  const hired=parts.length===1?1:Math.max(0,parts.length-1);
+  const hired=Math.max(0,parts.length-1);
   const source=el('sourceJob') as HTMLAnchorElement;
   source.hidden=!j?.improvement;
   if(j?.improvement){
@@ -39,13 +39,13 @@ function staffing(t:Team,j?:Job){
     source.textContent='← Исходная задача';
   }
   el('taskName').textContent=j?.improvement?'В фоне · '+(j.messages[0]??'Оценка улучшения'):history.find(e=>e.role==='owner')?.text??'Состав фабрики';
-  el('progress').textContent=parts.length?'Готово частей '+a!.current+' из '+parts.length+' · Приглашено '+hired:'';
+  el('progress').textContent=parts.length>1?'Готово частей '+a!.current+' из '+parts.length+' · Приглашено '+hired:'';
   const back=returnRoute?.event;
   el('loop').classList.toggle('used',!!back);
   el('loop').textContent=!back?'На доработку':back.seq===j?.rev?'↶ На доработку':'↶ Идёт доработка';
   el('appointments').hidden=!events.length;
   el('hires').replaceChildren(...events.map(e=>node('p',new Date(e.time).toLocaleString('ru')+' · '+e.text+
-    (e.parts??[]).map((files,i)=>'\nРазработчик '+(e.parts!.length===1?2:i+1)+' — '+files.join(', ')).join(''))));
+    (e.parts??[]).map((files,i)=>'\nРазработчик'+(e.parts!.length===1?'':' '+(i+1))+' — '+files.join(', ')).join(''))));
   const e=t.experience;
   const box=el('experience');
   const badge=node('strong','Опыт команды · '+(e?.learned.length??0)+' файлов');
@@ -159,7 +159,7 @@ function connect(frame?:Frame){
   // Draw a dependency only when both endpoints exist in this frame.
   // Bypass intermediate columns in the empty margin above/below the nodes.
   const joins=new Map<string,[number,number]>();
-  const junction=((vertical?rows[0].at(-1)!:entry).end+rows[1][0].start)/2,dest=entry.mid;
+  const junction=((vertical?rows[0].at(-1)!:entry).end+rows[1][0].start)/2;
   // Stacked phone cards use side ports. Route between groups in the gap,
   // never through other specialists in the same column.
   const stacked=(lane:number)=>vertical&&lane>0&&lane<acceptance&&
@@ -228,9 +228,22 @@ function connect(frame?:Frame){
   const edge=vertical?svg.clientWidth-13:svg.clientHeight-36;
   const u=(source.start+source.end)/2;
   const loop=el('loop');
-  const start='M'+point(u,source.outer)+' L'+point(u,edge);
-  const tint=returnRoute?'#d96a16':'#acbfdc';
+  const tint=returnRoute?'#d96a16':'#91a7ca';
+  function returnBend(turn:number,end:number){
+    const r=Math.min(12,(u-turn)/2,(edge-end)/2,(edge-source.outer)/2);
+    return 'M'+point(u,source.outer)+' L'+point(u,edge-r)+
+      ' Q'+point(u,edge)+' '+point(u-r,edge)+' L'+point(turn+r,edge)+
+      ' Q'+point(turn,edge)+' '+point(turn,edge-r)+' L'+point(turn,end);
+  }
+  function returnArrow(x:number,y:number,side:boolean,weight:number){
+    const wing=(s:number)=>side?point(x+s,y+6):point(x+6,y+s);
+    line('M'+wing(-4)+' L'+point(x,y)+' L'+wing(4),tint,weight);
+  }
   let nearest=0;
+  // A single developer has a free bottom port (right port on phones).
+  // Use it for both the possible route and a confirmed return.
+  const solo=nodes.get('developer');
+  const direct=solo&&rows[solo.lane].length===1&&links.some(l=>l.from==='plan'&&l.to==='developer');
   for(const key of returnRoute?.targets??[]){
     // The lead is the first card, even when a baseline check follows it.
     const target=key==='lead'?{pos:rows[0][0],lane:0}:nodes.get(key);
@@ -238,22 +251,36 @@ function connect(frame?:Frame){
     const {pos,lane}=target;
     // Approach from the gap after the card, clear of its outgoing port.
     // Stacked phone cards have no such gap. Use their right edge instead.
-    const side=stacked(lane);
-    const turn=side?pos.centerY-12:pos.end+15;
-    const x=side?turn:pos.end+3,y=side?pos.right+3:pos.mid+20;
-    const d=start+' L'+point(turn,edge)+' L'+point(turn,y)+(side?'':' L'+point(x,y));
+    const single=direct&&key==='developer';
+    const side=single||stacked(lane);
+    const turn=single?(pos.start+pos.end)/2:side?pos.centerY-12:pos.end+15;
+    const x=side?turn:pos.end+3,y=side?pos.outer+3:pos.mid+20;
+    const d=returnBend(turn,y)+(side?'':' L'+point(x,y));
     const path=line(d,tint,2.3);
     path.setAttribute('stroke-dasharray','5 7');
     path.dataset.from='acceptance';path.dataset.to=key;
-    const wing=(s:number)=>side?point(x+s,y+6):point(x+6,y+s);
-    line('M'+wing(-4)+' L'+point(x,y)+' L'+wing(4),tint,2.3);
+    returnArrow(x,y,side,2.3);
     nearest=Math.max(nearest,turn);
     if(route?.kind==='rework')travel(d,tint);
   }
-  // The neutral diagram shows a possible return, without claiming a recipient.
-  if(!returnRoute&&links.some(l=>l.from==='plan')&&!(vertical&&recovering&&rows[0].length>1)){
-    nearest=junction;
-    line(start+' L'+point(junction,edge)+' L'+point(junction,dest+7),tint,1.6).setAttribute('stroke-dasharray','5 7');
+  // Never aim a hypothetical return at an arbitrary member of a team.
+  const outgoing=svg.querySelector<SVGPathElement>('path[data-from="plan"]');
+  if(!returnRoute&&outgoing){
+    if(direct){
+      nearest=(solo.pos.start+solo.pos.end)/2;
+      const tip=solo.pos.outer+5;
+      line(returnBend(nearest,tip),tint,1.8).setAttribute('stroke-dasharray','5 6');
+      returnArrow(nearest,tip,true,2);
+    }else if(!(vertical&&recovering&&rows[0].length>1)){
+      // Join the actual outgoing line, including curved baseline handoffs.
+      const anchor=outgoing.getPointAtLength((junction-entry.end)/2);
+      nearest=vertical?anchor.y:anchor.x;
+      const end=vertical?anchor.x:anchor.y;
+      line(returnBend(nearest,end),tint,1.8).setAttribute('stroke-dasharray','5 6');
+      const join=dot(tint,3.5);
+      join.setAttribute('cx',String(anchor.x));
+      join.setAttribute('cy',String(anchor.y));
+    }
   }
   loop.hidden=!nearest;
   if(!loop.hidden){
@@ -814,7 +841,7 @@ async function refresh(){
       // Job and usage reads may straddle a concurrent worker checkpoint.
       if(updated.rev===usage?.rev)updated.usage=usage;
       updated.measurements=current.measurements;
-      j=updated;
+      j=assignmentView(updated);
     }
     if(ticket!==epoch)return;
     const overviewChanged=!el('overview').hidden&&JSON.stringify(teams)!==JSON.stringify(data.teams);

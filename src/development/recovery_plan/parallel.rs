@@ -10,7 +10,10 @@ pub(super) enum Event {
 pub(super) type Report<'a> = dyn FnMut(Event) -> Result<()> + 'a;
 pub(super) type Client<'a> = dyn Fn(&V, &str, &V, &mut Report<'_>) -> Result<V> + Sync + 'a;
 
-fn identity(a: &Assignment) -> (String, String) {
+fn identity(a: &Assignment, solo: bool) -> (String, String) {
+    if solo && a.role == Role::Developer {
+        return ("developer".into(), "Разработчик".into());
+    }
     let (role, title) = match a.role {
         Role::Developer => ("developer", "Разработчик"),
         Role::Tester => ("tester", "Тестировщик"),
@@ -202,8 +205,8 @@ impl RecoveryPlan {
         let mut queued = self.dependencies.schedule(&self.temporary, &selected)?;
         report(Event::Scheduled(selected.iter().map(|&i| {
             let a = &self.temporary[i].assignment;
-            let (key,title) = identity(a);
-            let waiting_for: Vec<_> = queued[&i].iter().map(|&p| identity(&self.temporary[p].assignment).0).collect();
+            let (key,title) = identity(a, self.solo);
+            let waiting_for: Vec<_> = queued[&i].iter().map(|&p| identity(&self.temporary[p].assignment, self.solo).0).collect();
             json!({"key":key,"title":title,"files":a.files,"status":"waiting","waiting_for":waiting_for})
         }).collect()))?;
         let mut inputs = BTreeMap::new();
@@ -368,7 +371,7 @@ pub(super) fn report(j: &mut Job, w: &Workspace, db: &Connection, event: Event) 
         }
         Event::Progress(worker) => {
             let a = &worker.assignment;
-            let (key, title) = identity(a);
+            let (key, title) = identity(a, j.adaptation.parts.len() <= 1);
             let (status, message) = match &worker.outcome {
                 Outcome::Pending => ("running", "Получил назначение"),
                 Outcome::Proposed { .. } => ("passed", "Предложены правки"),

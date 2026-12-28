@@ -216,7 +216,12 @@ impl<'a> Workspace<'a> {
         Ok(inventory)
     }
     pub fn read(&self, paths: &[String]) -> Result<BTreeMap<String, String>> {
-        self.read_context(paths, false)
+        let data = self.collect_files(paths, false)?;
+        ensure!(
+            serde_json::to_vec(&data)?.len() <= FILE_CONTEXT_BYTES,
+            "Выберите меньше файлов для изменения"
+        );
+        Ok(data)
     }
     // The local snapshot is never a prompt. Each recovery worker receives
     // only its own bounded assignment, even after parallel edits grow the tree.
@@ -230,20 +235,14 @@ impl<'a> Workspace<'a> {
     }
     // A missing entry must never look like an empty new file to the editor.
     pub(super) fn requested_files(&self, paths: &[String]) -> Result<Vec<String>> {
-        let safe = self.read_context(paths, true)?;
+        // Only names leave this method. The dispatcher checks the encoded
+        // context size and can ask the lead to narrow an oversized selection.
+        let safe = self.collect_files(paths, true)?;
         Ok(paths
             .iter()
             .filter(|p| safe.contains_key(*p))
             .cloned()
             .collect())
-    }
-    fn read_context(&self, paths: &[String], optional: bool) -> Result<BTreeMap<String, String>> {
-        let data = self.collect_files(paths, optional)?;
-        ensure!(
-            serde_json::to_vec(&data)?.len() <= FILE_CONTEXT_BYTES,
-            "Выберите меньше файлов для изменения"
-        );
-        Ok(data)
     }
     fn collect_files(&self, paths: &[String], optional: bool) -> Result<BTreeMap<String, String>> {
         let mut data = BTreeMap::new();
