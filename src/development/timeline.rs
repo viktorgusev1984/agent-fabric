@@ -98,6 +98,8 @@ pub(super) struct Frame {
     state: String,
     pub(super) iteration: usize,
     pub(super) kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rework_to: Vec<String>,
     history_len: usize,
     pr: Option<u64>,
     parts: usize,
@@ -112,6 +114,23 @@ pub(super) struct Frame {
 }
 
 impl Job {
+    // At checkpoint time the review has already retained unaffected parts.
+    // Never block saving a job if its schedule cannot be reconstructed.
+    fn rework_recipients(&self) -> Vec<String> {
+        if self.needs_recovery() {
+            return vec!["lead".into()];
+        }
+        match self.adaptation.schedule() {
+            Ok(Some(schedule)) => schedule
+                .ready()
+                .iter()
+                .map(|n| n.assignee.clone())
+                .collect(),
+            Ok(None) => vec![self.adaptation.role(0)],
+            Err(_) => vec![],
+        }
+    }
+
     pub(super) fn checkpoint(&self) -> Option<Frame> {
         let last = self.timeline.back();
         let a = &self.adaptation;
@@ -157,6 +176,15 @@ impl Job {
             state: self.state.clone(),
             iteration: self.iteration,
             kind: kind.into(),
+            rework_to: if kind == "rework"
+                && matches!(from, Some(Stage::Check | Stage::Test | Stage::Critic))
+                && self.stage == Stage::Develop
+                && self.state == "running"
+            {
+                self.rework_recipients()
+            } else {
+                vec![]
+            },
             history_len: self.history.len(),
             pr: self.pr,
             parts: a.parts.len(),
@@ -186,6 +214,29 @@ mod tests {
     }
 
     #[test]
+    fn rework_uses_the_first_wave_after_retention_or_the_lead() -> Result<()> {
+        let mut j: Job = serde_json::from_value(json!({
+            "id":"a","team":"t","state":"running","stage":"test","tree":"","base":"",
+            "head":"","merged":"","feedback":"","tests":"","rev":8,"iteration":2,"retries":0,
+            "after":0,"messages":[],"requirements":[],"files":[],"history":[],"pr":null
+        }))?;
+        j.timeline.push_back(j.checkpoint().unwrap());
+        j.adaptation.parts = vec![vec!["a".into()], vec!["b".into()], vec!["c".into()]];
+        j.adaptation.depends_on = vec![vec![], vec![], vec![2]];
+        j.rework("tester", "fix");
+        let targets = |j: &Job| j.checkpoint().unwrap().rework_to;
+        assert_eq!(targets(&j), ["developer#1", "developer#2"]);
+        j.adaptation.setbacks = 3;
+        assert_eq!(targets(&j), ["lead"]);
+        j.adaptation.completed = vec![0];
+        j.adaptation.current = 1;
+        assert_eq!(targets(&j), ["developer#2"]);
+        j.state = "paused".into();
+        assert!(targets(&j).is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn legacy_snapshot_unchanged_poll_conflict_and_window() -> Result<()> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(
@@ -210,6 +261,7 @@ mod tests {
         j.save(&db)?;
         assert_eq!(j.timeline[1].kind, "rework");
         assert_eq!(j.timeline[1].from, Some(Stage::Check));
+        assert_eq!(j.timeline[1].rework_to, ["developer"]);
         assert!(!serde_json::to_string(&j.timeline)?.contains("private"));
         while j.timeline.len() < WINDOW {
             j.iteration += 1;

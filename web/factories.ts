@@ -1,6 +1,6 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {correction,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
+import {reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
 import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
@@ -40,7 +40,7 @@ function staffing(t:Team,j?:Job){
   }
   el('taskName').textContent=j?.improvement?'В фоне · '+(j.messages[0]??'Оценка улучшения'):history.find(e=>e.role==='owner')?.text??'Состав фабрики';
   el('progress').textContent=parts.length?'Готово частей '+a!.current+' из '+parts.length+' · Приглашено '+hired:'';
-  const back=correction(j?.timeline??[]);
+  const back=returnRoute?.event;
   el('loop').classList.toggle('used',!!back);
   el('loop').textContent=!back?'На доработку':back.seq===j?.rev?'↶ На доработку':'↶ Идёт доработка';
   el('appointments').hidden=!events.length;
@@ -78,6 +78,7 @@ function cancelMotion(){
   svg.querySelectorAll('.moving,.halo').forEach(n=>n.remove());
 }
 let workLinks:Link[]=[];
+let returnRoute:ReturnType<typeof reworkRoute>;
 let recovering=false;
 function connect(frame?:Frame){
   if(!svg.clientWidth)return;
@@ -226,18 +227,39 @@ function connect(frame?:Frame){
   const source=rows[acceptance][0];
   const edge=vertical?svg.clientWidth-13:svg.clientHeight-36;
   const u=(source.start+source.end)/2;
-  const d='M'+point(u,source.outer)+' L'+point(u,edge)+' L'+point(junction,edge)+' L'+point(junction,dest+7);
   const loop=el('loop');
-  const used=loop.classList.contains('used'),tint=used?'#d96a16':'#acbfdc';
-  loop.hidden=!links.some(l=>l.from==='plan')||vertical&&recovering&&rows[0].length>1;
+  const start='M'+point(u,source.outer)+' L'+point(u,edge);
+  const tint=returnRoute?'#d96a16':'#acbfdc';
+  let nearest=0;
+  for(const key of returnRoute?.targets??[]){
+    // The lead is the first card, even when a baseline check follows it.
+    const target=key==='lead'?{pos:rows[0][0],lane:0}:nodes.get(key);
+    if(!target||target.lane>=acceptance)continue;
+    const {pos,lane}=target;
+    // Approach from the gap after the card, clear of its outgoing port.
+    // Stacked phone cards have no such gap. Use their right edge instead.
+    const side=stacked(lane);
+    const turn=side?pos.centerY-12:pos.end+15;
+    const x=side?turn:pos.end+3,y=side?pos.right+3:pos.mid+20;
+    const d=start+' L'+point(turn,edge)+' L'+point(turn,y)+(side?'':' L'+point(x,y));
+    const path=line(d,tint,2.3);
+    path.setAttribute('stroke-dasharray','5 7');
+    path.dataset.from='acceptance';path.dataset.to=key;
+    const wing=(s:number)=>side?point(x+s,y+6):point(x+6,y+s);
+    line('M'+wing(-4)+' L'+point(x,y)+' L'+wing(4),tint,2.3);
+    nearest=Math.max(nearest,turn);
+    if(route?.kind==='rework')travel(d,tint);
+  }
+  // The neutral diagram shows a possible return, without claiming a recipient.
+  if(!returnRoute&&links.some(l=>l.from==='plan')&&!(vertical&&recovering&&rows[0].length>1)){
+    nearest=junction;
+    line(start+' L'+point(junction,edge)+' L'+point(junction,dest+7),tint,1.6).setAttribute('stroke-dasharray','5 7');
+  }
+  loop.hidden=!nearest;
   if(!loop.hidden){
-    line(d,tint,used?2.3:1.6).setAttribute('stroke-dasharray','5 7');
-    loop.style.left=(vertical?edge:(junction+u)/2)+'px';
-    loop.style.top=(vertical?(junction+u)/2:edge)+'px';
-    if(used){
-      line('M'+point(junction-5,dest+14)+' L'+point(junction,dest+7)+' L'+point(junction+5,dest+14),tint);
-      if(route?.kind==='rework')travel(d,tint);
-    }
+    const center=(nearest+u)/2;
+    loop.style.left=(vertical?edge:center)+'px';
+    loop.style.top=(vertical?center:edge)+'px';
   }
   if(!markers.length)return;
   const startTime=performance.now(),duration=mode==='replay'?1120/Number(select('speed').value):950;
@@ -438,6 +460,7 @@ function paint(animate:boolean|Frame=false){
   if(j&&replay&&source?.usage)j.usage=projection({...j,usage:source.usage},true);
   const roles=j?.role_keys?.length?j.role_keys:Object.keys(t.roles);
   const action=movement(frame);
+  returnRoute=reworkRoute(j?.timeline??[]);
   const rows=handoffRows(roles,j);
   for(const id of ['design','current','replay'])btn(id).setAttribute('aria-pressed',String(id===mode));
   btn('current').disabled=!job;
@@ -520,12 +543,15 @@ function paint(animate:boolean|Frame=false){
   }
   const canvas=el('flow').parentElement!;
   if(frame&&canvas.scrollWidth>canvas.clientWidth&&(!selected||animate)){
-    const focus=action==='rework'?2:frame.stage==='done'?(frame.state==='skipped'?0:5):column(frame.stage);
-    const target=el('flow').querySelector('.tier[data-stage="'+focus+'"] .active')??el('flow').querySelector('.tier[data-stage="'+focus+'"]');
+    const focus=frame.stage==='done'?(frame.state==='skipped'?0:5):column(frame.stage);
+    const recipient=returnRoute?.targets[0];
+    const tier=el('flow').querySelector('.tier[data-stage="'+focus+'"]');
+    const id=(recipient==='lead'?'0/':'1/')+recipient;
+    const target=recipient&&el('flow').querySelector('[data-id="'+CSS.escape(id)+'"]')||tier?.querySelector('.active')||tier;
     if(target)canvas.scrollLeft+=target.getBoundingClientRect().left-canvas.getBoundingClientRect().left-22;
   }
   geometry=[svg.clientWidth,svg.clientHeight].join('/');
-  connect(animate===true?frame:animate||undefined);
+  connect(animate===true?(returnRoute?.seq===frame?.seq?returnRoute?.event:frame):animate||undefined);
 }
 function pause(){
   clearTimeout(timer);timer=0;cancelMotion();
