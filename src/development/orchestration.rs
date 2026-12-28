@@ -132,6 +132,43 @@ impl Adaptation {
         Ok(Some(scheduler))
     }
 
+    // Use primary compiler locations only on complete diagnostics. An unknown
+    // path or an unlocated error cannot justify narrowing the next wave.
+    pub(super) fn retained_after_check(&self, report: &str) -> Option<Vec<usize>> {
+        if self.parts.len() < 2 {
+            return None;
+        }
+        let mut hints = vec![];
+        let mut lines = report.lines().map(str::trim);
+        while let Some(line) = lines.next() {
+            let path = if line.starts_with("error[") {
+                re!(r"^--> (.+):[0-9]+:[0-9]+$")
+                    .captures(lines.next()?)?
+                    .get(1)?
+                    .as_str()
+            } else if let Some(c) = re!(r"^(.+)\([0-9]+,[0-9]+\): error TS[0-9]+:").captures(line) {
+                c.get(1)?.as_str()
+            } else if line.starts_with("error: could not compile ") {
+                continue;
+            } else if line.contains("error:")
+                || line.contains("error TS")
+                || line.starts_with("failures:")
+                || line.contains("FAILED")
+            {
+                return None;
+            } else {
+                continue;
+            };
+            let path = path.strip_prefix("./").unwrap_or(path);
+            let index = self
+                .parts
+                .iter()
+                .position(|files| files.iter().any(|f| f == path))?;
+            hints.push(json!([index + 1]));
+        }
+        self.retained(&hints)
+    }
+
     pub(super) fn retained(&self, hints: &[V]) -> Option<Vec<usize>> {
         let mut scheduler = self.schedule().ok()??;
         if hints.is_empty() {
@@ -201,6 +238,22 @@ mod tests {
         assert_eq!(restored.retained(&[json!([1])]), Some(vec![1]));
         assert_eq!(restored.retained(&[json!([3]), json!([2])]), Some(vec![0]));
         assert_eq!(restored.retained(&[json!([3]), V::Null]), None);
+        assert_eq!(
+            restored.retained_after_check("error[E0001]: example\n  --> ./a:5:4"),
+            Some(vec![1])
+        );
+        assert_eq!(
+            restored.retained_after_check("c(5,4): error TS1000: example"),
+            Some(vec![0, 1])
+        );
+        for ambiguous in [
+            "failure",
+            "error[E0001]: missing location",
+            "c(5,4): error TS123: bad\nerror: other",
+            "other(1,2): error TS123: bad",
+        ] {
+            assert_eq!(restored.retained_after_check(ambiguous), None);
+        }
         restored.reset();
         assert!(restored.strong_parts.is_empty() && restored.depends_on.is_empty());
         Ok(())

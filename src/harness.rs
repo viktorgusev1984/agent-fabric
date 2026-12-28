@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::io::Seek;
 use std::process::{Command, Stdio};
 mod progress;
+use progress::Output;
 
 const BASE: &str = "http://127.0.0.1:11434/v1";
 #[derive(Deserialize, Default)]
@@ -227,8 +228,18 @@ pub fn report_usage(result: &V, calls: u64) {
 }
 
 pub fn request_timed(config: &V, messages: &V, object: bool, timeout: Duration) -> Result<String> {
-    inference(config, messages, object, timeout, false, false, None)
+    inference(
+        config,
+        messages,
+        object,
+        timeout.min(Duration::from_secs(360)),
+        false,
+        Output::Deadline,
+        None,
+    )
 }
+
+const DEVELOPMENT_IDLE: Duration = Duration::from_secs(120);
 
 pub fn development_request(config: &V, messages: &V, project: Option<&Path>) -> Result<String> {
     if config["kind"] == "qwen-code" {
@@ -247,13 +258,31 @@ pub fn development_request(config: &V, messages: &V, project: Option<&Path>) -> 
             config,
             &input,
             true,
-            Duration::from_secs(120),
+            DEVELOPMENT_IDLE,
             enabled("FABRIC_DEVELOPMENT_AUTO_EDIT"),
-            enabled("FABRIC_DEVELOPMENT_STREAM"),
+            if enabled("FABRIC_DEVELOPMENT_STREAM") {
+                Output::Stream(progress::Stream::new(text(&config["model"])?))
+            } else {
+                Output::Buffered(None)
+            },
             project,
         );
     }
-    provider::request(config, messages, true, false)
+    if config["client"].is_string() {
+        return inference(
+            config,
+            messages,
+            true,
+            DEVELOPMENT_IDLE,
+            false,
+            Output::Codex {
+                partial: Vec::new(),
+                last: None,
+            },
+            None,
+        );
+    }
+    provider::http_request(config, messages, true, false, DEVELOPMENT_IDLE)
 }
 
 fn development_profile(config: &V, profiles: &str) -> bool {
@@ -269,10 +298,11 @@ fn inference(
     object: bool,
     timeout: Duration,
     auto_edit: bool,
-    stream: bool,
+    output: Output<'_>,
     project: Option<&Path>,
 ) -> Result<String> {
     let start = std::time::Instant::now();
+    let stream = matches!(output, Output::Stream(_));
     let dir = tempfile::tempdir()?;
     outbound::messages(messages)?;
     let (mut cmd, c) = command(config, dir.path())?;
@@ -361,13 +391,7 @@ fn inference(
         "Запрос LLM слишком велик"
     );
     outbound::final_input(&mut input)?;
-    let raw = execute(
-        cmd,
-        input,
-        start,
-        timeout.min(progress::HARD),
-        stream.then(|| progress::Stream::new(&c.model)),
-    )?;
+    let raw = execute(cmd, input, start, timeout, output)?;
     if stream {
         return Ok(raw);
     }
@@ -436,7 +460,7 @@ pub fn project_run(
     let mut input = tempfile::tempfile()?;
     writeln!(input, "{payload}")?;
     outbound::final_input(&mut input)?;
-    execute(cmd, input, start, limit, None)
+    execute(cmd, input, start, limit, Output::Deadline)
 }
 
 #[derive(Debug)]
@@ -453,10 +477,10 @@ fn execute(
     mut input: fs::File,
     start: std::time::Instant,
     limit: Duration,
-    mut stream: Option<progress::Stream<'_>>,
+    mut mode: Output<'_>,
 ) -> Result<String> {
     input.rewind()?;
-    let (mut output, writer) = if stream.is_some() {
+    let (mut output, writer) = if !matches!(mode, Output::Deadline) {
         // Independent cursors let the reader follow an anonymous file
         // without moving the child's write position.
         let file = tempfile::NamedTempFile::new()?;
@@ -479,21 +503,13 @@ fn execute(
         let status = child.try_wait()?;
         let elapsed = start.elapsed();
         let check = (|| -> Result<()> {
-            if let Some(s) = &mut stream {
-                s.check(elapsed, limit)?;
-                return s.poll(&mut output, elapsed, status.is_some());
+            if !matches!(mode, Output::Stream(_)) {
+                ensure!(
+                    output.metadata()?.len() <= MAX,
+                    "Ответ клиента превысил 2 МиБ"
+                );
             }
-            ensure!(
-                output.metadata()?.len() <= MAX,
-                "Ответ клиента превысил 2 МиБ"
-            );
-            if status.is_none() && elapsed >= limit {
-                bail!(ClientRunFailure(format!(
-                    "Истекло время ответа клиента ({} с)",
-                    limit.as_secs()
-                )))
-            }
-            Ok(())
+            mode.poll(&mut output, elapsed, limit, status.is_some())
         })();
         if let Some(status) = status {
             ensure!(
@@ -514,7 +530,7 @@ fn execute(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    if let Some(s) = stream {
+    if let Output::Stream(s) = mode {
         return s.finish();
     }
     output.rewind()?;

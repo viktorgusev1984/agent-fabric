@@ -835,14 +835,90 @@ test('maintenance evaluates only aggregate signals while the source job continue
   await request('api/factories/resume',{job:ready.id,rev:ready.rev},409);
 });
 
-test('factory delegates after repeated failures and learns independently for the next job',async t=>{
+test('factory keeps a connected assignment together across switches and setbacks',async t=>{
+  const {answers,calls,request,git,until}=await developmentFixture(t);
+  const files=['index.ts','extra.ts'];
+  const pass={verdicts:[true],reason:'ok'};
+  const bad={summary:'missing',edits:[{path:'index.ts',old:'missing',new:'one'}]};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['both'],files},{files:['index.ts']},{files:['extra.ts']},{files:['index.ts']},
+    bad,bad,{summary:'both',edits:[{path:'index.ts',old:'initial',new:'one'},{path:'extra.ts',old:'untouched',new:'two'}]},
+    pass,pass
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'update related files'});
+  const done=await until(j.id,j=>j.state==='merged');
+  const devs=calls.map(c=>JSON.parse(c.messages[1].content)).filter(d=>d.specialist?.startsWith('developer'));
+  assert.equal(devs.length,6);
+  for(const d of devs.slice(-3))assert.deepEqual(Object.keys(d.context.files).sort(),[...files].sort());
+  assert.equal(done.adaptation.parts.length,1);
+  assert.equal(git('show',done.merged+':index.ts'),'one');
+  assert.equal(git('show',done.merged+':extra.ts'),'two');
+  assert.equal(answers.length,0);
+});
+
+test('factory retries only the failed multi-file assignment and preserves two siblings',async t=>{
+  const {answers,calls,request,git,until,policy}=await developmentFixture(t);
+  const files=['index.ts','module.ts','tests.ts','types.ts','extra.ts'];
+  writeFileSync(policy,JSON.stringify({...JSON.parse(readFileSync(policy,'utf8')),paths:files}));
+  const parts=[[files[0]],files.slice(1,4),[files[4]]];
+  const pass={verdicts:[true],reason:'ok'};
+  const edit=(path:string,old:string)=>({summary:path,edits:[{path,old,new:'fixed'}]});
+  const reply=(d:any)=>JSON.stringify(d.specialist==='developer#1'?edit('index.ts','initial'):
+    d.specialist==='developer#3'?edit('extra.ts','untouched'):edit('module.ts','absent'));
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}),
+    JSON.stringify({criteria:['all'],files,parts}),reply,reply,reply,
+    ...[edit('module.ts',''),pass,pass].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'update independent components'});
+  const done=await until(j.id,j=>j.state==='merged');
+  const devs=calls.map(c=>JSON.parse(c.messages[1].content)).filter(d=>d.specialist?.startsWith('developer'));
+  assert.deepEqual(devs.map(d=>d.specialist).sort(),['developer#1','developer#2','developer#2','developer#3']);
+  assert.deepEqual(devs.at(-1).context.assignment.your_files,parts[1]);
+  for(const path of ['index.ts','extra.ts','module.ts'])assert.equal(git('show',done.merged+':'+path),'fixed');
+  assert.equal(answers.length,0);
+});
+
+test('a located check failure retries the owner, then checks the entire patch again',async t=>{
+  const {answers,calls,request,until,git}=await developmentFixture(t,[process.execPath,'-e',`
+    const read=path=>require("node:fs").readFileSync(path,"utf8");
+    if(read("extra.ts")!=="fixed"){
+      console.log("extra.ts(2,3): error TS2322: bad value");
+      process.exit(1);
+    }
+    if(read("index.ts")!=="kept")process.exit(2);
+    console.log("both checked");
+  `]);
+  const files=['index.ts','extra.ts'];
+  const edit=(path:string,old:string,value:string)=>({summary:path,edits:[{path,old,new:value}]});
+  const reply=(d:any)=>JSON.stringify(d.specialist==='developer#1'
+    ?edit('index.ts','initial','kept'):edit('extra.ts','untouched','broken'));
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}),
+    JSON.stringify({criteria:['both'],files,parts:files.map(path=>[path])}),reply,reply,
+    ...[edit('extra.ts','broken','fixed'),pass,pass].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'update both'});
+  const done=await until(job.id,j=>j.state==='merged');
+  const steps=calls.slice(1).map(c=>JSON.parse(c.messages[1].content));
+  assert.deepEqual(steps.slice(1,3).map(d=>d.specialist).sort(),['developer#1','developer#2']);
+  assert.deepEqual(steps.slice(3).map(d=>d.specialist),['developer#2','tester','critic']);
+  assert.match(steps[3].context.feedback,/TS2322/);
+  assert.match(steps[4].context.check_output,/both checked/);
+  assert.equal(git('show',done.merged+':index.ts'),'kept');
+  assert.equal(git('show',done.merged+':extra.ts'),'fixed');
+  assert.equal(answers.length,0);
+});
+
+test('factory limits a handoff to the requested file and keeps unrelated teams isolated',async t=>{
   const {answers,calls,request,mcp,git,until,policy}=await developmentFixture(t);
   const pass={verdicts:[true],reason:'ok'};
   const edit=(path:string,old:string,value:string)=>({summary:path,edits:[{path,old,new:value}]});
-  const plan={criteria:['new value'],files:['index.ts','extra.ts']};
+  const plan={criteria:['new value'],files:['index.ts','extra.ts'],parts:[['index.ts'],['extra.ts']]};
   const teamDef={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}};
   answers.push(...[
-    teamDef,plan,edit('index.ts','missing','first'), edit('index.ts','again','bad'),
+    teamDef,plan,
   ].map(x=>JSON.stringify(x)));
   let release!:()=>void;
   const barrier = new Promise<void>(resolve=>{release=resolve});
@@ -875,7 +951,7 @@ test('factory delegates after repeated failures and learns independently for the
   assert.equal(git('show',done.merged+':extra.ts'),'second');
   assert.deepEqual(done.adaptation.parts,[['index.ts'],['extra.ts']]);
   assert.equal(done.adaptation.current,2);
-  assert.ok(done.adaptation.setbacks>=2);
+  assert.equal(done.adaptation.setbacks,1);
   assert.ok(done.history.some((e:any)=>e.role==='developer#2'));
   assert.equal(answers.length,0);
   answers.push(...[teamDef,{question:'Hold'}].map(x=>JSON.stringify(x)));
@@ -886,21 +962,16 @@ test('factory delegates after repeated failures and learns independently for the
   const other=await request('api/factories/start',{team:another.id,message:'different'});
   await until(other.id,j=>j.state==='paused');
   writeFileSync(policy,original);
-  let teams:any[]=[];
-  for(let i=0;i<80;i++){
-    teams=(await request('api/factories')).teams;
-    if(teams.find(t=>t.id===team.id).experience?.learned?.length>0)break;
-    await delay(150);
-  }
+  const teams=(await request('api/factories')).teams;
   const originTeam=teams.find(t=>t.id===team.id);
   assert.equal(originTeam.jobs.length,1);
-  assert.deepEqual(originTeam.experience.learned.sort(),plan.files.slice().sort());
+  assert.deepEqual(originTeam.experience.learned,[]);
   assert.equal(teams.find(t=>t.id===another.id).experience.learned.length,0);
   answers.push(JSON.stringify(plan),JSON.stringify({ready:true}));
   const next=await request('api/factories/start',{team:team.id,message:'new'});
   const split=await until(next.id,j=>j.stage==='develop');
   assert.equal(split.adaptation.setbacks,0);
-  assert.ok(split.timeline.some((e:any)=>e.kind==='experience'&&e.stage==='develop'));
+  assert.ok(!split.timeline.some((e:any)=>e.kind==='experience'&&e.stage==='develop'));
   assert.equal(split.adaptation.parts.length,2);
   assert.equal(split.adaptation.current,0);
   assert.ok(!JSON.stringify(calls.at(-1)).includes('local-only change'));
@@ -2220,7 +2291,7 @@ test('recovery publishes both patches when a successful developer takes over a f
   const respond=(d:any)=>JSON.stringify(d.assignment.slot===3?invalid:edit('extra.ts','untouched'));
   answers.push(...[
     {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
-    {criteria:['fix both'],files,split:false},invalid,invalid,invalid,invalid,
+    {criteria:['fix both'],files,split:false},invalid,invalid,invalid,
     {strategy:'assign',assignments:[dev(3,files[0]),dev(4,files[1])]},
   ].map(x=>JSON.stringify(x)),respond,respond,...[
     {strategy:'assign',assignments:[dev(4,files[0])]},
@@ -2439,7 +2510,7 @@ test('parallel recovery starts both developers and releases a review before the 
   };
   answers.push(...[
     {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
-    {criteria:['fix both'],files,split:false},invalid,invalid,invalid,invalid,
+    {criteria:['fix both'],files,split:false},invalid,invalid,invalid,
     {strategy:'assign',assignments:[task('tester',1,files[1]),task('developer',1,files[0]),task('developer',2,files[1])]}
   ].map(x=>JSON.stringify(x)),respond,respond,respond,JSON.stringify(pass),JSON.stringify(pass));
   const team=await request('api/factories/create',{message:'build a software team'});
