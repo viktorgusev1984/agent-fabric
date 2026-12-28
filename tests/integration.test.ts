@@ -868,7 +868,8 @@ test('one developer retains the whole patch across review and recovery',async t=
   const bad={summary:'bad',edits:[{path:files[0],old:'missing',new:'fixed'}]};
   answers.push(...[
     {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
-    {criteria:['all'],files,split:true},draft,{verdicts:[false],reason:'revise all'},bad,bad,
+    {criteria:['all'],files,split:true},draft,{verdicts:[false],reason:'revise all'},
+    {instructions:'keep all edits together'},bad,bad,
     {strategy:'assign',assignments:[{role:'developer',slot:2,files,instructions:'revise all',reason:'retry'}]},
     {summary:'finish',edits:files.map(path=>({path,old:'draft',new:'final'}))},pass,pass,
   ].map(x=>JSON.stringify(x)));
@@ -876,6 +877,14 @@ test('one developer retains the whole patch across review and recovery',async t=
   const job=await request('api/factories/start',{team:team.id,message:'update code, tests and docs'});
   const done=await until(job.id,j=>j.state==='merged');
   const data=calls.map(c=>JSON.parse(c.messages[1].content));
+  assert.deepEqual(data.slice(4,6).map(d=>d.specialist),['lead','developer']);
+  assert.match(data[4].context.feedback,/revise all/);
+  for(const path of files)assert.ok(data[4].context.patch.includes(path));
+  assert.match(data[5].context.feedback,/keep all edits together/);
+  const pos=done.timeline.findIndex((f:any)=>f.kind==='rework');
+  assert.deepEqual(done.timeline[pos].rework_to,['lead']);
+  assert.equal(done.timeline[pos+1].workers.revision[0].key,'lead');
+  assert.equal(done.timeline[pos+2].kind,'handoff');
   const recovery=data.find(d=>d.assignment);
   assert.deepEqual(recovery.files,Object.fromEntries(files.map(path=>[path,'draft'])));
   const reviews=data.filter(d=>['tester','critic'].includes(d.specialist));
@@ -887,6 +896,25 @@ test('one developer retains the whole patch across review and recovery',async t=
   assert.ok(done.timeline.every((f:any)=>f.parts===0));
   const workers=done.timeline.flatMap((f:any)=>f.workers.recovery??[]).filter((w:any)=>w.key.startsWith('developer'));
   assert.deepEqual([...new Set(workers.map((w:any)=>w.key))],['developer']);
+  assert.equal(answers.length,0);
+});
+
+test('rework waits for lead instructions through a failed response and a clarification',async t=>{
+  const {answers,calls,request,until}=await developmentFixture(t);
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['value'],files:['index.ts']},
+    {summary:'draft',edits:[{path:'index.ts',old:'initial',new:'draft'}]},
+    {verdicts:[false],reason:'ambiguous value'},
+    {instructions:' '},{question:'Which value?'},
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'update value'});
+  const paused=await until(job.id,j=>j.state==='paused');
+  assert.deepEqual(calls.slice(3).map(c=>JSON.parse(c.messages[1].content).specialist),['tester','lead','lead']);
+  assert.equal(paused.history.at(-1).text,'Which value?');
+  assert.equal(paused.workers.revision[0].status,'waiting');
+  assert.equal(paused.iteration,1);
   assert.equal(answers.length,0);
 });
 
@@ -955,15 +983,17 @@ test('a located check failure retries the owner, then checks the entire patch ag
   const pass={verdicts:[true],reason:'ok'};
   answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}),
     JSON.stringify({criteria:['both'],files,parts:files.map(path=>[path])}),reply,reply,
-    ...[edit('extra.ts','broken','fixed'),pass,pass].map(x=>JSON.stringify(x)));
+    ...[{instructions:'fix TS2322 in extra.ts'},edit('extra.ts','broken','fixed'),pass,pass].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
   const job=await request('api/factories/start',{team:team.id,message:'update both'});
   const done=await until(job.id,j=>j.state==='merged');
   const steps=calls.slice(1).map(c=>JSON.parse(c.messages[1].content));
   assert.deepEqual(steps.slice(1,3).map(d=>d.specialist).sort(),['developer#1','developer#2']);
-  assert.deepEqual(steps.slice(3).map(d=>d.specialist),['developer#2','tester','critic']);
+  assert.deepEqual(steps.slice(3).map(d=>d.specialist),['lead','developer#2','tester','critic']);
   assert.match(steps[3].context.feedback,/TS2322/);
-  assert.match(steps[4].context.check_output,/both checked/);
+  assert.deepEqual(steps[3].context.completed_parts,[1]);
+  assert.match(steps[4].context.feedback,/fix TS2322/);
+  assert.match(steps[5].context.check_output,/both checked/);
   assert.equal(git('show',done.merged+':index.ts'),'kept');
   assert.equal(git('show',done.merged+':extra.ts'),'fixed');
   assert.equal(answers.length,0);
@@ -1048,6 +1078,7 @@ test('an unchanged rejected tree returns to the lead with evidence before anothe
     {summary:'first',edits:[{path:'index.ts',old:'initial',new:'one'}]}:{ready:true});
   answers.push(part,part,...[
     {verdicts:[false],reason:'missing update'},
+    {instructions:'complete the second file'},
     {ready:true},{ready:true},
     {criteria:['both updated'],files,split:false},
     {ready:true,summary:'second',edits:[{path:'extra.ts',old:'untouched',new:'two'}]},
@@ -1056,9 +1087,9 @@ test('an unchanged rejected tree returns to the lead with evidence before anothe
   const team=await request('api/factories/create',{message:'build a software team'});
   const job=await request('api/factories/start',{team:team.id,message:'update both files'});
   const done=await until(job.id,j=>j.state==='merged');
-  assert.ok(JSON.stringify(calls[7]).includes('Без правок extra.ts'));
-  assert.ok(JSON.stringify(calls[7]).includes('missing update'));
+  assert.ok(JSON.stringify(calls[8]).includes('Без правок extra.ts'));
   assert.ok(JSON.stringify(calls[8]).includes('missing update'));
+  assert.ok(JSON.stringify(calls[9]).includes('missing update'));
   assert.deepEqual(done.adaptation.parts,[]);
   assert.equal(git('show',done.merged+':index.ts'),'one');
   assert.equal(git('show',done.merged+':extra.ts'),'two');
@@ -1106,6 +1137,7 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
     {question:'Which value?'},
     {criteria:['new value'],files:['index.ts']},
     patch('initial','first'),{verdicts:[],reason:'incomplete'},pass,{verdicts:[false],reason:'wrong value'},
+    {instructions:'correct the value'},
     patch('does not exist','final'),patch('first','final'),pass,pass,
   ].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
@@ -1131,7 +1163,9 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
   assert.ok(!JSON.stringify(calls[1]).includes('build a software team'));
   assert.deepEqual(calls.slice(4,6).map(call=>JSON.parse(call.messages[1].content).specialist),['tester','tester']);
   assert.ok(JSON.stringify(calls[7]).includes('wrong value'));
-  const retry=JSON.parse(calls[8].messages[1].content).context;
+  assert.deepEqual(rejection.rework_to,['lead']);
+  assert.deepEqual(calls.slice(7,9).map(c=>JSON.parse(c.messages[1].content).specialist),['lead','developer']);
+  const retry=JSON.parse(calls[9].messages[1].content).context;
   assert.match(retry.review_feedback,/wrong value/);
   assert.match(retry.feedback,/ровно один раз/);
   assert.equal(answers.length,0);
@@ -2298,6 +2332,7 @@ test('dependency snapshots and targeted review preserve the independent accepted
     {criteria:['both updated'],files,parts:files.map(f=>[f]),depends_on:[[],[1]]},
     edit('index.ts','initial','first'),edit('extra.ts','untouched','second'),
     {verdicts:[false],reason:'revise second',affected_parts:[2]},
+    {instructions:'update second only'},
     edit('extra.ts','second','final'),pass,pass,
   ].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
@@ -2504,6 +2539,7 @@ test('recovery narrows the context of a group after feedback',async t=>{
     {criteria:['both updated'],files,parts:[['base.ts'],['index.ts','extra.ts']],depends_on:[[],[1]]},
     edit('base.ts','initial','first'),edit('extra.ts','untouched','draft\n'+'// detail\n'.repeat(5500)),
     {verdicts:[false],reason:'revise extra',affected_parts:[2]},
+    {instructions:'fix the draft'},
     {strategy:'assign',assignments:[{role:'developer',slot:1,files:['extra.ts'],instructions:'fix draft',reason:'targeted edit'}]},
     edit('extra.ts','draft','verified'),pass,pass,
   ].map(x=>JSON.stringify(x)));

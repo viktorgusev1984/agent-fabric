@@ -55,6 +55,7 @@ pub(super) struct Adaptation {
     // Only a change of strategy after solo difficulties is evidence for learning.
     pub(super) delegated_after_stall: bool,
     pub(super) rejected_tree: String,
+    pub(super) awaiting_lead: bool,
 }
 impl Adaptation {
     pub(super) fn restart(&mut self) {
@@ -75,6 +76,7 @@ impl Adaptation {
         self.context_limited = false;
         self.delegated_after_stall = false;
         self.rejected_tree.clear();
+        self.awaiting_lead = false;
     }
 
     /// Назначает части по явному плану руководителя.

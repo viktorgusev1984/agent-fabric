@@ -38,7 +38,7 @@ test('retry, reassignment and review return have distinct paths in live view and
   assert.equal(movementTitle(handoffRows(roles,legacy),legacy),'↻ Повтор · Разработчик 2');
   assert.equal(movementTitle(rows,{...atFrame(source,assign),history:[{role:'tester#1'}]}),'Руководитель → Тестировщик 1');
   const check={...legacy,timeline:[{...retry,kind:'rework',from:'check'}],history:[{role:'tester'}]};
-  assert.equal(movementTitle(handoffRows(roles,check),check),'Общие проверки → Разработка');
+  assert.equal(movementTitle(handoffRows(roles,check),check),'Общие проверки → Руководитель');
 });
 
 test('rework points to the lead before the baseline, or only to the assigned developers',()=>{
@@ -63,21 +63,30 @@ test('rework points to the lead before the baseline, or only to the assigned dev
   assert.equal(movementTitle(handoffRows(roles,j),j),'Критик → Разработчик');
 });
 
-test('legacy rework waits for dispatch and keeps the first wave without replaying it',()=>{
+test('developer activity cannot redirect or replay a return to the lead',()=>{
   const back={...frame,seq:3,from:'check',kind:'rework',running:[],completed:[]};
   const start={...back,seq:4,from:'develop',kind:'workers',running:[0,1]};
-  const rest={...start,seq:5,running:[1],completed:[0]};
-  const events=[back,start,rest];
-  assert.deepEqual(reworkRoute(atFrame({...job,timeline:events},back).timeline).targets,[]);
-  assert.deepEqual(reworkRoute(events).targets,['developer#1','developer#2']);
-  assert.equal(liveHandoff(events,3),back);
-  assert.equal(liveHandoff(events,4),undefined);
-  const lead={...start,running:[],workers:{recovery:[{key:'lead',status:'running',title:'Руководитель'}]}};
-  assert.deepEqual(reworkRoute([back,lead]).targets,['lead']);
-  assert.deepEqual(reworkRoute([back,{...start,parts:1,running:[0]}]).targets,['developer']);
-  assert.equal(reworkRoute([back,lead,{...rest,kind:'handoff'}]),undefined);
-  assert.equal(reworkRoute([back,{...start,kind:'retry'}]),undefined);
-  assert.equal(liveHandoff([{...back,rework_to:['lead']},lead],3),undefined);
+  for(const event of [back,{...back,rework_to:['lead']}]){
+    const events=[event,start];
+    assert.deepEqual(reworkRoute(events).targets,['lead']);
+    assert.equal(liveHandoff(events,3),undefined);
+    assert.equal(reworkRoute([...events,{...start,kind:'handoff'}]),undefined);
+    assert.equal(reworkRoute([...events,{...start,kind:'retry'}]),undefined);
+  }
+});
+
+test('the lead receives the rejection before handing it to the developer',()=>{
+  const back={...frame,seq:3,from:'test',kind:'rework',parts:0,running:[],completed:[],rework_to:['lead']};
+  const reviewing={...back,seq:4,from:'develop',kind:'workers',
+    workers:{revision:[{key:'lead',title:'Руководитель',status:'running'}]}};
+  const handoff={...back,seq:5,from:'develop',kind:'handoff',history_len:3};
+  const source={...job,history:[...job.history.slice(0,2),{role:'lead',kind:'handoff'}],timeline:[back,reviewing,handoff]};
+  const rows=graph(roles,atFrame(source,reviewing));
+  assert.deepEqual(rows.flat().filter(c=>c.state==='active').map(c=>c.key),['lead']);
+  assert.equal(rows[1][0].waitReason,'Ждёт решения руководителя');
+  const sent=atFrame(source,handoff);
+  assert.equal(movementTitle(graph(roles,sent),sent),'Руководитель → Разработчик');
+  assert.equal(reworkRoute(sent.timeline),undefined);
 });
 
 test('a solo retry never leaves a phantom developer beside the recovery worker',()=>{
@@ -202,7 +211,7 @@ test('входная проверка сохраняется по журналу
   assert.deepEqual(final[3].map(c=>c.key),['tester#1','tester#2']);
   assert.deepEqual(final[3].map(c=>c.state),['passed','failed']);
   const rework=handoffRows(roles,atFrame(source,returned));
-  assert.deepEqual(rework[0].map(c=>c.state),['passed','passed']);
+  assert.deepEqual(rework[0].map(c=>c.state),['hold','passed']);
   assert.equal(rework[3][1].state,'returned');
   assert.equal(correction([testing]),undefined);
   assert.equal(correction([testing,returned,retry]),returned);
@@ -232,7 +241,7 @@ test('входная проверка видна в текущем состоя�
 test('directed transitions use recorded causes only',()=>{
   assert.equal(transition(frame).kind,'experience');
   const back={...frame,from:'critic',kind:'rework'};
-  assert.deepEqual(transition(back),{from:4,to:1,kind:'rework'});
+  assert.deepEqual(transition(back),{from:4,to:0,kind:'rework'});
   assert.equal(transition({...back,kind:'snapshot'}),undefined);
   assert.equal(transition({...back,kind:'stage'}),undefined);
   assert.equal(transition({...back,state:'paused'}),undefined);
@@ -273,12 +282,12 @@ test('four visual phases keep all workers and the actual rejecting reviewer',()=
   const source={...job,timeline:[prev,reject],history:[...job.history,{role:'audit',kind:'rework'}]};
   const rows=handoffRows(roles,atFrame(source,reject));
   assert.deepEqual(rows[4].map(c=>c.state),['passed','returned']);
-  assert.equal(movementTitle(rows,source),'Аудитор → Разработка');
-  assert.deepEqual(rows[1].map(c=>c.state),['hold','hold']);
+  assert.equal(movementTitle(rows,source),'Аудитор → Руководитель');
+  assert.deepEqual(rows[1].map(c=>c.state),['','']);
   assert.equal(rows[5][0].state,'');
   assert.equal(prev.workers.critic[1].status,'failed');
   const solo=handoffRows(roles,atFrame(source,{...reject,parts:0}));
-  assert.equal(solo[1][0].state,'hold');
+  assert.equal(solo[1][0].waitReason,'Ждёт решения руководителя');
   const retry={...frame,kind:'workers',seq:4};
   assert.ok(handoffRows(roles,atFrame({...source,timeline:[prev,reject,retry]},retry))[4].every(c=>!c.state));
 });

@@ -181,8 +181,8 @@ function connect(frame?:Frame){
     if(out||into||viaLead){
       const gap=(rows[a.lane].at(-1)!.end+rows[a.lane+1][0].start)/2;
       if(out||viaLead){
-        const right=a.pos.right;
-        d='M'+point(a.pos.centerY,right)+' L'+point(a.pos.centerY,right+9)+' L'+point(gap,right+9);
+        const right=a.pos.right,exit=a.pos.centerY+(viaLead?14:0);
+        d='M'+point(exit,right)+' L'+point(exit,right+9)+' L'+point(gap,right+9);
       }else d+=' L'+point(gap,y);
       if(into){
         const left=b.pos.left;
@@ -240,47 +240,25 @@ function connect(frame?:Frame){
     line('M'+wing(-4)+' L'+point(x,y)+' L'+wing(4),tint,weight);
   }
   let nearest=0;
-  // A single developer has a free bottom port (right port on phones).
-  // Use it for both the possible route and a confirmed return.
-  const solo=nodes.get('developer');
-  const direct=solo&&rows[solo.lane].length===1&&links.some(l=>l.from==='plan'&&l.to==='developer');
-  for(const key of returnRoute?.targets??[]){
-    // The lead is the first card, even when a baseline check follows it.
+  // The lead receives review feedback even when a baseline follows the plan.
+  // Explicit recipients from older recordings remain visible in replay.
+  const weight=returnRoute?2.3:1.8;
+  for(const key of returnRoute?.targets??['lead']){
     const target=key==='lead'?{pos:rows[0][0],lane:0}:nodes.get(key);
     if(!target||target.lane>=acceptance)continue;
     const {pos,lane}=target;
-    // Approach from the gap after the card, clear of its outgoing port.
-    // Stacked phone cards have no such gap. Use their right edge instead.
-    const single=direct&&key==='developer';
-    const side=single||stacked(lane);
-    const turn=single?(pos.start+pos.end)/2:side?pos.centerY-12:pos.end+15;
+    // Keep the baseline clear by approaching the lead from the adjacent gap.
+    const direct=key==='lead'&&(vertical||rows[0].length===1);
+    const side=direct||stacked(lane);
+    const turn=direct?(pos.start+pos.end)/2:side?pos.centerY-12:pos.end+15;
     const x=side?turn:pos.end+3,y=side?pos.outer+3:pos.mid+20;
     const d=returnBend(turn,y)+(side?'':' L'+point(x,y));
-    const path=line(d,tint,2.3);
+    const path=line(d,tint,weight);
     path.setAttribute('stroke-dasharray','5 7');
     path.dataset.from='acceptance';path.dataset.to=key;
-    returnArrow(x,y,side,2.3);
+    returnArrow(x,y,side,weight);
     nearest=Math.max(nearest,turn);
     if(route?.kind==='rework')travel(d,tint);
-  }
-  // Never aim a hypothetical return at an arbitrary member of a team.
-  const outgoing=svg.querySelector<SVGPathElement>('path[data-from="plan"]');
-  if(!returnRoute&&outgoing){
-    if(direct){
-      nearest=(solo.pos.start+solo.pos.end)/2;
-      const tip=solo.pos.outer+5;
-      line(returnBend(nearest,tip),tint,1.8).setAttribute('stroke-dasharray','5 6');
-      returnArrow(nearest,tip,true,2);
-    }else if(!(vertical&&recovering&&rows[0].length>1)){
-      // Join the actual outgoing line, including curved baseline handoffs.
-      const anchor=outgoing.getPointAtLength((junction-entry.end)/2);
-      nearest=vertical?anchor.y:anchor.x;
-      const end=vertical?anchor.x:anchor.y;
-      line(returnBend(nearest,end),tint,1.8).setAttribute('stroke-dasharray','5 6');
-      const join=dot(tint,3.5);
-      join.setAttribute('cx',String(anchor.x));
-      join.setAttribute('cy',String(anchor.y));
-    }
   }
   loop.hidden=!nearest;
   if(!loop.hidden){
@@ -346,7 +324,8 @@ function draw(rows:Card[][],j?:Job){
   const {lanes,links,snapshot}=assignmentChains(rows[1],j);
   workLinks=links;
   el('checksTotal').textContent=checksTotal();
-  recovering=j?.stage==='develop'&&!!j.workers?.recovery?.length;
+  recovering=j?.stage==='develop'&&(!!j.workers?.recovery?.length||
+    !!j.workers?.revision?.length||returnRoute?.targets.includes('lead')||j.timeline?.at(-1)?.kind==='handoff');
   const layout=JSON.stringify([snapshot,...lanes.map(l=>l.title)]);
   if(flow.dataset.layout!==layout){
     flow.dataset.layout=layout;
@@ -500,7 +479,7 @@ function paint(animate:boolean|Frame=false){
   el('player').hidden=design||!events.length;
   el('repo').textContent=[j?.target?.repository??t.repository,j?.target?.base??t.base,t.model.model,t.source?t.source.name+' · v'+t.source.revision:''].filter(Boolean).join(' · ');
   const step=movementTitle(rows,j);
-  el('state').textContent=j?label(j):'Состав команды';
+  el('state').textContent=returnRoute?.targets.includes('lead')?'Разбор замечаний':j?label(j):'Состав команды';
   el('jobRef').hidden=!j;
   el('jobRef').textContent=j?'#'+j.id.slice(0,6):'';
   el('iteration').textContent=j?.iteration?'Итерация '+String(j.iteration).padStart(2,'0'):'';
