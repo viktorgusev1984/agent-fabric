@@ -19,6 +19,7 @@ mod maintenance_idle;
 mod orchestration;
 mod projects;
 mod recovery_plan;
+mod regression;
 mod task_graph;
 mod task_rework;
 mod task_scheduler;
@@ -48,6 +49,8 @@ struct Policy {
     protected: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_iterations: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fix_checks: BTreeMap<String, regression::Suite>,
 }
 impl Policy {
     // Older single-project files use exclude for arbitrary content markers,
@@ -70,6 +73,9 @@ fn policy() -> Result<Policy> {
 }
 fn validate_policy(p: &Policy) -> Result<()> {
     p.merge_policy().validate()?;
+    for (id, suite) in &p.fix_checks {
+        suite.validate(id)?;
+    }
     ensure!(
         p.max_iterations.is_none_or(|n| (1..=10000).contains(&n)),
         "Выберите лимит от 1 до 10000 итераций"
@@ -123,6 +129,8 @@ enum Stage {
 struct Job {
     #[serde(default)]
     profile: analytics::Profile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fix_check: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery: Option<recovery_plan::RecoveryPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +201,7 @@ impl Job {
         }
         Ok(Self {
             profile,
+            fix_check: None,
             recovery: None,
             improvement: None,
             patch: None,
@@ -587,6 +596,14 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
             );
             j.profile.category = category.into();
         }
+        if j.profile.category == "fix" {
+            let id = text(&b["fix_check"]).context("Выберите проверку исправления из настроек проекта")?;
+            let suite = p.fix_checks.get(id).context("Проверка отсутствует в проекте")?;
+            suite.verify_runner()?;
+            j.fix_check = Some(id.into());
+        } else {
+            ensure!(b.get("fix_check").is_none(), "Проверка исправления доступна для категории fix");
+        }
         j
     } else {
         let mut j = job(&tx, text(&b["job"])?)?;
@@ -866,9 +883,9 @@ pub fn tools() -> V {
         ),
         (
             "start",
-            "Start a separate job, even when other jobs in this project are open. Explain the selected project merge policy before starting. Publication opens a GitHub PR. Only local or github mode allows automatic merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
+            "Start a separate job, even when other jobs in this project are open. Explain the selected project merge policy before starting. For bug fixes use category fix and a project fix_check ID agreed with the owner. Never substitute an independent check without consent. Publication opens a GitHub PR. Only local or github mode allows automatic merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
-            "project category",
+            "project category fix_check",
         ),
         (
             "status",
@@ -942,6 +959,7 @@ mod tests {
             merge: None,
             protected: vec![],
             max_iterations: None,
+            fix_checks: BTreeMap::new(),
             exclude: vec!["src/private/".into(), "src/local.rs".into()],
         };
         assert!(validate_policy(&p).is_ok());
@@ -1004,6 +1022,7 @@ mod tests {
             merge: None,
             protected: vec![],
             max_iterations: None,
+            fix_checks: BTreeMap::new(),
             exclude: vec![],
         };
         assert!(clone_team(&db, "source", &p).is_err());
@@ -1086,6 +1105,7 @@ mod tests {
             merge: None,
             protected: vec![],
             max_iterations: None,
+            fix_checks: BTreeMap::new(),
             exclude: vec![],
         };
         let legacy_index = "CREATE UNIQUE INDEX IF NOT EXISTS one_active_job

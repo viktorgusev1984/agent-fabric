@@ -2579,3 +2579,104 @@ test('protected baseline drift while CI is pending blocks automatic merge',async
   assert.equal(existsSync(pr+'.writes'),false);
   assert.equal(calls.length,5);
 });
+
+async function regressionFixture(t:TestContext, scenario='paired') {
+  const f=await developmentFixture(t);
+  const local=(name:string)=>join(f.policy,'..',name);
+  const file=local('project/index.ts');
+  writeFileSync(file,'module.exports = items => items.length || "";');
+  f.git('commit','-qam','Hide empty count');
+  const runner=local('check-empty.cjs');
+  const criterion='Пустой каталог показывает ноль';
+  const inputs=createHash('sha256').update('[]').digest('hex');
+  const script=`#!/usr/bin/env node
+const fs=require('node:fs');
+const scenario=${JSON.stringify(scenario)};
+const trace=__filename+'.log';
+if(fs.existsSync('.git')||fs.existsSync('scratch')||fs.readFileSync('extra.ts','utf8')!=='untouched')process.exit(3);
+const value=require(process.cwd()+'/index.ts')([]);
+fs.appendFileSync(trace,JSON.stringify([process.cwd(),value])+'\\n');
+fs.writeFileSync('scratch','local');
+fs.writeFileSync('index.ts','corrupt');
+const round=fs.readFileSync(trace,'utf8').trim().split('\\n').length;
+if(scenario==='build'){console.log('compiler error PRIVATE-DIAGNOSTIC');process.exit(2)}
+if(scenario==='replace')fs.appendFileSync(__filename,'\\n');
+let count=value===0?'0':'missing';
+if(scenario==='green') count='0';
+if(scenario==='other') count='unrelated';
+if(scenario==='flaky'&&round===4) count='missing';
+console.log(JSON.stringify({inputs:'${inputs}', observations:{count}}));
+process.exitCode=count==='0'?0:1;
+`;
+  writeFileSync(runner,script,{mode:0o755});
+  const method=scenario==='independent'?'independent':'paired';
+  const cases=[{id:'count',criterion,before:method==='paired'?'missing':undefined,after:'0'}];
+  const check={runner,sha256:createHash('sha256').update(script).digest('hex'),inputs,method,cases};
+  writeFileSync(f.policy,JSON.stringify({...JSON.parse(read(f.policy)),fix_checks:{empty:check}}));
+  const pass={verdicts:[true],reason:'count([]) returns 0'};
+  f.answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:[criterion],files:['index.ts'],reproduce:true},
+    {summary:'show zero',edits:[{path:'index.ts',old:'items.length || ""',new:'items.length'}]},pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  if(scenario==='rebase')f.answers.push(JSON.stringify(pass),JSON.stringify(pass));
+  const team=await f.request('api/factories/create',{message:'build a software team'});
+  const catalog=f.mcp('factory_list',{}).structuredContent;
+  assert.deepEqual(catalog.target.fix_checks,{empty:{method,criteria:[criterion]}});
+  assert.ok(!JSON.stringify(catalog).includes(runner));
+  const args={team:team.id,message:'show 0 for an empty catalog',category:'fix'};
+  assert.ok(f.mcp('factory_start',args).isError);
+  assert.ok(f.mcp('factory_start',{...args,fix_check:'unknown'}).isError);
+  assert.ok(f.mcp('factory_start',{...args,category:'docs',fix_check:'empty'}).isError);
+  const job=await f.request('api/factories/start',{...args,fix_check:'empty'});
+  return {...f,job,runner,check,local};
+}
+
+for(const method of ['paired','independent'])test('R20 empty catalog · '+method,async t=>{
+  const {job,runner,check,until,git,calls}=await regressionFixture(t,method);
+  const done=await until(job.id,j=>j.state==='merged');
+  const runs=read(runner+'.log').trim().split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(runs.map(x=>x[1]),method==='paired'?['',0,'',0]:[0,0]);
+  assert.equal(new Set(runs.map(x=>x[0])).size,runs.length);
+  assert.ok(runs.every(x=>!existsSync(x[0])));
+  assert.equal(git('show','main:index.ts'),'module.exports = items => items.length || "";');
+  assert.equal(git('show',done.merged+':index.ts'),'module.exports = items => items.length;');
+  assert.equal(git('diff','--name-only','main',done.merged),'index.ts');
+  const proof=done.history.find((e:any)=>e.evidence).evidence;
+  assert.deepEqual(proof,{method,check:'empty',base:git('rev-parse','main'),tree:git('rev-parse',done.merged+'^{tree}'),
+    iteration:1,runner_sha256:check.sha256,inputs:check.inputs,cases:JSON.parse(JSON.stringify(check.cases)),repetitions:2});
+  const reviews=done.history.filter((e:any)=>e.review);
+  assert.deepEqual(reviews.map((e:any)=>e.role),['tester','critic']);
+  for(const entry of reviews)assert.deepEqual(entry.review,{tree:proof.tree,base:proof.base,criteria:done.requirements,verdicts:[true]});
+  assert.deepEqual(JSON.parse(calls.at(-1)!.messages[1].content).context.fix_evidence,proof);
+  assert.ok(!JSON.stringify([done,calls]).includes(runner));
+});
+
+for(const [scenario,reason] of [
+  ['green','прошёл на исходной'],['build','ошибкой запуска'],['other','Другая причина'],
+  ['flaky','Нестабильный результат'],['replace','Версия проверяющей программы'],
+])test('R20 pauses before review and publication · '+scenario,async t=>{
+  const {job,until,calls,local,git}=await regressionFixture(t,scenario);
+  const paused=await until(job.id,j=>j.state==='paused');
+  assert.equal(paused.stage,'check');
+  assert.ok(paused.history.at(-1).text.includes(reason),JSON.stringify(paused.history.at(-1)));
+  assert.equal(paused.history.some((e:any)=>e.evidence),false);
+  assert.equal(calls.length,3);
+  assert.ok(!JSON.stringify(paused).includes('PRIVATE-DIAGNOSTIC'));
+  assert.ok(!existsSync(local('pr')));
+  assert.equal(git('branch','--format=%(refname:short)'),'main');
+});
+
+test('R20 repeats both sides after a compatible change of base',async t=>{
+  const {job,runner,git,until,local}=await regressionFixture(t,'rebase');
+  const first=await until(job.id,j=>j.stage==='test');
+  writeFileSync(local('project/notes.txt'),'unrelated');
+  git('add','notes.txt');
+  git('commit','-qm','New base');
+  const done=await until(job.id,j=>j.state==='merged');
+  const proofs=done.history.filter((e:any)=>e.evidence).map((e:any)=>e.evidence);
+  assert.deepEqual(proofs.map((p:any)=>p.base),[first.base,git('rev-parse','main')]);
+  assert.notEqual(proofs[0].tree,proofs[1].tree);
+  assert.equal(proofs[1].tree,git('rev-parse',done.merged+'^{tree}'));
+  assert.equal(read(runner+'.log').trim().split('\n').length,8);
+});

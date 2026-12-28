@@ -110,6 +110,7 @@ pub(super) fn sample_policy() -> Policy {
         merge: None,
         protected: vec![],
         max_iterations: None,
+        fix_checks: BTreeMap::new(),
         exclude: vec![],
     }
 }

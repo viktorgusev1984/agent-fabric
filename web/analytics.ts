@@ -68,6 +68,7 @@ const role = (id: string) =>
       critic: 'Критик',
       reviewer: 'Рецензент',
       'tester#baseline': 'Входная проверка',
+      'check#regression': 'Проверка исправления',
       'check#project': 'Проверка проекта',
       'check#diff': 'Проверка патча',
     }) as Record<string, string>

@@ -890,8 +890,16 @@ pub(super) fn step(
         projects::check_paths(&w.policy.path_rules(), j.files.iter().map(String::as_str))?;
         projects::check_tree(j, w)?;
     }
+    let suite = regression::selected(j, w.policy)?;
+    if let Some(suite) = suite && matches!(j.stage, Test | Critic | Publish | Merge) {
+        regression::verify(j, suite)?;
+    }
     // The factory creation conversation is not a feature request.
     let mut request = json!({"owner_messages":j.messages});
+    if let Some(suite) = suite {
+        suite.check_outbound(w)?;
+        request["fix_check"] = suite.public();
+    }
     if j.stage != Plan {
         request["criteria"] = json!(j.requirements);
     }
@@ -925,7 +933,7 @@ pub(super) fn step(
             let (response, op) = meter.measure("lead", "model", || {
                 ask_role(
                     "lead",
-                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. Decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Prefer one developer for closely related changes. Each extra assignment starts another CLI. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
+                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. If task.fix_check is present, copy its criteria verbatim in order and omit reproduce. If these criteria do not cover the owner request, ask a question instead. Otherwise decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Prefer one developer for closely related changes. Each extra assignment starts another CLI. Developers work concurrently, each seeing only their assigned files. For independent work optionally return "parts":[["a"],["b"]] as 2 to 4 non-empty groups covering the selected files exactly, or "split":true for automatic groups. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. For tightly coupled changes use "split":false. Omit both to delegate based on workload and prior team outcomes. If essential information is absent return {"question":"..."}."#,
                     json!({"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":allowed,"previous_error":j.feedback}),
                     project.directory.as_ref(),
                 )
@@ -940,6 +948,9 @@ pub(super) fn step(
             let paths = unique_paths(&v["files"])?;
             w.read(&paths)?;
             let criteria = strings(&v["criteria"])?;
+            if let Some(suite) = suite {
+                ensure!(criteria == suite.criteria(), "План должен сохранить согласованные критерии исправления и их порядок");
+            }
             j.adaptation.reset();
             j.workers.clear();
             let reason = if !v["parts"].is_null() {
@@ -983,7 +994,9 @@ pub(super) fn step(
                 "lead",
                 &format!("Критерии приёмки\n• {}", j.requirements.join("\n• ")),
             );
-            plan_baseline(j, &v, |job| run_baseline(t, job, w, db, meter))?;
+            if suite.is_none() {
+                plan_baseline(j, &v, |job| run_baseline(t, job, w, db, meter))?;
+            }
             j.stage = Develop;
         }
         Develop
@@ -1070,6 +1083,9 @@ pub(super) fn step(
             } else {
                 j.tests = s;
                 j.log("tester", "Автоматические проверки пройдены.");
+                if let Some(suite) = suite {
+                    return regression::check(t, j, w, suite, db, meter);
+                }
                 j.stage = Test;
             }
         }
@@ -1130,6 +1146,10 @@ pub(super) fn step(
                         key.as_str()
                     };
                     let mut context = json!({"parts":j.adaptation.parts,"patch":diff,"check_exit":0,"check_output":j.tests});
+                    if suite.is_some() {
+                        context["fix_evidence"] = j.history.iter().rev()
+                            .find_map(|e| e.get("evidence")).cloned().unwrap_or_default();
+                    }
                     if let Some(files) = focus {
                         context["focus_files"] = json!(files);
                     }
@@ -1158,6 +1178,9 @@ pub(super) fn step(
                     let review = response.and_then(|v| {
                         if accepted(&v, requirement_count)? {
                             j.log(role, text(&v["reason"])?);
+                            j.history.last_mut().unwrap()["review"] = json!({
+                                "base":j.base,"tree":j.tree,"criteria":j.requirements,"verdicts":v["verdicts"]
+                            });
                             Ok(true)
                         } else {
                             hints.push(v["affected_parts"].clone());
@@ -1498,6 +1521,7 @@ fn main() {
             merge: None,
             protected: vec![],
             max_iterations: None,
+            fix_checks: BTreeMap::new(),
             exclude: vec![],
         };
         let Some(root) = std::env::var_os("FABRIC_CYCLE_TEST_ROOT") else {
