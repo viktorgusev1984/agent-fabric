@@ -10,7 +10,10 @@ import {
   series,
   day,
   selectPeriod,
+  elapsed,
+  closed,
 } from '../dist/metrics.js';
+import { renderTask } from '../dist/analytics.js';
 
 const start = Date.UTC(2026, 0, 1);
 const iso = (ms: number) => new Date(start + ms).toISOString();
@@ -242,4 +245,142 @@ test('projection keeps the frame boundary in history and includes every op live'
 
   assert.equal(j.rev, 1);
   assert.deepEqual(j.usage.ops, before);
+});
+
+test('R45 an active task lasts to the fixed current time in live and to the last event in replay', () => {
+  const now = start + 12000;
+  const running = { ...task, state: 'running', started: iso(0), last: iso(5000) };
+  // Live: both areas measure a running task to one and the same current moment.
+  assert.equal(elapsed(running, now), 12000);
+  // Replay: the same task is measured strictly to its last event, even while it still runs.
+  assert.equal(elapsed(running), 5000);
+  assert.notEqual(elapsed(running, now), elapsed(running));
+});
+
+test('R45 a finished task keeps its duration at completion under a later fixed current time', () => {
+  const now = start + 99999;
+  const done = { ...task, started: iso(1000), last: iso(9000) };
+  assert.equal(closed(done), true);
+  // Live and replay both use the completion boundary, so the later moment never extends it.
+  assert.equal(elapsed(done, closed(done) ? undefined : now), 8000);
+  assert.equal(elapsed(done, closed(done) ? undefined : now), elapsed(done));
+  assert.equal(elapsed(done, now), 98999); // only an explicit end would reach the fixed now
+});
+
+test('R45 missing or invalid boundaries yield no duration in either area', () => {
+  assert.equal(elapsed({ ...task, started: null }), null);
+  assert.equal(elapsed({ ...task, last: null }), null);
+  assert.equal(elapsed({ ...task, started: iso(9000), last: iso(1000) }), null);
+  assert.equal(elapsed(task, start - 1000), null);
+  assert.equal(elapsed({ ...task, started: null }, start + 1000), null);
+});
+
+test('R45 duration is the boundary difference, not the sum of parallel operations', () => {
+  const busy = {
+    ...task,
+    started: iso(0),
+    last: iso(9000),
+    ops: [
+      { ...sample, time: iso(100) },
+      { ...sample, time: iso(200) },
+      { ...sample, time: iso(300) },
+    ],
+  };
+  assert.equal(totals(busy.ops).time, 24000000); // 3 × 8 s of overlapping work
+  assert.equal(elapsed(busy), 9000);
+  assert.equal(elapsed(busy, start + 20000), 20000);
+});
+
+test('R45 renderTask draws one shared duration above the chart and in the summary', () => {
+  const now = start + 12000;
+  const realNow = Date.now;
+  const global = globalThis as { document?: unknown };
+  const realDocument = global.document;
+  const element = () => ({
+    hidden: false,
+    disabled: false,
+    value: 'role',
+    textContent: '',
+    innerHTML: '',
+  });
+  const nodes = new Map(
+    [
+      'liveStats',
+      'taskMetrics',
+      'loop',
+      'liveUnit',
+      'liveTime',
+      'livePlot',
+      'liveTotal',
+      'liveBars',
+      'liveGroup',
+      'taskSummary',
+      'taskBreakdown',
+    ].map((id) => [id, element()]),
+  );
+  Date.now = () => now;
+  global.document = {
+    getElementById: (id: string) => nodes.get(id) ?? element(),
+  };
+  const chart = () => nodes.get('liveTime')!.textContent;
+  const summary = () => nodes.get('taskSummary')!.innerHTML;
+  const job = (state: string, started: string | null, last: string | null, ops: object[] = [sample]) => ({
+    id: 'a',
+    state,
+    rev: 1,
+    iteration: 1,
+    history: [],
+    timeline:
+      last == null
+        ? []
+        : [{ kind: 'frame', time: last, seq: 1, iteration: 1, from: 'lead', stage: 'lead', operations: [] }],
+    usage: { started, last, ops, partial: false, retries: 0, category: 'general', version: null },
+  });
+  const both = (
+    state: string,
+    started: string | null,
+    last: string | null,
+    replay: boolean,
+    expected: string,
+    ops: object[] = [sample],
+  ) => {
+    renderTask(job(state, started, last, ops), 'a', replay);
+    assert.equal(chart(), expected, state + ' liveTime at now=' + (now - start) / 1000 + 's');
+    assert.ok(
+      summary().includes('Длительность</small><b>' + expected + '</b>'),
+      state + ' Длительность in taskSummary: ' + summary(),
+    );
+  };
+  try {
+    // Live: a running task lasts from its start to the fixed current moment (12 s) in both areas.
+    both('running', iso(0), iso(5000), false, '00:12');
+    // Replay: the same running task stops strictly at the selected event (5 s).
+    both('running', iso(0), iso(5000), true, '00:05');
+    // A finished task keeps its completion duration (5 s) under a later fixed now.
+    both('merged', iso(0), iso(5000), false, '00:05');
+    both('merged', iso(0), iso(5000), true, '00:05');
+    // Missing or invalid boundaries leave '—' in both areas.
+    both('running', null, iso(5000), false, '—'); // no start, live
+    both('running', null, iso(5000), true, '—'); // no start, replay
+    both('merged', iso(0), null, false, '—'); // no end, closed task
+    both('running', iso(0), null, true, '—'); // no end, replay
+    both('merged', iso(9000), iso(1000), false, '—'); // end before start, closed
+    both('running', iso(9000), iso(1000), true, '—'); // end before start, replay
+    both('running', iso(15000), iso(15000), false, '—'); // now before start, live
+    // Parallel operations never sum up: 3 × 8 s of overlapping work stay a boundary difference.
+    const busy = [
+      { ...sample, time: iso(100) },
+      { ...sample, time: iso(200) },
+      { ...sample, time: iso(300) },
+    ];
+    assert.equal(totals(busy).time, 24000000);
+    both('running', iso(0), iso(9000), false, '00:12', busy);
+    assert.ok(!summary().includes('00:24'), 'summary must not sum parallel operations: ' + summary());
+    both('running', iso(0), iso(9000), true, '00:09', busy);
+    assert.ok(!summary().includes('00:24'), 'replay summary must not sum parallel operations: ' + summary());
+  } finally {
+    Date.now = realNow;
+    if (realDocument === undefined) delete global.document;
+    else global.document = realDocument;
+  }
 });
