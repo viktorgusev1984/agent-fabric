@@ -455,6 +455,8 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
     if(op.name==='model'){
       entry.append(node('p','Токены · '+(op.tokens??'нет данных')+' · вход '+(op.input_tokens??'—')+
         ' · из кэша '+(op.cached_tokens??'—')+' · выход '+(op.output_tokens??'—')));
+      const cost=op.cost_micros;
+      entry.append(node('p','Стоимость провайдера · '+(cost==null?'нет данных':String(cost))+' · миллионные доли расчётной единицы провайдера'));
     }
     operations.append(entry);
   }
