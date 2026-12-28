@@ -1,8 +1,8 @@
 // Pure projection shared by the live view and read-only replay.
-export type Worker = {key:string;title:string;status:string;files?:string[]};
-export type Log = {parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string};
+export type Worker = {key:string;title:string;status:string;files?:string[];waiting_for?:string[]};
+export type Log = {parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string;round?:number};
 type Workers = Record<string,Worker[]>;
-type Batch = {completed?:number[];running?:number[];failed?:number[]};
+type Batch = {completed?:number[];running?:number[];failed?:number[];depends_on?:number[][]};
 export type Operation = {
   input_tokens?:number|null;cached_tokens?:number|null;output_tokens?:number|null;cpu_us?:number|null;stage?:string;rework?:boolean;
   role:string;name:string;elapsed_us:number;tokens:number|null;cost_micros:number|null;ok:boolean;
@@ -43,11 +43,11 @@ export function atFrame(j:Job,f:Frame):Job {
     timeline:j.timeline?.filter(e=>e.seq<=f.seq),
     lead_model:j.lead_model,improvement:j.improvement,history,pr:f.pr,url:f.pr?j.url:null,workers:f.workers,role_keys:j.role_keys,
     messages:history.filter(e=>e.role==='owner').map(e=>e.text),head:'',merged:'',files:[],
-    adaptation:{parts,current:f.completed?.length??0,completed:f.completed,running:f.running,failed:f.failed,setbacks:0}
+    adaptation:{parts,current:f.completed?.length??0,completed:f.completed,running:f.running,failed:f.failed,depends_on:f.depends_on,setbacks:0}
   };
 }
 
-export type Card = {key:string;title:string;status:string;state:string;files:string[];invited:boolean};
+export type Card = {key:string;title:string;status:string;state:string;files:string[];invited:boolean;waitReason?:string};
 export const baselineKey='tester#baseline';
 
 // Older workers recorded even a failed development call as "rework".
@@ -119,12 +119,38 @@ export function graph(roles:string[],j?:Job):Card[][] {
   // Recovery takes place during development. Do not mark the later test
   // or approval stages complete when a temporary specialist participates.
   const recovery=j?.stage==='develop'?j.workers?.recovery:undefined;
+  const last=j?.history.at(-1);
+  const nextRound=last?.kind==='retry'?last.round:undefined;
+  const waitingFor=(ids:number[])=>'Ждёт '+(ids.length===1?'разработчика ':'разработчиков ')+ids.map(n=>'№'+n).join(', ');
+  if(j?.state==='running'){
+    developers.forEach((c,i)=>{
+      if(c.state)return;
+      const parents=a?.depends_on?.[i]?.filter(n=>!a.completed?.includes(n-1))??[];
+      if(active===0)c.waitReason=assigned?'Ждёт входной проверки':'Ждёт плана';
+      else if(nextRound)c.waitReason='До раунда '+nextRound;
+      else if(recovery?.some(w=>w.key==='lead'&&w.status==='running'))c.waitReason='Ждёт решения руководителя';
+      else if(recovery?.length){
+        const owners=recovery.filter(w=>w.key.startsWith('developer#')&&w.files?.some(p=>c.files.includes(p)));
+        c.waitReason=owners.length?'Передано '+owners.map(w=>'№'+w.key.split('#')[1]).join(', '):'Нет назначения в этой попытке';
+      }else if(parents.length)c.waitReason=waitingFor(parents);
+      else c.waitReason='В очереди на запуск';
+    });
+  }
   for(const w of recovery??[]){
     const item=card(1,w.key,w.title,w.files,w.status);
+    if((w.status==='waiting'&&!item.state)||w.status==='blocked'){
+      const pending=(w.waiting_for??[]).filter(key=>!recovery?.some(r=>r.key===key&&['passed','unchanged'].includes(r.status)))
+        .map(key=>Number(key.split('#')[1]));
+      if(w.status==='blocked'){
+        item.state='hold';
+        item.status=pending.length?'Нет результата от '+pending.map(n=>'№'+n).join(', '):'Зависимость не готова';
+      }else item.waitReason=pending.length?waitingFor(pending):'В очереди на запуск';
+    }
     if(w.status==='failed'){item.state='failed';item.status='! Ошибка'}
     if(w.status==='unchanged'){item.state='hold';item.status='Без правок'}
     if(w.key==='lead'){
       Object.assign(plan[0],item,{status:item.state==='active'?'Пересматривает план':item.status});
+      if(nextRound&&j?.state==='running')Object.assign(plan[0],{state:'hold',status:'До раунда '+nextRound});
       continue;
     }
     item.invited=true;
@@ -133,10 +159,11 @@ export function graph(roles:string[],j?:Job):Card[][] {
     else developers[at]=item;
   }
   if(recovery?.length&&!parts.length)developers.shift();
-  if(!developers.length)developers.push(card(1,'developer','Разработчик',j?.files,'waiting'));
+  if(!developers.length)developers.push({...card(1,'developer','Разработчик',j?.files,'waiting'),
+    waitReason:j?.state==='running'?'Ждёт решения руководителя':undefined});
   if(movement(j?.timeline?.at(-1))==='retry'&&active===1){
     for(const c of [...developers,...plan]){
-      if(c.state==='active'||(!recovery&&c.state==='failed'))c.status='↻ Повтор';
+      if((c.state==='active'&&(!recovery||last?.role===c.key))||(!recovery&&c.state==='failed'))c.status='↻ Повтор';
     }
   }
   function workers(stage:string,fallback:Card[]){
@@ -147,10 +174,17 @@ export function graph(roles:string[],j?:Job):Card[][] {
   const reviewers=roles.filter(k=>!['lead','developer','tester'].includes(k))
     .map(k=>card(4,k,k==='critic'?'Критик':k));
   const result=j?.improvement&&!j.improvement.auto_merge?'Локальный коммит':j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR';
-  return [plan,developers,
+  const rows=[plan,developers,
     workers('check',[card(2,'system','Общие проверки')]),
     workers('test',[card(3,'tester','Тестировщик')]),
     workers('critic',reviewers),[card(5,'github',result)]];
+  const gate=['','','Ждёт правок','Ждёт общих проверок','Ждёт тестирования','Ждёт одобрения'];
+  rows.forEach((row,i)=>row.forEach(c=>{
+    if(c.state||!j)return;
+    if(j.state!=='running')c.waitReason=label(j);
+    else if(i>=2)c.waitReason=i===active?'В очереди на запуск':gate[i];
+  }));
+  return rows;
 }
 
 export function transition(f:Frame){
@@ -196,7 +230,7 @@ export function handoffRows(roles:string[],j?:Job){
     if(rejected.length?rejected.includes(c):rows[origin].length===1||c.key===role){
       c.state='returned';c.status='На доработку';
     }else if(c.state==='active'){
-      c.state='';c.status='Ожидает';
+      c.state='';c.status='Ожидает';c.waitReason='Ждёт доработки';
     }
   }
   return rows;

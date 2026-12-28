@@ -88,6 +88,7 @@ pub(super) enum FailureKind {
     Transport,
     InvalidResponse,
     ContextLimit,
+    Dependency,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

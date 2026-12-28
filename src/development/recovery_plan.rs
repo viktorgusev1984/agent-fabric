@@ -1,12 +1,14 @@
 use super::temporary_workers::{
-    Allocation, Assignment, Edit, Files, Model, Outcome, Role, Worker, valid_scope, valid_text,
+    Allocation, Assignment, Edit, Files, Outcome, Role, Worker, valid_scope, valid_text,
 };
 use super::*;
+mod parallel;
+use parallel::{Client, Event, Report};
 mod rounds;
 pub(super) use rounds::restore_exhausted;
 
 const MAX_ATTEMPTS: usize = 3;
-const LEAD: &str = r#"Пересмотри стратегию после затруднения. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
+const LEAD: &str = r#"Пересмотри стратегию после затруднения. Объединяй независимые назначения в одном решении, чтобы запустить их параллельно. Проверяющие дождутся правок своих файлов. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
 
 #[derive(Deserialize)]
 #[serde(tag = "strategy", rename_all = "snake_case", deny_unknown_fields)]
@@ -63,6 +65,8 @@ pub(super) struct RecoveryPlan {
     // Rebuilt from the live scheduler and project policy on each attempt.
     #[serde(skip)]
     handoff: Option<V>,
+    #[serde(skip)]
+    dependencies: parallel::Dependencies,
     #[serde(skip)]
     current_size: Option<workspace::PatchSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,7 +260,10 @@ impl RecoveryPlan {
     fn apply(&mut self, decision: Decision, feedback: &str) -> Result<(Allocation, String)> {
         match decision {
             Decision::Assign { assignments } => {
-                let (next, allocation) = Worker::assign(&self.temporary, assignments, &self.files)?;
+                let (mut next, mut allocation) =
+                    Worker::assign(&self.temporary, assignments, &self.files)?;
+                self.dependencies
+                    .include_blocked(&mut next, &mut allocation.selected)?;
                 // Explicit reassignment supersedes only that file. Keep the
                 // original edit order for multiple anchors in the same file.
                 self.saved_edits.retain(|e| !Self::assigned(&next, &e.path));
@@ -279,10 +286,10 @@ impl RecoveryPlan {
                     valid_text(&reason) && valid_scope(&files, &self.files),
                     "Недопустимая доработка"
                 );
-                let selected = Worker::affected(&self.temporary, &files)?;
-                for &i in &selected {
-                    self.temporary[i].outcome = Outcome::Pending;
-                }
+                let mut selected = Worker::affected(&self.temporary, &files)?;
+                self.dependencies
+                    .include_blocked(&mut self.temporary, &mut selected)?;
+
                 self.attempts.last_mut().unwrap().strategy = "rework".into();
                 Ok((
                     Allocation {
@@ -315,8 +322,8 @@ impl RecoveryPlan {
         team: &Team,
         snapshot: &Files,
         feedback: &str,
-        model: &mut Model<'_>,
-        progress: &mut dyn FnMut(&Worker) -> Result<()>,
+        model: &Client<'_>,
+        progress: &mut Report<'_>,
     ) -> Result<()> {
         let index = self.attempts.len() - 1;
         let mut request = json!({
@@ -380,7 +387,7 @@ impl RecoveryPlan {
         request["attempts"] = json!(&self.attempts[..index]);
         request["remaining"] = json!(MAX_ATTEMPTS - self.attempts.len());
         let failure = |kind: &str| format!("lead:{kind}:{lead_input}");
-        let reply = model(&team.model, LEAD, &request).inspect_err(|_| {
+        let reply = model(&team.model, LEAD, &request, progress).inspect_err(|_| {
             self.attempts[index].refusals.push(failure("transport"));
         })?;
         let decision: Decision = serde_json::from_value(reply).inspect_err(|_| {
@@ -394,64 +401,8 @@ impl RecoveryPlan {
                 .push(failure("invalid_decision"));
         })?;
         let attempt = &mut self.attempts[index];
-        attempt.resolved = allocation.resolved;
-        for i in allocation.selected {
-            // Проверяющий видит предложенные к этому моменту изменения, но не
-            // может менять исходное дерево или область своего назначения.
-            let mut preview = None;
-            if self.temporary[i].assignment.role != Role::Developer {
-                let mut files = snapshot.clone();
-                if let Some(changes) = Self::edits_effect(&self.saved_edits, snapshot) {
-                    files.extend(changes);
-                }
-                for worker in &self.temporary {
-                    if let Some(changes) = Self::proposal_effect(worker, snapshot) {
-                        files.extend(changes);
-                    }
-                }
-                preview = Some(files);
-            }
-            let worker = &mut self.temporary[i];
-            progress(worker)?;
-            // Хешируем именно переданный модели запрос, включая инструкции,
-            // обратную связь и содержимое только назначенных файлов.
-            let mut input = String::new();
-            let mut failure = "invalid_response";
-            let mut feedback = diagnostic.clone();
-            if worker.assignment.role == Role::Developer
-                && let Some(notes) = allocation.guidance.get(&worker.assignment.slot)
-            {
-                feedback
-                    .push_str("\nУчти смежные инструкции только в пределах назначенных файлов.\n");
-                feedback.push_str(&notes.join("\n"));
-            }
-            let fingerprint = worker.execute(
-                team,
-                &self.criteria,
-                preview.as_ref().unwrap_or(snapshot),
-                &feedback,
-                &mut |profile, rule, data| {
-                    input = hash(&json!([profile, rule, data]));
-                    model(profile, rule, data).inspect_err(|_| failure = "transport")
-                },
-            );
-            if input.is_empty() {
-                input = fingerprint;
-                failure = "context_limit";
-            }
-            if worker.rejected() {
-                let kind = match &worker.outcome {
-                    Outcome::Failed { .. } => failure,
-                    _ => "rejected",
-                };
-                attempt
-                    .refusals
-                    .push(format!("worker:{kind}:{input}:{}", worker.fingerprint()));
-            }
-            attempt.worker_inputs.push(input);
-            progress(worker)?;
-        }
-        Ok(())
+        attempt.resolved = allocation.resolved.clone();
+        self.dispatch(team, snapshot, allocation, &diagnostic, model, progress)
     }
 
     fn pause_exhausted(&mut self) {
@@ -474,9 +425,16 @@ impl RecoveryPlan {
         team: &Team,
         snapshot: &Files,
         feedback: &str,
-        model: &mut Model<'_>,
+        model: &mut (dyn FnMut(&V, &str, &V) -> Result<V> + Send),
     ) -> Result<()> {
-        self.observed_attempt(team, snapshot, feedback, model, &mut |_| Ok(()))
+        let model = std::sync::Mutex::new(model);
+        self.observed_attempt(
+            team,
+            snapshot,
+            feedback,
+            &|profile, rule, data, _| model.lock().unwrap()(profile, rule, data),
+            &mut |_| Ok(()),
+        )
     }
 
     fn observed_attempt(
@@ -484,8 +442,8 @@ impl RecoveryPlan {
         team: &Team,
         snapshot: &Files,
         feedback: &str,
-        model: &mut Model<'_>,
-        progress: &mut dyn FnMut(&Worker) -> Result<()>,
+        model: &Client<'_>,
+        progress: &mut Report<'_>,
     ) -> Result<()> {
         ensure!(self.paused.is_none(), "План приостановлен");
         if self.attempts.len() >= MAX_ATTEMPTS {
@@ -585,6 +543,13 @@ mod tests {
 
     fn run(plan: &mut RecoveryPlan, team: &Team, files: &Files, replies: Vec<V>) -> Result<()> {
         let mut replies = replies.into_iter();
+        let mut lead = replies.next();
+        let assignments = lead
+            .as_ref()
+            .and_then(|v| v["assignments"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut replies: Vec<_> = replies.map(Some).collect();
         let result = plan.attempt(
             team,
             files,
@@ -602,11 +567,104 @@ mod tests {
                     }
                     assert!(!a["instructions"].as_str().unwrap().is_empty());
                 }
-                Ok(replies.next().expect("Лишний запрос модели"))
+                if let Some(reply) = lead.take() {
+                    return Ok(reply);
+                }
+                let a = &data["assignment"];
+                let i = assignments
+                    .iter()
+                    .position(|v| v["slot"] == a["slot"] && v["role"] == a["role"])
+                    .unwrap_or(assignments.len());
+                Ok(replies[i].take().expect("Лишний запрос модели"))
             },
         );
-        assert!(replies.next().is_none(), "Не все запросы исполнены");
+        assert!(
+            lead.is_none() && replies.iter().all(Option::is_none),
+            "Не все запросы исполнены"
+        );
         result
+    }
+
+    #[test]
+    fn failed_writer_blocks_only_its_consumer_until_replacement() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let decision = assign(vec![
+            assignment("tester", 1, "a.rs"),
+            assignment("developer", 1, "a.rs"),
+            assignment("developer", 2, "b.rs"),
+        ]);
+        plan.attempt(&team, &files, "Замечание", &mut |_, _, data| {
+            let a = &data["assignment"];
+            match a["role"].as_str() {
+                None => Ok(decision.clone()),
+                Some("developer") if a["slot"] == 2 => Ok(json!({"ready":true})),
+                Some("developer") => bail!("Нет связи"),
+                _ => panic!("Проверка устаревшего снимка"),
+            }
+        })?;
+        assert_eq!(plan.attempts[0].worker_inputs.len(), 2);
+        assert!(matches!(
+            plan.temporary[0].outcome,
+            Outcome::Failed {
+                kind: temporary_workers::FailureKind::Dependency,
+                ..
+            }
+        ));
+        assert!(matches!(plan.temporary[2].outcome, Outcome::Ready));
+        plan.attempt(
+            &team,
+            &files,
+            "Независимая правка",
+            &mut |_, _, data| match data["assignment"]["role"].as_str() {
+                None => Ok(assign(vec![assignment("developer", 2, "b.rs")])),
+                Some("developer") => Ok(json!({"ready":true})),
+                _ => panic!("Проверка до замены разработчика"),
+            },
+        )?;
+        assert_eq!(plan.attempts[1].worker_inputs.len(), 1);
+        assert!(plan.temporary[0].rejected());
+        plan.attempt(
+            &team,
+            &files,
+            "Исправление",
+            &mut |_, _, data| match data["assignment"]["role"].as_str() {
+                None => Ok(assign(vec![assignment("developer", 3, "a.rs")])),
+                Some("developer") => {
+                    Ok(json!({"summary":"fix","edits":[{"path":"a.rs","old":"a","new":"A"}]}))
+                }
+                Some("tester") => {
+                    assert_eq!(data["files"], json!({"a.rs":"A"}));
+                    Ok(json!({"verdicts":[true,true],"reason":"ok"}))
+                }
+                _ => unreachable!(),
+            },
+        )?;
+        assert!(matches!(plan.temporary[0].outcome, Outcome::Passed { .. }));
+        assert!(!plan.temporary.iter().any(Worker::rejected));
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_cycle_from_regrouping_does_not_replace_the_plan() -> Result<()> {
+        let (mut plan, team, mut files) = fixture();
+        files.insert("c.rs".into(), "c".into());
+        plan.files.push("c.rs".into());
+        plan.dependencies = parallel::Dependencies::from_parts(&adaptation::Adaptation {
+            parts: vec![
+                vec!["a.rs".into()],
+                vec!["b.rs".into()],
+                vec!["c.rs".into()],
+            ],
+            depends_on: vec![vec![], vec![1], vec![2]],
+            ..Default::default()
+        });
+        let mut group = assignment("developer", 1, "a.rs");
+        group["files"] = json!(["a.rs", "c.rs"]);
+        let cycle = assign(vec![group, assignment("developer", 2, "b.rs")]);
+        assert!(run(&mut plan, &team, &files, vec![cycle]).is_err());
+        assert!(plan.temporary.is_empty());
+        assert_eq!(plan.attempts[0].strategy, "invalid");
+        Ok(())
     }
 
     #[test]
@@ -636,7 +694,7 @@ mod tests {
             &team,
             &files,
             "Исправить",
-            &mut |_, _, data| match data["assignment"]["role"].as_str() {
+            &|_, _, data, _| match data["assignment"]["role"].as_str() {
                 Some("developer") => Ok(
                     json!({"summary":"Правка","edits":[{"path":"a.rs","old":"a","new":"fixed"}]}),
                 ),
@@ -649,8 +707,10 @@ mod tests {
                     assignment("tester", 1, "a.rs"),
                 ])),
             },
-            &mut |worker| {
-                events.push(json!(worker.outcome)["status"].clone());
+            &mut |event| {
+                if let Event::Progress(worker) = event {
+                    events.push(json!(worker.outcome)["status"].clone());
+                }
                 Ok(())
             },
         )?;
@@ -841,13 +901,11 @@ mod tests {
                     assignment("critic", 1, "b.rs"),
                     assignment("reviewer", 1, "a.rs"),
                     assignment("reviewer", 2, "b.rs"),
-                    assignment("developer", 1, "a.rs"),
                 ]),
                 json!({"verdicts":[true],"reason":"Неполный ответ"}),
                 json!({"verdicts":[true,false],"reason":"Нет проверки"}),
                 json!({"verdicts":[true,true],"reason":"Проверено"}),
                 json!({"verdicts":[true,true],"reason":"Проверено","edits":[]}),
-                json!({"summary":"Чужой файл","edits":[{"path":"b.rs","old":"b","new":"c"}]}),
             ],
         )?;
         assert!(matches!(plan.temporary[0].outcome, Outcome::Failed { .. }));
@@ -857,6 +915,15 @@ mod tests {
         ));
         assert!(matches!(plan.temporary[2].outcome, Outcome::Passed { .. }));
         assert!(matches!(plan.temporary[3].outcome, Outcome::Failed { .. }));
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![
+                assign(vec![assignment("developer", 1, "a.rs")]),
+                json!({"summary":"Чужой файл","edits":[{"path":"b.rs","old":"b","new":"c"}]}),
+            ],
+        )?;
         assert!(matches!(plan.temporary[4].outcome, Outcome::Failed { .. }));
         assert_eq!(json!(team), permanent);
         Ok(())
@@ -1650,46 +1717,6 @@ fn completion(
     Ok((completed, transferred))
 }
 
-fn report(j: &mut Job, w: &Workspace, db: &Connection, worker: &Worker) -> Result<()> {
-    let a = &worker.assignment;
-    let (role, title) = match a.role {
-        Role::Developer => ("developer", "Разработчик"),
-        Role::Tester => ("tester", "Тестировщик"),
-        Role::Reviewer => ("reviewer", "Рецензент"),
-        Role::Critic => ("critic", "Критик"),
-    };
-    let key = format!("{role}#{}", a.slot);
-    let title = format!("{title} {}", a.slot);
-    let (status, message) = match &worker.outcome {
-        Outcome::Pending => ("running", "Получил назначение"),
-        Outcome::Proposed { .. } => ("passed", "Предложены правки"),
-        Outcome::Ready => ("unchanged", "Правок нет"),
-        Outcome::Passed { .. } => ("passed", "Проверка пройдена"),
-        Outcome::Rejected { .. } => ("failed", "Есть замечания"),
-        Outcome::Failed { reason, .. } => ("failed", reason.as_str()),
-    };
-    let rows = j
-        .workers
-        .get_mut("recovery")
-        .unwrap()
-        .as_array_mut()
-        .unwrap();
-    rows[0]["status"] = json!("passed");
-    if status == "running" {
-        rows.push(json!({"key":key,"title":title,"status":status,"files":a.files}));
-        if w.safe(&a.instructions).is_ok() {
-            j.log("lead", &format!("{title} · {}", a.instructions));
-        }
-    } else {
-        rows.last_mut().unwrap()["status"] = json!(status);
-    }
-    j.log(&key, message);
-    if status == "running" {
-        j.history.last_mut().unwrap()["kind"] = json!("handoff");
-    }
-    j.save(db)
-}
-
 fn retry_call(mut call: impl FnMut(bool) -> Result<V>) -> Result<V> {
     match call(false) {
         Err(e) if e.is::<harness::ClientRunFailure>() => call(true),
@@ -1723,7 +1750,7 @@ pub(super) fn recover(
     plan.current_size = Some(w.patch_size(&j.base, &plan.files)?);
     plan.round = plan.round.max(1);
     let feedback = rounds::feedback(&j.feedback);
-    let mut operations = vec![];
+    plan.dependencies = parallel::Dependencies::from_parts(&j.adaptation);
     j.iteration += 1;
     let lead_model = j.lead_model(t).clone();
     let project = w.lead_project(&lead_model)?;
@@ -1747,12 +1774,11 @@ pub(super) fn recover(
         ),
     );
     j.save(db)?;
-    let job = std::cell::RefCell::new(&mut *j);
     let result = plan.observed_attempt(
         t,
         &snapshot,
         &feedback,
-        &mut |_, rule, data| {
+        &|_, rule, data, report| {
             let assignment = &data["assignment"];
             let role = assignment["role"].as_str().unwrap_or("lead");
             let key = match assignment["slot"].as_u64() {
@@ -1771,13 +1797,7 @@ pub(super) fn recover(
             }
             retry_call(|retry| {
                 if retry {
-                    let mut job = job.borrow_mut();
-                    job.log(
-                        &key,
-                        "Повтор вызова после ошибки клиента. Исполнитель не меняется.",
-                    );
-                    job.history.last_mut().unwrap()["kind"] = json!("retry");
-                    job.save(db)?;
+                    report(Event::Retry(key.clone()))?;
                 }
                 let directory = if role == "lead" {
                     project.directory.as_ref()
@@ -1787,15 +1807,14 @@ pub(super) fn recover(
                 let (response, op) = meter.measure(&key, "model", || {
                     cycle::ask_in_project(model, rule, data, directory)
                 });
-                operations.push(op);
+                report(Event::Operation(op))?;
                 response
             })
         },
-        &mut |worker| report(&mut job.borrow_mut(), w, db, worker),
+        &mut |event| parallel::report(j, w, db, event),
     );
     j.workers.get_mut("recovery").unwrap()[0]["status"] =
         json!(if result.is_err() { "failed" } else { "passed" });
-    j.pending_operations.extend(operations);
     let attempt = plan.attempts.len();
     if let Some(record) = plan.attempts.last().filter(|a| !a.resolved.is_empty()) {
         let mut counts = BTreeMap::new();

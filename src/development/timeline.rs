@@ -101,6 +101,8 @@ pub(super) struct Frame {
     history_len: usize,
     pr: Option<u64>,
     parts: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<Vec<usize>>,
     completed: Vec<usize>,
     running: Vec<usize>,
     failed: Vec<usize>,
@@ -132,6 +134,7 @@ impl Job {
         } else if last.is_some_and(|e| {
             e.workers != self.workers
                 || e.parts != a.parts.len()
+                || e.depends_on != a.depends_on
                 || e.running != a.running
                 || e.failed != a.failed
                 || e.completed != a.completed
@@ -157,6 +160,7 @@ impl Job {
             history_len: self.history.len(),
             pr: self.pr,
             parts: a.parts.len(),
+            depends_on: a.depends_on.clone(),
             completed: a.completed.clone(),
             running: a.running.clone(),
             failed: a.failed.clone(),
