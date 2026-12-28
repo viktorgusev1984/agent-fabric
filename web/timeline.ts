@@ -13,9 +13,16 @@ export type Frame = Batch & {
   kind:string;history_len:number;parts:number;pr:number|null;workers:Workers;
 };
 export type Summary = {id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
+export type MergePolicy = {mode:'manual'|'local'} | {mode:'github';timeout_seconds:number;required:{name:string;app_id:number;paths:string[]}[]};
+export function deliveryTerms(policy?:MergePolicy){
+  if(!policy||policy.mode==='manual')return 'L2 · После локальной проверки и ревью команда откроет PR. Решение о слиянии принимает владелец в GitHub.';
+  const ci=policy.mode==='github'?policy.required.map(c=>c.name+' (App '+c.app_id+')'+(c.paths.length?' для '+c.paths.join(', '):'')).join(', ')+' · до '+policy.timeout_seconds+' с':'Обязательный удалённый CI не задан.';
+  return 'L3 · После локальной проверки и ревью команда откроет PR. Сервер может автоматически слить его в общую ветку. '+ci;
+}
 export type Job = Summary & {
+  remaining_iterations?:number;
   lead_model?:string;
-  target?:{repository:string;base:string};
+  target?:{repository:string;base:string;merge?:MergePolicy};
   usage?:import('./metrics.js').Report;
   improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];
   adaptation?:Batch & {strong_parts?:number[];current:number;parts:string[][];setbacks:number};

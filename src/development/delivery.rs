@@ -44,7 +44,7 @@ impl Workspace<'_> {
         );
         parse(&s)
     }
-    pub fn deliver(&self, j: &mut Job, meter: analytics::Meter) -> Result<()> {
+    pub fn deliver(&self, t: &Team, j: &mut Job, meter: analytics::Meter) -> Result<()> {
         let mut operations = Vec::new();
         let mut call = |method: &str, path: &str, data: &V| {
             let (response, op) = meter.measure("github", "github", || self.api(method, path, data));
@@ -52,15 +52,16 @@ impl Workspace<'_> {
             response
         };
         let outcome = if j.stage == Stage::Publish {
-            self.publish(j, &mut call)
+            self.publish(t, j, &mut call)
         } else {
-            self.merge(j, &mut call)
+            self.merge(j, &mut call, |j| projects::revalidate(t, j, self.policy))
         };
         j.pending_operations.extend(operations);
         outcome
     }
     fn publish(
         &self,
+        t: &Team,
         j: &mut Job,
         call: &mut impl FnMut(&str, &str, &V) -> Result<V>,
     ) -> Result<()> {
@@ -91,6 +92,7 @@ impl Workspace<'_> {
                 == j.tree,
             "Изменилось проверенное дерево"
         );
+        projects::revalidate(t, j, self.policy)?;
         self.git(
             &[
                 "push",
@@ -100,6 +102,7 @@ impl Workspace<'_> {
             "",
         )?;
         if j.pr.is_none() {
+            projects::revalidate(t, j, self.policy)?;
             let pr = call(
                 "POST",
                 "pulls",
@@ -110,79 +113,258 @@ impl Workspace<'_> {
             j.pr = Some(pr["number"].as_u64().context("Нет номера PR")?);
         }
         j.stage = Stage::Merge;
-        j.after = Utc::now().timestamp() + 5;
+        let now = Utc::now().timestamp();
+        j.merge_deadline = self
+            .policy
+            .merge_policy()
+            .timeout()
+            .map(|limit| now + limit);
+        j.after = now + 1;
         j.log("github", "PR открыт. Проверяю ветку и результаты GitHub.");
         Ok(())
     }
-    fn merge(&self, j: &mut Job, call: &mut impl FnMut(&str, &str, &V) -> Result<V>) -> Result<()> {
-        let path = format!("pulls/{}", j.pr.context("Нет PR")?);
-        let p = call("GET", &path, &V::Null)?;
+
+    fn observe_pr(&self, j: &mut Job, pr: &V) -> Result<bool> {
         ensure!(
-            p["head"]["sha"] == j.head
-                && p["head"]["repo"]["full_name"] == self.policy.repository
-                && p["head"]["ref"] == format!("factory/{}", j.id)
-                && p["base"]["ref"] == self.policy.base,
+            pr["head"]["sha"] == j.head
+                && pr["head"]["repo"]["full_name"] == self.policy.repository
+                && pr["head"]["ref"] == format!("factory/{}", j.id)
+                && pr["base"]["ref"] == self.policy.base,
             "Не совпадает ветка или проверенный коммит PR"
         );
-        if p["merged"] == true {
-            j.merged = text(&p["merge_commit_sha"])?.into();
-            j.stage = Stage::Done;
-            j.state = "merged".into();
-            j.log("github", "GitHub подтвердил слияние. Все критерии приняты.");
+        if pr["merged"] == true {
+            j.record_merge(text(&pr["merge_commit_sha"])?)?;
+            return Ok(false);
+        }
+        ensure!(
+            pr["state"] == "open" && pr["merged"] == false,
+            "PR закрыт или состояние неизвестно"
+        );
+        if self.policy.merge_policy().timeout().is_none() {
+            j.pause_merge("Автослияние отключено. Проверьте и слейте PR в GitHub, затем продолжите задачу для сверки.");
+            return Ok(false);
+        }
+        if j.merge_expired() {
+            return Ok(false);
+        }
+        if pr["base"]["sha"] != j.base {
+            let base = self.fetch_depth(64)?;
+            ensure!(pr["base"]["sha"] == base, "Базовая ветка обновляется");
+            projects::refresh_base(j, self, &base)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn merge(
+        &self,
+        j: &mut Job,
+        call: &mut impl FnMut(&str, &str, &V) -> Result<V>,
+        authorize: impl FnOnce(&Job) -> Result<()>,
+    ) -> Result<()> {
+        use admission::Decision;
+        let path = format!("pulls/{}", j.pr.context("Нет PR")?);
+        // Even after expiry, reconcile an already merged PR before any new write.
+        let pr = call("GET", &path, &V::Null)?;
+        if !self.observe_pr(j, &pr)? {
             return Ok(());
         }
-        ensure!(p["state"] == "open", "PR закрыт");
-        if p["base"]["sha"] != j.base {
-            let base = self.fetch_depth(64)?;
-            ensure!(p["base"]["sha"] == base, "Базовая ветка обновляется");
-            return projects::refresh_base(j, self, &base);
+        let rules = self.policy.merge_policy().checks();
+        let changed = projects::changed_paths(&j.base, self)?;
+        let paths: Vec<_> = changed.split_terminator('\0').collect();
+        ensure!(!paths.is_empty(), "Нет изменений для проверки");
+        let mut required = Vec::new();
+        for check in rules {
+            if check.applies(&paths) {
+                required.push(check);
+            } else {
+                j.note_once(&format!(
+                    "{} не требуется для этого набора файлов · {}",
+                    check.label(),
+                    j.head
+                ));
+            }
         }
         let checks = call(
             "GET",
             &format!("commits/{}/check-runs?per_page=100", j.head),
             &V::Null,
-        )?;
-        let status = call("GET", &format!("commits/{}/status", j.head), &V::Null)?;
-        let runs = list(&checks["check_runs"])?;
-        ensure!(
-            checks["total_count"] == runs.len(),
-            "Получены не все проверки"
         );
-        let failed = runs.iter().any(|r| {
-            r["status"] == "completed"
-                && !matches!(
-                    r["conclusion"].as_str(),
-                    Some("success" | "skipped" | "neutral")
-                )
-        }) || matches!(status["state"].as_str(), Some("failure" | "error"));
-        if failed {
-            j.rework(
-                "github",
-                "Проверки GitHub не прошли. Исправь код с учётом обязательных проверок.",
-            );
+        let decision = match checks {
+            Ok(checks) => match call("GET", &format!("commits/{}/status", j.head), &V::Null) {
+                Ok(status) => admission::evaluate(&j.head, &required, &checks, &status),
+                Err(_) => Decision::Wait("статус коммита недоступен".into()),
+            },
+            Err(_) => Decision::Wait("список проверок GitHub недоступен".into()),
+        };
+        match decision {
+            Decision::Wait(reason) => return j.wait_ci(&reason),
+            Decision::Block(reason) => {
+                j.pause_merge(&format!(
+                    "{reason}. Проверьте результаты в GitHub и повторите проверку."
+                ));
+                return Ok(());
+            }
+            Decision::Ready => {}
+        }
+        if pr["mergeable"].is_null() {
+            return j.wait_ci("GitHub рассчитывает возможность слияния");
+        }
+        let current = call("GET", &path, &V::Null)?;
+        if !self.observe_pr(j, &current)? {
             return Ok(());
         }
-        if runs.iter().any(|r| r["status"] != "completed")
-            || status["total_count"] != 0 && status["state"] != "success"
-            || p["mergeable"].is_null()
-        {
-            j.after = Utc::now().timestamp() + 20;
+        if current["mergeable"].is_null() {
+            return j.wait_ci("GitHub повторно проверяет ветку");
+        }
+        if current["mergeable"] != true || current["mergeable_state"] != "clean" {
+            j.pause_merge("GitHub блокирует слияние. Проверьте ревью и требования ветки.");
             return Ok(());
         }
-        ensure!(
-            p["mergeable"] == true && p["mergeable_state"] == "clean",
-            "GitHub блокирует слияние. Проверьте ревью и требования ветки"
-        );
+        authorize(j)?;
+        if j.merge_expired() {
+            return Ok(());
+        }
         let result = call(
             "PUT",
             &format!("{path}/merge"),
             &json!({"sha":j.head,"merge_method":"merge"}),
         )?;
         ensure!(result["merged"] == true, "GitHub не подтвердил слияние");
-        j.merged = text(&result["sha"])?.into();
-        j.stage = Stage::Done;
-        j.state = "merged".into();
-        j.log("github", "GitHub подтвердил слияние. Все критерии приняты.");
+        j.record_merge(text(&result["sha"])?)
+    }
+}
+
+impl Job {
+    fn record_merge(&mut self, sha: &str) -> Result<()> {
+        ensure!(projects::valid_oid(sha), "GitHub не вернул SHA слияния");
+        self.merged = sha.into();
+        self.stage = Stage::Done;
+        self.state = "merged".into();
+        self.log("github", "GitHub подтвердил слияние.");
+        Ok(())
+    }
+
+    fn pause_merge(&mut self, reason: &str) {
+        self.state = "paused".into();
+        self.log("github", reason);
+    }
+
+    fn note_once(&mut self, message: &str) {
+        if !self
+            .history
+            .iter()
+            .rev()
+            .take_while(|e| e["role"] == "github")
+            .any(|e| e["text"] == message)
+        {
+            self.log("github", message);
+        }
+    }
+
+    fn merge_expired(&mut self) -> bool {
+        if self
+            .merge_deadline
+            .is_some_and(|end| Utc::now().timestamp() < end)
+        {
+            return false;
+        }
+        self.pause_merge("Срок ожидания CI истёк или не задан. Проверьте PR вручную в GitHub. После слияния продолжите задачу для сверки.");
+        true
+    }
+
+    fn wait_ci(&mut self, reason: &str) -> Result<()> {
+        if !self.merge_expired() {
+            let deadline = self.merge_deadline.context("Нет срока ожидания CI")?;
+            self.after = (Utc::now().timestamp() + 20).min(deadline);
+            self.note_once(&format!(
+                "Ожидаю CI · {reason} · до {}",
+                DateTime::from_timestamp(deadline, 0).context("Неверный срок CI")?
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recheck_authority_head_and_receipt_before_writing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let f = Factory::open(dir.path().into())?;
+        let mut p = maintenance_boundary::sample_policy();
+        p.merge = Some(admission::MergePolicy::Local {});
+        let w = Workspace::open(&f, &p, "job")?;
+        let base = w.git(&["write-tree"], "")?.trim().to_owned();
+        w.edit(
+            &["src/main.rs".into()],
+            &json!([{"path":"src/main.rs","old":"","new":"fn main() {}"}]),
+        )?;
+        let head = "a".repeat(40);
+        let receipt = "b".repeat(40);
+        let t: Team =
+            serde_json::from_value(json!({"id":"team","repository":p.repository,"base":p.base,
+            "model":{},"prompt":"","source":null,"title":"Test","roles":{}}))?;
+        f.db()?.execute(
+            "INSERT INTO dev_teams VALUES(?,?)",
+            params![t.id, serde_json::to_vec(&t)?],
+        )?;
+        let mut j = Job::new(&f, &t, &p, "test".into())?;
+        j.stage = Stage::Merge;
+        j.pr = Some(7);
+        j.base = base;
+        j.head = head.clone();
+        let pr = json!({"head":{"sha":head,"ref":format!("factory/{}",j.id),"repo":{"full_name":p.repository}},
+            "base":{"ref":p.base,"sha":j.base},"state":"open","merged":false,"mergeable":true,"mergeable_state":"clean"});
+        j.merge_deadline = Some(Utc::now().timestamp() + 120);
+        j.save(&f.db()?)?;
+        let mut restored = job(&f.db()?, &j.id)?;
+        assert_eq!(restored.merge_deadline, j.merge_deadline);
+        let mut writes = 0;
+        for scenario in [
+            "head changed",
+            "permissions revoked",
+            "lost response",
+            "recover",
+        ] {
+            let mut reads = 0;
+            let result = w.merge(
+                &mut restored,
+                &mut |method, path, data| {
+                    if method == "PUT" {
+                        writes += 1;
+                        assert_eq!(scenario, "lost response");
+                        assert_eq!(data["sha"], head);
+                        bail!("lost response");
+                    }
+                    if path == "pulls/7" {
+                        reads += 1;
+                        let mut current = pr.clone();
+                        if scenario == "head changed" && reads == 2 {
+                            current["head"]["sha"] = json!("changed");
+                        }
+                        if scenario == "recover" {
+                            current["merged"] = json!(true);
+                            current["merge_commit_sha"] = json!(receipt);
+                        }
+                        return Ok(current);
+                    }
+                    if path.ends_with("/status") {
+                        return Ok(json!({"total_count":0,"sha":head,"state":"pending"}));
+                    }
+                    Ok(json!({"total_count":0,"check_runs":[]}))
+                },
+                |_| {
+                    ensure!(scenario != "permissions revoked", "revoked");
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_ok(), scenario == "recover", "{scenario}");
+        }
+        assert_eq!(writes, 1);
+        assert_eq!(restored.merged, receipt);
         Ok(())
     }
 }

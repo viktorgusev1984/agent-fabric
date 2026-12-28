@@ -31,6 +31,7 @@ fn settings(t: &Team, p: &Policy) -> Result<Settings> {
         (1..=8).contains(&s.files.len())
             && s.files.iter().all(|file| {
                 workspace::valid(file)
+                    && p.check_writable(file).is_ok()
                     && (file.ends_with(".rs") || file.ends_with(".ts"))
                     && p.paths
                         .iter()

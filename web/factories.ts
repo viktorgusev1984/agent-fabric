@@ -1,10 +1,10 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
 import {correction,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
-import type {Summary} from './timeline.js';
+import {deliveryTerms,type MergePolicy,type Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
-type Team={lead_model?:string;projects?:{id:string;repository:string;base:string}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
-type Index={target:{repository:string;base:string;paths:string[]}|null;teams:Team[]};
+type Team={lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
+type Index={target:{repository:string;base:string;paths:string[];merge:MergePolicy;max_iterations:number|null}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
@@ -616,7 +616,7 @@ function conversation(t:Team,j?:Job){
   const link=el('pr') as HTMLAnchorElement;link.hidden=!j?.url;
   if(j?.url){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
   else{link.removeAttribute('href');link.textContent=''}
-  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,(j.merged||j.head)?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]),...(j?.improvement?[node('span',j.improvement.auto_merge?'Автослияние в GitHub включено':'Только локальный коммит')]:[]));
+  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,j.remaining_iterations===undefined?'':'Осталось итераций · '+j.remaining_iterations,(j.merged||j.head)?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]),...(j?.improvement?[node('span',j.improvement.auto_merge?j.target?.merge?.mode==='manual'?'Слияние владельцем':'Автослияние в GitHub включено':'Только локальный коммит')]:[]));
   const feed=el('feed');
   const end=feed.scrollHeight-feed.clientHeight-feed.scrollTop<35||job?.id!==j?.id;
   feed.replaceChildren(...(j?.history??[]).map(e=>{
@@ -645,6 +645,7 @@ function conversation(t:Team,j?:Job){
     picker.required=!picker.disabled;
     el('projectField').hidden=picker.disabled;
     const target=projects?.find(p=>p.id===picker.value);
+    const destination=target??defaultTarget;
     const locked=!start&&!!j&&['publish','merge'].includes(j.stage);
     input('message').placeholder=start?'Опишите требования для новой задачи…':'Уточните требования к текущей задаче…';
     el('categoryLabel').hidden=!start;
@@ -652,7 +653,7 @@ function conversation(t:Team,j?:Job){
     btn('submit').disabled=picker.required&&!target||locked;
     el('consent').textContent=locked?'При публикации уточнения недоступны.':!start?'Команда пересмотрит критерии с учётом сообщения.':
       picker.required&&!target?'Выберите проект для новой задачи.':
-      'Передать требования и нужные файлы '+(t.lead_model?'моделям '+t.model.model+' и '+t.lead_model:'модели')+', открыть PR и автоматически слить в '+(target??t).repository+' · '+(target??t).base;
+      'Передать требования и нужные файлы '+(t.lead_model?'моделям '+t.model.model+' и '+t.lead_model:'модели')+'. '+(target??t).repository+' · '+(target??t).base+'. '+deliveryTerms(destination?.merge)+(destination?.max_iterations?' Лимит итераций · '+destination.max_iterations:'');
   };
   intent.onchange=picker.onchange=choose;
   choose();
@@ -744,7 +745,7 @@ el('diagram').addEventListener('click',e=>{
   if(timer&&e.target instanceof Element&&e.target.closest('#loop,[data-formula]'))step(cursor);
 });
 initAnalytics(()=>paint());
-let projectOwner:string|undefined;
+let projectOwner:string|undefined,defaultTarget:Index["target"]=null;
 const repositoryKey=(name:string)=>name.toLowerCase().replace(/\.git$/,'');
 let refreshing=0;
 async function refresh(){
@@ -774,6 +775,8 @@ async function refresh(){
     teams=data.teams;
     const previousOwner=projectOwner;
     const target=data.target;
+    const targetChanged=JSON.stringify(defaultTarget)!==JSON.stringify(target);
+    defaultTarget=target;
     projectOwner=target?[...data.teams].reverse().find(x=>repositoryKey(x.repository)===repositoryKey(target.repository)&&x.base===target.base)?.id:undefined;
     const free=!!target&&!projectOwner;
     el('new').hidden=el('clone').hidden=!free;
@@ -797,7 +800,7 @@ async function refresh(){
       el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,(x.project?x.project+' · ':'')+label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
       const changed=entering||job?.id!==j?.id||team?.id!==t.id;
-      const update=job!==j||changed||previousOwner!==projectOwner||JSON.stringify(team?.projects)!==JSON.stringify(t.projects)||JSON.stringify(team?.jobs)!==JSON.stringify(t.jobs)||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
+      const update=job!==j||changed||targetChanged||previousOwner!==projectOwner||JSON.stringify(team?.projects)!==JSON.stringify(t.projects)||JSON.stringify(team?.jobs)!==JSON.stringify(t.jobs)||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
       const experience=JSON.stringify(team?.experience)!==JSON.stringify(t.experience);
       const last=job?.timeline?.at(-1)?.seq;
       if(update){el('title').textContent=t.title;conversation(t,j)}
