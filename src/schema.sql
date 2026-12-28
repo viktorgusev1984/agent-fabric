@@ -115,3 +115,9 @@ CREATE TABLE IF NOT EXISTS dev_usage(
   id TEXT PRIMARY KEY, job TEXT NOT NULL, seq INTEGER, doc BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS dev_usage_job ON dev_usage(job,seq);
+
+-- Until the provider returns a price, parallel calls share the same job budget.
+CREATE TABLE IF NOT EXISTS dev_reservations(
+  id TEXT PRIMARY KEY, job TEXT NOT NULL, micros INTEGER NOT NULL CHECK(micros>0)
+);
+CREATE INDEX IF NOT EXISTS dev_reservations_job ON dev_reservations(job);

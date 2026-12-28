@@ -19,8 +19,24 @@ export function deliveryTerms(policy?:MergePolicy){
   const ci=policy.mode==='github'?policy.required.map(c=>c.name+' (App '+c.app_id+')'+(c.paths.length?' для '+c.paths.join(', '):'')).join(', ')+' · до '+policy.timeout_seconds+' с':'Обязательный удалённый CI не задан.';
   return 'L3 · После локальной проверки и ревью команда откроет PR. Сервер может автоматически слить его в общую ветку. '+ci;
 }
-export type Job = Summary & {
-  remaining_iterations?:number;
+export type Budget={seconds?:number;model?:{total_micros:number;reserve_micros:number}};
+const providerUnits=(micros:number)=>(micros/1_000_000).toLocaleString('ru-RU',{maximumFractionDigits:6})+' ед.';
+export function budgetTerms(budget?:Budget|null){
+  const time=budget?.seconds?' Срок задачи · '+budget.seconds+' с.':'';
+  const model=budget?.model;
+  return time+(model?' Бюджет модели · '+providerUnits(model.total_micros)+' Резерв на вызов · '+providerUnits(model.reserve_micros):'');
+}
+type Balance={deadline_ms?:number;remaining_iterations?:number;remaining_seconds?:number;remaining_micros?:number|null;reserved_micros?:number};
+export function budgetBadges(b:Balance,now=Date.now()){
+  const seconds=b.deadline_ms===undefined?b.remaining_seconds:Math.max(0,Math.ceil((b.deadline_ms-now)/1000));
+  return [
+    b.remaining_iterations===undefined?'':'Осталось итераций · '+b.remaining_iterations,
+    seconds===undefined?'':'Осталось времени · '+seconds+' с',
+    b.remaining_micros===undefined?'':b.remaining_micros===null?'Расход неизвестен':'Доступно · '+providerUnits(b.remaining_micros),
+    b.reserved_micros?'В резерве · '+providerUnits(b.reserved_micros):''
+  ].filter(Boolean);
+}
+export type Job = Summary & Balance & {
   lead_model?:string;
   target?:{repository:string;base:string;merge?:MergePolicy};
   usage?:import('./metrics.js').Report;

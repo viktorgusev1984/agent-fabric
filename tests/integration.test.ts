@@ -512,9 +512,9 @@ async function generationFixture(t: TestContext, usage?:object) {
   return { calls, answers, settings, cli, args, send, http };
 }
 
-async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts'],exclude:string[]=[]) {
+async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts'],exclude:string[]=[],cost_micros?:number) {
   const { answers, calls, settings } = await generationFixture(t,{
-    prompt_tokens:90, prompt_tokens_details:{cached_tokens:30}, completion_tokens:20, total_tokens:110
+    prompt_tokens:90, prompt_tokens_details:{cached_tokens:30}, completion_tokens:20, total_tokens:110, cost_micros
   });
   const dir = home(t);
   const origin = join(dir, 'project');
@@ -2679,4 +2679,53 @@ test('R20 repeats both sides after a compatible change of base',async t=>{
   assert.notEqual(proofs[0].tree,proofs[1].tree);
   assert.equal(proofs[1].tree,git('rev-parse',done.merged+'^{tree}'));
   assert.equal(read(runner+'.log').trim().split('\n').length,8);
+});
+
+for(const scenario of ['unknown','spent','expired'])test('R21 blocks new calls after resume or clarification · '+scenario,async t=>{
+  const {answers,request,policy,until,calls}=await developmentFixture(t,undefined,[],scenario==='unknown'?undefined:4);
+  const budget=scenario==='expired'?{seconds:3}:{model:{total_micros:7,reserve_micros:4}};
+  writeFileSync(policy,JSON.stringify({...JSON.parse(read(policy)),budget}));
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}),
+    async()=>{
+      if(scenario==='expired')await delay(3200);
+      return JSON.stringify({criteria:['fixed'],files:['index.ts']});
+    });
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix index'});
+  assert.deepEqual(job.target.budget,budget);
+  for(const action of ['resume','message',null]){
+    const paused=await until(job.id,j=>j.state==='paused');
+    if(scenario==='expired'){
+      assert.equal(paused.deadline_ms,job.deadline_ms);
+      assert.equal(paused.remaining_seconds,0);
+      assert.match(paused.history.at(-1).text,/общий срок/);
+    }else{
+      assert.equal(paused.remaining_micros,scenario==='spent'?3:null);
+      assert.equal(paused.reserved_micros,0);
+      assert.match(paused.history.at(-1).text,scenario==='spent'?/Остатка бюджета/:/Расход неизвестен/);
+    }
+    assert.equal(paused.iteration,0);
+    assert.equal(paused.pr,null);
+    assert.equal(calls.length,2);
+    if(action)await request('api/factories/'+action,{job:job.id,rev:paused.rev,...(action==='message'?{message:'clarification'}:{})});
+  }
+});
+
+test('R21 settles reservations before review and allows delivery of the last paid result',async t=>{
+  const {answers,request,policy,until,calls}=await developmentFixture(t,undefined,[],3);
+  const budget={seconds:120,model:{total_micros:12,reserve_micros:3}};
+  writeFileSync(policy,JSON.stringify({...JSON.parse(read(policy)),budget}));
+  const pass={verdicts:[true],reason:'fixed'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fixed'],files:['index.ts']},
+    {summary:'edit',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},pass,pass
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const done=await until(job.id,j=>j.state==='merged'||j.state==='paused');
+  assert.equal(done.state,'merged',JSON.stringify(done.history.slice(-2)));
+  assert.equal(done.remaining_micros,0);
+  assert.equal(done.reserved_micros,0);
+  assert.equal(calls.length,5);
 });

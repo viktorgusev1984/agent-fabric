@@ -34,6 +34,7 @@ pub(super) struct Meter<'a> {
     factory: &'a Factory,
     job: &'a str,
     stage: Stage,
+    guard: budget::Guard,
     rework: bool,
     iteration: usize,
 }
@@ -47,11 +48,16 @@ impl<'a> Meter<'a> {
     ) -> Self {
         Self {
             factory,
+            guard: budget::Guard::default(),
             job,
             stage,
             iteration: iteration + usize::from(stage == Stage::Develop),
             rework: through.is_some_and(|gate| stage <= gate),
         }
+    }
+    pub(super) fn with_budget(mut self, guard: budget::Guard) -> Self {
+        self.guard = guard;
+        self
     }
     pub fn measure<T>(
         &self,
@@ -59,7 +65,17 @@ impl<'a> Meter<'a> {
         name: &str,
         run: impl FnOnce() -> Result<T>,
     ) -> (Result<T>, Operation) {
-        let (result, mut op) = timeline::measure(role, name, run);
+        let admission = if name == "model" {
+            self.guard.reserve(self.factory, self.job)
+        } else if name != "github" && self.guard.expired() {
+            Err(anyhow!("Истёк общий срок задачи"))
+        } else {
+            Ok(None)
+        };
+        let (reservation, (result, mut op)) = match admission {
+            Ok(id) => (id, timeline::measure(role, name, run)),
+            Err(error) => (None, timeline::measure(role, "budget", || Err(error))),
+        };
         op.stage = Some(self.stage);
         op.iteration = Some(self.iteration);
         op.rework = self.rework;
@@ -67,10 +83,21 @@ impl<'a> Meter<'a> {
         // another worker is still running. Record before sending the result.
         let saved = (|| -> Result<()> {
             let db = self.factory.db()?;
-            db.execute(
+            let tx = engine::transaction(&db)?;
+            if let Some(id) = reservation {
+                ensure!(
+                    tx.execute(
+                        "DELETE FROM dev_reservations WHERE job=? AND id=?",
+                        params![self.job, id]
+                    )? == 1,
+                    "Резерв утрачен"
+                );
+            }
+            tx.execute(
                 "INSERT INTO dev_usage(id,job,doc) VALUES(?,?,?)",
                 params![op.id, self.job, serde_json::to_vec(&op)?],
             )?;
+            tx.commit()?;
             Ok(())
         })();
         if saved.is_err() {

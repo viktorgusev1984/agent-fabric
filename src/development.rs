@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 mod adaptation;
 mod admission;
 pub(crate) mod analytics;
+mod budget;
 mod context_guard;
 mod cycle;
 mod delivery;
@@ -51,6 +52,8 @@ struct Policy {
     max_iterations: Option<usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     fix_checks: BTreeMap<String, regression::Suite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budget: Option<budget::Limits>,
 }
 impl Policy {
     // Older single-project files use exclude for arbitrary content markers,
@@ -73,6 +76,9 @@ fn policy() -> Result<Policy> {
 }
 fn validate_policy(p: &Policy) -> Result<()> {
     p.merge_policy().validate()?;
+    if let Some(budget) = p.budget {
+        budget.validate()?;
+    }
     for (id, suite) in &p.fix_checks {
         suite.validate(id)?;
     }
@@ -571,7 +577,9 @@ pub fn list_all(f: &Factory) -> Result<V> {
 pub fn status(f: &Factory, id: &str) -> Result<V> {
     let db = f.db()?;
     let j = job(&db, id)?;
-    Ok(j.view(&team(&db, &j.team)?))
+    let mut view = j.view(&team(&db, &j.team)?);
+    budget::Guard::for_job(&j)?.show(&db, id, &mut view)?;
+    Ok(view)
 }
 pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
     if action == "create" {
@@ -772,7 +780,12 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
         let w = Workspace::open(f, &p, &workspace_id)?;
         let stage = j.stage;
         let job_id = j.id.clone();
-        let meter = analytics::Meter::new(f, &job_id, stage, j.profile.through, j.iteration);
+        let guard = budget::Guard::for_job(&j)?;
+        // A merged PR still needs reconciliation after expiry.
+        if stage != Stage::Merge && guard.pause(&db, &mut j)? {
+            return Ok(());
+        }
+        let meter = analytics::Meter::new(f, &job_id, stage, j.profile.through, j.iteration).with_budget(guard);
         let result = cycle::step(&t, &mut j, &w, &db, meter);
         if j.profile.through.is_some_and(|gate| j.stage > gate) {
             j.profile.through = None;
@@ -960,6 +973,7 @@ mod tests {
             protected: vec![],
             max_iterations: None,
             fix_checks: BTreeMap::new(),
+            budget: None,
             exclude: vec!["src/private/".into(), "src/local.rs".into()],
         };
         assert!(validate_policy(&p).is_ok());
@@ -1023,6 +1037,7 @@ mod tests {
             protected: vec![],
             max_iterations: None,
             fix_checks: BTreeMap::new(),
+            budget: None,
             exclude: vec![],
         };
         assert!(clone_team(&db, "source", &p).is_err());
@@ -1106,6 +1121,7 @@ mod tests {
             protected: vec![],
             max_iterations: None,
             fix_checks: BTreeMap::new(),
+            budget: None,
             exclude: vec![],
         };
         let legacy_index = "CREATE UNIQUE INDEX IF NOT EXISTS one_active_job

@@ -435,6 +435,7 @@ mod tests {
             protected: vec![],
             max_iterations: None,
             fix_checks: BTreeMap::new(),
+            budget: None,
             exclude: vec!["private-marker".into()],
         };
         let w = Workspace::open(&factory, &p, "job")?;

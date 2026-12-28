@@ -1,11 +1,11 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
 import {correction,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
-import {deliveryTerms,type MergePolicy,type Summary} from './timeline.js';
+import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
-type Team={lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
-type Index={target:{repository:string;base:string;paths:string[];merge:MergePolicy;max_iterations:number|null;fix_checks?:FixChecks}|null;teams:Team[]};
+type Team={lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
+type Index={target:{repository:string;base:string;paths:string[];merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
@@ -609,6 +609,11 @@ btn('navigation').onclick=()=>{
   const button=btn('navigation');
   button.setAttribute('aria-expanded',String(button.getAttribute('aria-expanded')!=='true'));
 };
+function showBadges(j?:Job){
+  const values=j?['Итерация '+j.iteration,...budgetBadges(j),(j.merged||j.head)?.slice(0,8)]:[];
+  if(j?.improvement)values.push(j.improvement.auto_merge?j.target?.merge?.mode==='manual'?'Слияние владельцем':'Автослияние в GitHub включено':'Только локальный коммит');
+  el('badges').replaceChildren(...values.filter(Boolean).map(s=>node('span',s)));
+}
 function conversation(t:Team,j?:Job){
   const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
   el('candidate').hidden=!j?.patch;
@@ -617,7 +622,7 @@ function conversation(t:Team,j?:Job){
   const link=el('pr') as HTMLAnchorElement;link.hidden=!j?.url;
   if(j?.url){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
   else{link.removeAttribute('href');link.textContent=''}
-  el('badges').replaceChildren(...(j?['Итерация '+j.iteration,j.remaining_iterations===undefined?'':'Осталось итераций · '+j.remaining_iterations,(j.merged||j.head)?.slice(0,8)].filter(Boolean).map(s=>node('span',s)):[]),...(j?.improvement?[node('span',j.improvement.auto_merge?j.target?.merge?.mode==='manual'?'Слияние владельцем':'Автослияние в GitHub включено':'Только локальный коммит')]:[]));
+  showBadges(j);
   const feed=el('feed');
   const end=feed.scrollHeight-feed.clientHeight-feed.scrollTop<35||job?.id!==j?.id;
   feed.replaceChildren(...(j?.history??[]).map(e=>{
@@ -668,7 +673,7 @@ function conversation(t:Team,j?:Job){
     el('consent').textContent=locked?'При публикации уточнения недоступны.':!start?'Команда пересмотрит критерии с учётом сообщения.':
       picker.required&&!target?'Выберите проект для новой задачи.':
       active&&!Object.keys(checks).length?'В проекте нет проверок исправлений. Добавьте согласованную проверку в fix_checks.':
-      (selected?'Критерии · '+selected.criteria.join(' · ')+'. ':'')+'Передать требования и нужные файлы '+(t.lead_model?'моделям '+t.model.model+' и '+t.lead_model:'модели')+'. '+(target??t).repository+' · '+(target??t).base+'. '+deliveryTerms(destination?.merge)+(destination?.max_iterations?' Лимит итераций · '+destination.max_iterations:'');
+      (selected?'Критерии · '+selected.criteria.join(' · ')+'. ':'')+'Передать требования и нужные файлы '+(t.lead_model?'моделям '+t.model.model+' и '+t.lead_model:'модели')+'. '+(target??t).repository+' · '+(target??t).base+'. '+deliveryTerms(destination?.merge)+budgetTerms(destination?.budget)+(destination?.max_iterations?' Лимит итераций · '+destination.max_iterations:'');
   };
   intent.onchange=picker.onchange=select('category').onchange=select('fixCheck').onchange=choose;
   choose();
@@ -888,6 +893,9 @@ async function init(){
     if(!document.hidden)notify();
     else if(timer)step(cursor);
   });
-  setInterval(notify,2500);
+  setInterval(()=>{
+    if(!document.hidden&&job?.deadline_ms&&['running','paused'].includes(job.state))showBadges(job);
+    notify();
+  },2500);
 }
 void init().catch(e=>el('error').textContent=String(e));

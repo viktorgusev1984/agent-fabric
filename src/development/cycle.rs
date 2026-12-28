@@ -1522,6 +1522,7 @@ fn main() {
             protected: vec![],
             max_iterations: None,
             fix_checks: BTreeMap::new(),
+            budget: None,
             exclude: vec![],
         };
         let Some(root) = std::env::var_os("FABRIC_CYCLE_TEST_ROOT") else {
