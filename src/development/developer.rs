@@ -3,7 +3,7 @@ use super::*;
 use specialists::Setup;
 use temporary_workers::Files;
 
-fn materialize(dir: &Path, files: &Files) -> Result<()> {
+pub(super) fn materialize(dir: &Path, files: &Files) -> Result<()> {
     for (name, body) in files {
         ensure!(
             workspace::valid(name) && body.len() <= workspace::FILE_CONTEXT_BYTES,
@@ -87,10 +87,38 @@ pub(super) fn single(
 ) -> Result<V> {
     let mut task = data.clone();
     task["skills"] = setup.instructions();
-    cycle::ask_in_project(model, rule, &task, project)
+    let rule = consultation::instruction(rule, data);
+    cycle::ask_in_project(model, &rule, &task, project)
 }
 
-pub(super) fn write(model: &V, setup: &Setup, data: &V, scope: &str) -> Result<V> {
+fn prepare(dir: &Path, ctx: &mut V, project: &Files) -> Result<(Files, Files)> {
+    let files: Files = serde_json::from_value(ctx["files"].take())?;
+    let mut dependencies: Files = ctx
+        .get("read_only_dependencies")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    // Only name explicit handoffs in the prompt. The rest is discoverable via tools.
+    ctx["files"] = json!(files.keys().collect::<Vec<_>>());
+    ctx["read_only_dependencies"] = json!(dependencies.keys().collect::<Vec<_>>());
+    for (name, body) in project {
+        if !files.contains_key(name) && !dependencies.contains_key(name) {
+            dependencies.insert(name.clone(), body.clone());
+        }
+    }
+    materialize(dir, &files)?;
+    materialize(dir, &dependencies)?;
+    Ok((files, dependencies))
+}
+
+pub(super) fn write(
+    model: &V,
+    setup: &Setup,
+    data: &V,
+    scope: &str,
+    project: &Files,
+) -> Result<V> {
     setup.validate("developer")?;
     outbound::check(data)?;
     let dir = tempfile::tempdir()?;
@@ -100,31 +128,27 @@ pub(super) fn write(model: &V, setup: &Setup, data: &V, scope: &str) -> Result<V
     } else {
         &mut task["context"]
     };
-    let files: Files = serde_json::from_value(ctx["files"].take())?;
-    let dependencies: Files = ctx
-        .get("read_only_dependencies")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
-    materialize(dir.path(), &files)?;
-    materialize(dir.path(), &dependencies)?;
-    ctx["files"] = json!(files.keys().collect::<Vec<_>>());
-    ctx["read_only_dependencies"] = json!(dependencies.keys().collect::<Vec<_>>());
+    let (files, dependencies) = prepare(dir.path(), ctx, project)?;
     let rule = format!(
-        "{scope} Use read_file to inspect the assignment and directly edit only files listed in files. Never edit read_only_dependencies. Re-read changes, verify against the criteria and address feedback. Do not disable tests. The coordinator runs project checks separately. After edits end with a short plain text summary, no patch or code. Only if the assigned files already satisfy every criterion, return {{\"ready\":true}}."
+        "{scope} Use glob, grep_search and read_file as granted to inspect project sources and imports in the current directory. Only paths in files are editable. All other paths, including read_only_dependencies, are for reading only. Request extra files only if an edit is required. Re-read changes, verify against the criteria and address feedback. Do not disable tests. The coordinator runs project checks separately. After edits end with a short plain text summary, no patch or code. Only if the assigned files already satisfy every criterion, return {{\"ready\":true}}."
     );
+    let rule = consultation::instruction(&rule, data);
     let answer = harness::developer::run(model, dir.path(), &prompt(setup, &task, &rule), setup)?;
     let edits = collect(dir.path(), &files, &dependencies)?;
     outbound::check(&json!(answer))?;
     if edits.is_empty() {
-        let request = provider::object(answer.trim())?;
+        let request = provider::object(answer.trim())
+            .context("Нет правок. Ожидался JSON с подтверждением готовности или запросом файлов")?;
         ensure!(
-            request.get("files").is_some() || request == json!({"ready":true}),
+            request.get("files").is_some() || request.get("ask_lead").is_some() || request == json!({"ready":true}),
             "Нет правок или явного подтверждения готовности"
         );
         return Ok(request);
     }
+    ensure!(
+        !provider::object(answer.trim()).is_ok_and(|v| v.get("ask_lead").is_some()),
+        "Вопрос руководителю нужно задать отдельно от правок"
+    );
     ensure!(
         temporary_workers::valid_text(&answer),
         "Нужно краткое описание правки"
@@ -156,24 +180,78 @@ pub(super) fn inspect(
             ctx["files"] = json!(files.keys().collect::<Vec<_>>());
         }
     }
+    let rule = consultation::instruction(rule, data);
     let rule = format!(
         "Read-only assignment. Use available evidence and files. End with exactly one JSON object. {rule}"
     );
     let answer = harness::developer::run(model, dir, &prompt(setup, &task, &rule), setup)?;
-    let v = provider::object(
-        answer
-            .trim()
-            .trim_start_matches("\x60\x60\x60json")
-            .trim_end_matches("\x60\x60\x60")
-            .trim(),
-    )?;
+    let review = data["task"]["criteria"].is_array()
+        && data["context"]["patch"].is_string()
+        && data["context"]["check_exit"] == 0;
+    let v = inspect_result(&answer, review)?;
     outbound::check(&v)?;
     Ok(v)
+}
+
+// Some clients prepend a prose summary to the final verdict. Accept only one
+// complete, terminal JSON fence for reviews. Never pick between competing answers.
+fn inspect_result(answer: &str, review: bool) -> Result<V> {
+    let answer = answer.trim();
+    let fence = "\x60\x60\x60";
+    if answer.starts_with('{') {
+        return provider::object(answer);
+    }
+    if let Some((prefix, body)) = answer.split_once("\x60\x60\x60json")
+        && (prefix.is_empty() || (review && prefix.ends_with('\n')))
+        && !prefix.contains(['{', '}']) && !prefix.contains(fence)
+        && let Some(json) = body.strip_suffix(fence)
+        && !json.contains(fence)
+    {
+        return provider::object(json.trim());
+    }
+    provider::object(answer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_single_terminal_review_verdict_is_eligible() -> Result<()> {
+        let verdict = json!({"verdicts":[false,true],"reason":"missing test"});
+        let block = format!("\x60\x60\x60json\n{verdict}\n\x60\x60\x60");
+        assert_eq!(inspect_result(&block, false)?, verdict);
+        assert_eq!(inspect_result(&format!("Summary\n{block}"), true)?, verdict);
+        assert!(inspect_result(&format!("Summary\n{block}"), false).is_err());
+        assert!(inspect_result(&format!("{block}\n{block}"), true).is_err());
+        assert!(inspect_result(&format!("{verdict}\n{block}"), true).is_err());
+        assert!(inspect_result(&format!("{block}\ntrailer"), true).is_err());
+        assert!(inspect_result(&format!("Summary\n{verdict}"), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn developer_reads_imports_without_expanding_the_write_set() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut ctx = json!({"files":{"web/view.ts":"current"},
+            "read_only_dependencies":{"web/base.ts":"accepted"}});
+        let project = Files::from([
+            ("web/view.ts".into(), "old".into()),
+            ("web/base.ts".into(), "old".into()),
+            ("web/timeline.ts".into(), "dependency".into()),
+        ]);
+        let (files, deps) = prepare(root, &mut ctx, &project)?;
+        assert_eq!(ctx["files"], json!(["web/view.ts"]));
+        assert_eq!(ctx["read_only_dependencies"], json!(["web/base.ts"]));
+        assert_eq!(fs::read_to_string(root.join("web/base.ts"))?, "accepted");
+        assert_eq!(fs::read_to_string(root.join("web/timeline.ts"))?, "dependency");
+        fs::write(root.join("web/view.ts"), "after")?;
+        assert_eq!(collect(root, &files, &deps)?[0]["old"], "current");
+        fs::write(root.join("web/timeline.ts"), "oops")?;
+        assert!(collect(root, &files, &deps).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "explicit live CLI profile required"]
     fn native_review_smoke() -> Result<()> {
@@ -218,6 +296,7 @@ mod tests {
                 &Setup::standard("developer"),
                 &test,
                 "Correct the bug.",
+                &Files::new(),
             )?;
             let session = activity::session().unwrap();
             let usage = overview::take_breakdown();

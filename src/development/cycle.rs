@@ -1,5 +1,6 @@
 use super::*;
 use Stage::*;
+use consultation::{Desk, Reply};
 
 pub fn ask(model: &V, rule: &str, data: &V) -> Result<V> {
     ask_in_project(model, rule, data, None)
@@ -48,7 +49,7 @@ impl Job {
             .then(|| hash(&json!([self.base, self.tree, self.stage, reason])));
         let repeated = rejection.as_ref().is_some_and(|key| {
             self.history.iter().rev()
-                .take_while(|event| event["role"] != "owner")
+                .take_while(|event| event["role"] != "owner" || event["kind"] == "recommendation")
                 .any(|event| event["rejection"].as_str() == Some(key.as_str()))
         });
         if matches!(self.stage, Check | Test | Critic | Merge) {
@@ -151,7 +152,7 @@ fn review_reason(j: &Job) -> Option<&str> {
     j.history
         .iter()
         .rev()
-        .take_while(|event| event["role"] != "owner" && event["role"] != "github")
+        .take_while(|event| (event["role"] != "owner" || event["kind"] == "recommendation") && event["role"] != "github")
         .filter(|event| event["role"] != "system" && event["kind"] == "rework")
         .find_map(|event| event["text"].as_str()?.strip_prefix("На доработку. "))
 }
@@ -164,7 +165,7 @@ fn baseline_summary(j: &Job) -> Option<&str> {
     j.history
         .iter()
         .rev()
-        .filter(|event| event["role"] == BASELINE_ROLE)
+        .filter(|event| event["role"] == BASELINE_ROLE && event["kind"] != "consultation")
         .filter_map(|event| event["text"].as_str())
         .find(|text| *text != BASELINE_START)
 }
@@ -293,6 +294,7 @@ fn finish_baseline(j: &mut Job, run: impl FnOnce(&mut Job) -> Result<&'static st
         "Входную проверку можно завершить только на исходной базе до разработки"
     );
     let verdict = run(j)?;
+    if !pending_baseline(j) { return Ok(()); }
     let worker = j
         .workers
         .get_mut("reproduce")
@@ -409,26 +411,27 @@ fn run_baseline(
             job.pending_operations.push(op);
             result.map(|r| (r.ok, r.summary))
         },
-        |job, ok, output| assess_baseline(t, job, meter, ok, output),
+        |job, ok, output| assess_baseline(t, job, db, meter, ok, output),
     )
 }
 
-fn assess_baseline(t: &Team, j: &mut Job, meter: analytics::Meter, ok: bool, output: &str) -> V {
+fn assess_baseline(t: &Team, j: &mut Job, db:&Connection, meter: analytics::Meter, ok: bool, output: &str) -> V {
     let data = json!({
         "specialist":BASELINE_ROLE,
         "brief":t.roles["tester"],
         "task":{"owner_messages":j.messages,"criteria":j.requirements},
         "context":{"check_exit":if ok { 0 } else { 1 },"check_output":output}
     });
-    let (review, op) = meter.measure(BASELINE_ROLE, "model", || {
+    let desk = Desk::new(t,j,meter);
+    let review = desk.run(BASELINE_ROLE, data, None, |event| event.record(j, db), |data| {
         let rule = r#"Assess the actual baseline project check against the original defect described in owner_messages. Return {"reproduced":false,"related":null,"evidence":""}. Set related to true only for a failure directly demonstrating the reported defect, false for an unrelated failure, null for insufficient information. Successful checks, infrastructure failures and generic failure markers never prove reproduction. Set reproduced to true only for a failed check with a directly related, specific diagnostic. In that case evidence must be exactly one complete line copied verbatim from check_output, without its line ending, at most 500 ASCII characters. Two formats are supported. First, "FAIL add(2,3): expected 5, got -1". The subject must be an explicit test_name or a function call name() or name(1,-2), using ASCII identifiers beginning with a letter. Arguments and both values must be canonical decimal signed 64-bit integers without leading zeros or plus signs. Expected and observed values must differ. Second, for Rust libtest copy the exact "assertion failed: expression" line immediately after a named test panic at a Rust source location. The same test must appear in the failures list with a FAILED test result. Never construct or normalize evidence. Bare comparisons, standalone assertions, exceptions, counts, summaries, exit codes, environment errors, truncated lines and all other formats are insufficient. Do not propose or execute commands."#;
         if meter.native(&t.model) {
-            developer::inspect(&t.model, &t.setup("tester"), &data, rule, None)
+            developer::inspect(&t.model, &t.setup("tester"), data, rule, None)
         } else {
-            developer::single(&t.model, &t.setup("tester"), &data, rule, None)
+            developer::single(&t.model, &t.setup("tester"), data, rule, None)
         }
     });
-    j.pending_operations.push(op);
+    desk.finish(j);
     review.unwrap_or(V::Null)
 }
 
@@ -535,7 +538,7 @@ fn review_return(
         "completed_parts":j.adaptation.completed.iter().map(|n| n+1).collect::<Vec<_>>(),
     });
     let (result, op) = meter.measure("lead", "model", || {
-        let rule = r#"Review the rejection against the criteria and current patch. Give concrete correction instructions and verification steps to the existing assignees. Keep the task together and preserve completed_parts (1-based). Do not change criteria, assignments or scope. Return {"instructions":"..."} or, if essential information is missing, {"question":"..."}. Use at most 4096 bytes."#;
+        let rule = r#"Review the rejection against the criteria and current patch. Give concrete correction instructions and verification steps to the existing assignees. Keep the task together and preserve completed_parts (1-based). Do not change criteria, assignments or scope. Return only {"instructions":"..."} or, if essential information is missing, only {"question":"..."}. Write up to three short sentences in Russian, under 500 characters total. Do not repeat the feedback or include code."#;
         let mut data = json!({"specialist":"lead","brief":t.roles["lead"],"task":request,"context":context});
         let model = j.lead_model(t);
         let reply = if meter.native(model) {
@@ -547,9 +550,10 @@ fn review_return(
         let question = reply.get("question").is_some();
         let field = if question { "question" } else { "instructions" };
         let message = text(&reply[field])?.trim();
+        ensure!(!message.is_empty(), "Пустой ответ руководителя по доработке");
         ensure!(
-            !message.is_empty() && message.len() <= 4096,
-            "Нужны указания руководителя по доработке"
+            message.len() <= 4096,
+            "Ответ руководителя по доработке превысил 4096 байт"
         );
         Ok((question, message.to_owned()))
     });
@@ -669,6 +673,12 @@ fn develop(
         // Only model I/O runs concurrently. One coordinator owns the index and
         // persists accepted trees with compare-and-swap on the job revision.
         let mut errors = vec![];
+        let project = if requests.iter().any(|r| meter.native(j.developer_model(t, r.0))) {
+            w.session_sources()?
+        } else {
+            BTreeMap::new()
+        };
+        let desk = Desk::new(t, j, meter);
         let mut handoffs = vec![];
         let mut unavailable = false;
         std::thread::scope(|scope| -> Result<()> {
@@ -677,22 +687,30 @@ fn develop(
                 let sender = send.clone();
                 let key = j.adaptation.role(i);
                 let model = j.developer_model(t, i).clone();
+                let project = &project;
+                let desk = &desk;
                 scope.spawn(move || {
-                    let reply = meter.measure(&key, "model", || {
+                    let reply = desk.run(&key, payload, Some(project), |event| sender.send(Reply::Progress(event)).map_err(|_|anyhow!("Этап завершён")), |payload| {
                         if meter.native(&model) {
-                            developer::write(&model, &t.setup("developer"), &payload, scope_rule)
+                            developer::write(&model, &t.setup("developer"), payload, scope_rule, project)
                         } else {
-                            developer::single(&model, &t.setup("developer"), &payload, &instruction, None)
+                            developer::single(&model, &t.setup("developer"), payload, &instruction, None)
                         }
                     });
-                    let _ = sender.send((i, reply));
+                    let _ = sender.send(Reply::Done(i, reply));
                 });
             }
             drop(send);
-            for (i, (response, op)) in recv {
-                j.pending_operations.push(op);
+            for message in recv {
+                let (i, response) = match message {
+                    Reply::Progress(event) => { event.record(j, db)?; continue; }
+                    Reply::Done(i, response) => (i, response),
+                };
                 let role = j.adaptation.role(i);
                 j.adaptation.running.retain(|p| *p != i);
+                if response.is_err() && desk.redirected() {
+                    continue;
+                }
                 unavailable |= response.is_err();
                 let result = response.and_then(|v| -> Result<()> {
                     if split && j.improvement.is_none() {
@@ -792,6 +810,7 @@ fn develop(
             }
             Ok(())
         })?;
+        if desk.finish(j) { return Ok(()); }
         // Диагностика параллельной разработки детерминирована: сообщения
         // сортируются по возрастанию индекса части до объединения.
         let joined_errors = joined_development_errors(errors);
@@ -839,7 +858,7 @@ fn develop(
             .history
             .iter()
             .rev()
-            .take_while(|e| e["role"] != "owner")
+            .take_while(|e| e["role"] != "owner" || e["kind"] == "recommendation")
             .any(|e| e["kind"] == "empty_patch");
         if retried {
             j.state = "paused".into();
@@ -969,12 +988,21 @@ pub(super) fn step(
     }
     // The factory creation conversation is not a feature request.
     let mut request = json!({"owner_messages":j.messages});
+    if let Some(note) = j.recommendation() {
+        request["owner_advice"] = json!(note);
+    }
     if let Some(suite) = suite {
         suite.check_outbound(w)?;
         request["fix_check"] = suite.public();
     }
     if j.stage != Plan {
         request["criteria"] = json!(j.requirements);
+    }
+    if let Some(event) = j.history.iter().rev()
+        .take_while(|e| e["role"] != "owner" || e["kind"] == "recommendation")
+        .find(|e| e["kind"] == "redirect" || e["kind"] == "rework")
+        .filter(|e| e["target"] == json!(j.stage)) {
+        request["lead_guidance"] = event["guidance"].clone();
     }
     let ask_role =
         |role: &str, instruction: &str, context: V, project: Option<&tempfile::TempDir>| {
@@ -992,7 +1020,7 @@ pub(super) fn step(
         Plan if pending_baseline(j) => {
             // Используем сохранённый план, не обращаясь к руководителю повторно.
             finish_baseline(j, |job| run_baseline(t, job, w, db, meter))?;
-            j.stage = Develop;
+            if !j.requirements.is_empty() { j.stage = Develop; }
         }
         Plan => {
             let project = w.lead_project(j.lead_model(t))?;
@@ -1008,7 +1036,7 @@ pub(super) fn step(
             let (response, op) = meter.measure("lead", "model", || {
                 ask_role(
                     "lead",
-                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. If task.fix_check is present, copy its criteria verbatim in order and omit reproduce. If these criteria do not cover the owner request, ask a question instead. Otherwise decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Default to a single developer for a complete change including its callers and tests. Neither file count nor past stalls are reasons to split. Each extra assignment starts another CLI. Developers work concurrently, each seeing only their assigned files. Only for independent outcomes that can each be verified separately, explicitly group the files by outcome in "parts":[["a"],["b"]] with 2 to 4 non-empty groups covering the selection exactly. Keep each change together with its tests and documentation, including during rework. Never partition by path, size or position. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. Omit parts for a single developer. Only for a distinct additional risk, invite up to two independent read-only reviewers via "specialists":[{"title":"short Russian specialty","instructions":"specific review focus","setup":{...}}]. Choose their skills, tools and limits from catalog. Omit if the team covers the risk. If essential information is absent return {"question":"..."}."#,
+                    r#"Use lead_guidance if provided to correct the plan without changing the owner goal. Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. If task.fix_check is present, copy its criteria verbatim in order and omit reproduce. If these criteria do not cover the owner request, ask a question instead. Otherwise decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Default to a single developer for a complete change including its callers and tests. Neither file count nor past stalls are reasons to split. Each extra assignment starts another CLI. Each developer may edit only their assignment. Native developers can inspect other permitted sources with tools. Only for independent outcomes that can each be verified separately, explicitly group the files by outcome in "parts":[["a"],["b"]] with 2 to 4 non-empty groups covering the selection exactly. Keep each change together with its tests and documentation, including during rework. Never partition by path, size or position. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. Omit parts for a single developer. Only for a distinct additional risk, invite up to two independent read-only reviewers via "specialists":[{"title":"short Russian specialty","instructions":"specific review focus","setup":{...}}]. Choose their skills, tools and limits from catalog. Omit if the team covers the risk. If essential information is absent return {"question":"..."}."#,
                     json!({"catalog":specialists::catalog(),"team":t.setups,"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":allowed,"previous_error":j.feedback}),
                     project.directory.as_ref(),
                 )
@@ -1059,7 +1087,7 @@ pub(super) fn step(
             if suite.is_none() {
                 plan_baseline(j, &v, |job| run_baseline(t, job, w, db, meter))?;
             }
-            j.stage = Develop;
+            if !j.requirements.is_empty() { j.stage = Develop; }
         }
         Develop if j.needs_recovery() => {
             // Recovery already starts with a lead decision.
@@ -1209,6 +1237,8 @@ pub(super) fn step(
             j.workers.insert(stage_key.to_string(), V::Array(workers));
             j.save(db)?;
             let requirement_count = j.requirements.len();
+            let sources = std::sync::OnceLock::new();
+            let desk = Desk::new(t, j, meter);
             let mut rejections = Vec::new();
             let mut hints = vec![];
             let mut errors = Vec::new();
@@ -1255,24 +1285,39 @@ pub(super) fn step(
                     }
                     .clone();
                     let mut data = data;
-                    if meter.native(&model) {
-                        data["context"]["files"] =
-                            json!(w.recovery_snapshot(focus.as_ref().unwrap_or(&j.files))?);
-                    }
+                    let project = if meter.native(&model) {
+                        let assigned = w.recovery_snapshot(focus.as_ref().unwrap_or(&j.files))?;
+                        data["context"]["files"] = json!(assigned.keys().collect::<Vec<_>>());
+                        let dir = tempfile::tempdir()?;
+                        let sources = sources.get_or_init(|| w.session_sources());
+                        developer::materialize(dir.path(), sources.as_ref().map_err(|e| anyhow!("{e}"))?)?;
+                        Some(dir)
+                    } else {
+                        None
+                    };
+                    let desk = &desk;
+                    let snapshot = sources.get().and_then(|files| files.as_ref().ok());
                     scope.spawn(move || {
-                        let reply = meter.measure(key, "model", || {
+                        let reply = desk.run(key, data, snapshot, |event| sender.send(Reply::Progress(event)).map_err(|_|anyhow!("Этап завершён")), |data| {
                             if meter.native(&model) {
-                                developer::inspect(&model, &setup, &data, &instruction, None)
+                                developer::inspect(&model, &setup, data, &instruction, project.as_ref())
                             } else {
-                                developer::single(&model, &setup, &data, &instruction, None)
+                                developer::single(&model, &setup, data, &instruction, None)
                             }
                         });
-                        let _ = sender.send((idx, reply));
+                        let _ = sender.send(Reply::Done(idx, reply));
                     });
                 }
                 drop(send);
-                for (idx, (response, op)) in recv {
-                    j.pending_operations.push(op);
+                for message in recv {
+                    let (idx, response) = match message {
+                        Reply::Progress(event) => { event.record(j, db)?; continue; }
+                        Reply::Done(idx, response) => (idx, response),
+                    };
+                    // A lead redirect is a handoff, not a failed verdict.
+                    if response.is_err() && desk.redirected() {
+                        continue;
+                    }
                     let role = &reviewers[idx].0;
                     let review = response.and_then(|v| {
                         if accepted(&v, requirement_count)? {
@@ -1311,6 +1356,7 @@ pub(super) fn step(
                 }
                 return Ok(());
             }
+            if desk.finish(j) { return Ok(()); }
             // Invalid or unavailable reviews must retry the same stage, never
             // discard the patch or count as an approval.
             ensure!(errors.is_empty(), "{}", errors.join("\n"));
@@ -1515,6 +1561,41 @@ mod tests {
             next.rework("tester", if change == "reason" { "wrong format" } else { "missing zero" });
             assert_eq!(next.state == "paused", change == "same");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resume_advises_without_invalidating_review_or_replanning() -> Result<()> {
+        let mut j = sample_job();
+        j.tree = "saved".into();
+        j.stage = Critic;
+        j.requirements = vec!["criterion".into()];
+        j.tests = "passed".into();
+        j.rework("critic", "add regression");
+        j.state = "paused".into();
+        let files = j.files.clone();
+        let messages = j.messages.clone();
+        assert!(j.resume(&json!({"message":" "})).is_err());
+        j.resume(&json!({"message":" check the clock "}))?;
+        assert_eq!(j.state, "running");
+        assert_eq!(j.stage, Develop);
+        assert!(j.adaptation.awaiting_lead);
+        assert_eq!(j.tree, "saved");
+        assert_eq!(j.requirements, ["criterion"]);
+        assert_eq!(j.files, files);
+        assert_eq!(j.tests, "passed");
+        assert_eq!(j.messages, messages);
+        assert_eq!(j.feedback, "add regression");
+        assert_eq!(review_reason(&j), Some("add regression"));
+        assert_eq!(j.recommendation(), Some("check the clock"));
+        assert!(j.resume(&json!({})).is_err());
+        j.log("owner", "new criteria");
+        assert!(j.recommendation().is_none());
+        j.stage = Merge;
+        j.state = "paused".into();
+        assert!(j.resume(&json!({"message":"change it"})).is_err());
+        j.resume(&json!({}))?;
+        assert_eq!(j.stage, Merge);
         Ok(())
     }
 

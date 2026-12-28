@@ -2456,16 +2456,24 @@ for(const name of ['read_file','grep_search','glob','edit','write_file','run_she
 emit({type:'system',subtype:'init',model:'local',tools});
 const assistant=b=>emit({type:'assistant',message:{model:'local',content:[b]}});
 let turns=1;
-function call(name){
+function call(name,missing=false){
   const id=String(turns++);
-  assistant({type:'tool_use',name,id,input:{path:'index.ts'}});
-  emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:false}]}});
+  assistant({type:'tool_use',name,id,input:{file_path:missing?'missing.ts':'index.ts'}});
+  emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:missing,content:missing?'file_not_found':'ok'}]}});
 }
-call('read_file');
 const lead=role==='lead',writer=role==='developer';
+const asking=writer&&!assignment.lead_reply,consulting=lead&&assignment.context.requester;
+call('read_file',asking);
+assert.equal(fs.readFileSync('extra.ts','utf8'),'untouched');
 assert.equal(fs.readFileSync('index.ts','utf8'),lead||writer?'initial':'fixed');
-if(writer){call('edit');fs.writeFileSync('index.ts','fixed');call('read_file')}
-const result=lead?JSON.stringify(${JSON.stringify(plan)}):writer?'Fixed addition':JSON.stringify({verdicts:[true],reason:'checked'});
+if(consulting)assert.equal(assignment.context.last_tool_error.file,'missing.ts');
+if(writer&&!asking){
+  assert.equal(assignment.lead_reply.message,'Read index.ts');
+  call('edit');fs.writeFileSync('index.ts','fixed');call('read_file');
+}
+const result=asking?JSON.stringify({ask_lead:'Which file?'})
+  :consulting?JSON.stringify({action:'advise',message:'Read index.ts'})
+  :lead?JSON.stringify(${JSON.stringify(plan)}):writer?'Fixed addition':JSON.stringify({verdicts:[true],reason:'checked'});
 assistant({type:'text',text:result});
 emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_denials:[],result,
   usage:{input_tokens:100,cache_read_input_tokens:50,output_tokens:8}});
@@ -2476,7 +2484,11 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   const job=await request('api/factories/start',{team:created.id,message:'fix index.ts'});
   const done=await until(job.id,j=>j.state==='merged');
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
-  const edit=ops.find((o:any)=>o.role==='developer');
+  const [blocked,edit]=ops.filter((o:any)=>o.role==='developer');
+  assert.equal(blocked.session.incidents[0].file,'missing.ts');
+  assert.match(blocked.session.incidents[0].reason,/Файл не найден/);
+  assert.ok(done.history.some(e=>e.kind==='consultation'&&e.recipient==='developer'));
+  assert.equal(done.iteration,1);
   assert.equal(edit.session.turns,4);
   assert.deepEqual(edit.session.tools.map((x:any)=>x.name),['read_file','edit','read_file']);
   assert.equal(edit.cached_tokens,50);
@@ -2960,4 +2972,107 @@ test('R21 settles reservations before review and allows delivery of the last pai
   assert.equal(done.remaining_micros,0);
   assert.equal(done.reserved_micros,0);
   assert.equal(calls.length,5);
+});
+
+test('lead consultation keeps the assignment, meters replies and resumes only the requester',async t=>{
+  const {answers,calls,request,until,git}=await developmentFixture(t);
+  const pass={verdicts:[true],reason:'ok'};
+  const advice={action:'advise',message:'Check the input format'};
+  const question={ask_lead:'Which format?'};
+  const review=(data:any)=>JSON.stringify(data.specialist==='auditor'?question:pass);
+  // A concurrent critic can arrive before or after the auditor's consultation.
+  const reply=(data:any)=>data.specialist==='lead'?JSON.stringify(advice):
+    data.lead_reply?JSON.stringify(pass):review(data);
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review',auditor:'audit'}},
+    {criteria:['fixed'],files:['index.ts'],reproduce:true},
+    question,advice,{reproduced:false,related:null,evidence:''},
+    question,advice,{summary:'changed',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},
+    question,advice,pass
+  ].map(x=>JSON.stringify(x)),reply,reply,reply,reply);
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const done=await until(job.id,j=>j.state==='merged');
+  const steps=calls.slice(1).map(call=>JSON.parse(call.messages[1].content));
+  for(const key of ['tester#baseline','developer','tester','auditor']){
+    const [before,after,...extra]=steps.filter(d=>d.specialist===key);
+    assert.deepEqual(extra,[]);
+    assert.deepEqual(after,{...before,lead_reply:{question:question.ask_lead,message:advice.message}});
+    assert.ok(done.timeline.some(f=>f.workers.consultation?.[0].requester===key));
+    assert.ok(done.history.some(e=>e.kind==='consultation'&&e.recipient===key));
+  }
+  assert.equal(steps.filter(d=>d.specialist==='critic').length,1);
+  assert.equal(steps.filter(d=>d.specialist==='lead').length,5);
+  assert.equal(done.iteration,1);
+  assert.equal(done.workers.consultation,undefined);
+  const {ops}=await request('api/factories/'+job.id+'/usage');
+  assert.equal(ops.filter(o=>o.name==='model'&&o.seq&&o.cached_tokens===30).length,steps.length);
+  assert.equal(ops.filter(o=>o.name==='check'&&o.role==='tester#baseline').length,1);
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
+});
+
+test('lead consultation returns to testing then replans from the saved patch without skipping gates',async t=>{
+  const {answers,calls,request,until,git}=await developmentFixture(t);
+  const pass={verdicts:[true],reason:'ok'};
+  const question={ask_lead:'What needs correcting?'};
+  const back={action:'return',stage:'test',message:'Verify edge cases'};
+  const replan={action:'replan',message:'Check the final value'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['change'],files:['index.ts']},
+    {summary:'draft',edits:[{path:'index.ts',old:'initial',new:'draft'}]},
+    pass,question,back,question,replan,
+    {criteria:['final value'],files:['index.ts']},
+    {summary:'complete',edits:[{path:'index.ts',old:'draft',new:'fixed'}]},
+    pass,pass
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const done=await until(job.id,j=>j.state==='merged');
+  const steps=calls.slice(1).map(call=>JSON.parse(call.messages[1].content));
+  assert.deepEqual(steps.map(d=>d.specialist),['lead','developer','tester','critic','lead','tester','lead','lead','developer','tester','critic']);
+  assert.deepEqual(steps[4].task.allowed_returns,['develop','check','test']);
+  assert.equal(steps[5].task.lead_guidance,back.message);
+  assert.deepEqual(steps[5].context,steps[2].context);
+  assert.equal(steps[7].task.lead_guidance,replan.message);
+  assert.equal(steps[8].context.files['index.ts'],'draft');
+  assert.deepEqual(steps[10].task.criteria,['final value']);
+  assert.deepEqual(done.history.filter(e=>e.kind==='redirect').map(e=>e.target),['test','plan']);
+  for(const frame of done.timeline){
+    for(const stage of ['test','critic']){
+      assert.ok(!frame.workers[stage]?.some((w:any)=>w.status==='failed'),'redirect marked as failure');
+    }
+  }
+  assert.equal(done.iteration,2);
+  assert.deepEqual(done.messages,['fix index']);
+  const {ops}=await request('api/factories/'+job.id+'/usage');
+  assert.equal(ops.filter(o=>o.name==='check'&&o.role==='check#project').length,2);
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
+});
+
+test('lead consultation recovers an invalid answer after owner advice without resetting the task',async t=>{
+  const {answers,calls,request,until}=await developmentFixture(t);
+  const pass={verdicts:[true],reason:'ok'};
+  const advice={action:'advise',message:'Return a single verdict in JSON'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {question:'Where to look?'},
+    {criteria:['fixed'],files:['index.ts']},
+    {summary:'edit',edits:[{path:'index.ts',old:'initial',new:'fixed'}]}
+  ].map(x=>JSON.stringify(x)), 'malformed', ...[advice,pass,pass].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const pause=await until(job.id,j=>j.state==='paused');
+  const message='Look in index.ts';
+  await request('api/factories/resume',{job:job.id,rev:pause.rev,message});
+  const done=await until(job.id,j=>j.state==='merged');
+  const steps=calls.slice(1).map(call=>JSON.parse(call.messages[1].content));
+  assert.deepEqual(steps.map(d=>d.specialist),['lead','lead','developer','tester','lead','tester','critic']);
+  assert.equal(steps[1].task.owner_advice,message);
+  assert.equal(steps[4].context.requester,'tester');
+  assert.match(steps[4].context.question,/Невалидный JSON модели/);
+  assert.equal(steps[5].lead_reply.message,advice.message);
+  assert.deepEqual(steps[5].context,steps[3].context);
+  assert.deepEqual(done.messages,['fix index']);
+  assert.equal(done.iteration,1);
 });

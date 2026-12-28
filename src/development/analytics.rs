@@ -102,7 +102,7 @@ impl<'a> Meter<'a> {
             }
             tx.execute(
                 "INSERT INTO dev_usage(id,job,doc) VALUES(?,?,?)",
-                params![op.id, self.job, serde_json::to_vec(&op)?],
+                params![op.id, self.job, serde_json::to_vec(&op.analytics_value())?],
             )?;
             tx.commit()?;
             Ok(())
@@ -136,7 +136,7 @@ fn report(db: &Connection, j: &Job) -> Result<V> {
                 continue;
             }
             partial = true;
-            let mut item = json!(op);
+            let mut item = op.analytics_value();
             item["iteration"] = json!(frame.iteration);
             item["time"] = json!(frame.time);
             item["seq"] = json!(frame.seq);

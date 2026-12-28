@@ -1922,11 +1922,22 @@ pub(super) fn recover(
         ),
     );
     j.save(db)?;
+    let sources = std::sync::OnceLock::new();
+    let advice = j.recommendation().map(str::to_owned);
+    let desk = consultation::Desk::new(t, j, meter);
     let result = plan.observed_attempt(
         t,
         &snapshot,
         &feedback,
         &|_, rule, data, report| {
+            let mut advised;
+            let data = if let Some(note) = &advice {
+                advised = data.clone();
+                advised["owner_advice"] = json!(note);
+                &advised
+            } else {
+                data
+            };
             let assignment = &data["assignment"];
             let role = assignment["role"].as_str().unwrap_or("lead");
             let key = match assignment["slot"].as_u64() {
@@ -1955,7 +1966,13 @@ pub(super) fn recover(
                 } else {
                     None
                 };
-                let (response, op) = meter.measure(&key, "model", || {
+                let context = if role != "lead" && (meter.native(model) || meter.native(&lead_model)) {
+                    Some(sources.get_or_init(|| w.session_sources())
+                        .as_ref().map_err(|e| anyhow!("{e}"))?)
+                } else {
+                    None
+                };
+                desk.run(&key, data.clone(), context, |event| report(Event::Consultation(event)), |data| {
                     let setup = assignment
                         .get("setup")
                         .cloned()
@@ -1969,6 +1986,7 @@ pub(super) fn recover(
                                 &setup,
                                 data,
                                 "Complete only your assigned work.",
+                                context.context("Нет снимка проекта для разработки")?,
                             )
                         } else {
                             developer::inspect(model, &setup, data, rule, directory)
@@ -1976,13 +1994,19 @@ pub(super) fn recover(
                     } else {
                         developer::single(model, &setup, data, rule, directory)
                     }
-                });
-                report(Event::Operation(op))?;
-                response
+                })
             })
         },
-        &mut |event| parallel::report(j, w, db, event),
+        &mut |event| {
+            if desk.redirected() && !matches!(event, Event::Consultation(_)) {
+                return Ok(());
+            }
+            parallel::report(j, w, db, event)
+        },
     );
+    if desk.finish(j) {
+        return Ok(());
+    }
     j.workers.get_mut("recovery").unwrap()[0]["status"] =
         json!(if result.is_err() { "failed" } else { "passed" });
     let attempt = plan.attempts.len();

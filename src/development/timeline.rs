@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) const WINDOW: usize = 512;
 
-// Store usage and tool names/outcomes only, never arguments or tool output.
+// A failed read can reference a filtered project-relative path in the task replay.
 // An answered model request can still fail acceptance later.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Operation {
@@ -24,12 +24,79 @@ pub(super) struct Operation {
     breakdown: overview::TokenBreakdown,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<activity::Session>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     role: String,
     name: String,
     elapsed_us: u64,
     tokens: Option<u64>,
     cost_micros: Option<u64>,
     pub(super) ok: bool,
+}
+
+impl Operation {
+    pub(super) fn last_tool_error(&self) -> Option<&activity::Incident> {
+        self.session.as_ref()?.incidents.iter().rev()
+            .find(|incident| matches!(incident, activity::Incident::ToolError { .. }))
+    }
+
+    pub(super) fn analytics_value(&self) -> V {
+        let mut item = json!(self);
+        if let Some(events) = item.pointer_mut("/session/incidents").and_then(V::as_array_mut) {
+            for event in events {
+                if let Some(object) = event.as_object_mut() {
+                    object.remove("file");
+                }
+            }
+        }
+        item
+    }
+}
+
+// Never persist arbitrary stderr, exception details, model responses or tool arguments.
+fn diagnostic(name: &str, error: &anyhow::Error) -> String {
+    let message = error.to_string();
+    let reason = match message.as_str() {
+        "Nessy завершил сеанс с ошибкой"
+        | "Nessy отклонил доступ к инструменту"
+        | "Незавершённый сеанс Nessy"
+        | "Нарушена последовательность событий сеанса Nessy"
+        | "Набор инструментов Nessy не совпадает с назначением"
+        | "Разработчик не прочитал файлы назначения"
+        | "Инструмент вне назначения"
+        | "Изменена зависимость только для чтения"
+        | "Файл вне назначения"
+        | "Удалён файл назначения"
+        | "Невалидный JSON модели"
+        | "Нет правок. Ожидался JSON с подтверждением готовности или запросом файлов"
+        | "Нет правок или явного подтверждения готовности"
+        | "Неверный формат решения руководителя"
+        | "Недопустимый этап возврата"
+        | "Нужен краткий ответ руководителя"
+        | "Вопрос руководителю нужно задать отдельно от правок"
+        | "Пустой ответ руководителя по доработке"
+        | "Ответ руководителя по доработке превысил 4096 байт"
+        | "Модель должна вернуть объект JSON"
+        | "Неполный поток клиента или вызов инструментов"
+        | "Клиент завершился с ошибкой"
+        | "Не удалось запустить клиент"
+        | "Слишком большой ответ" => return message,
+        s if s.starts_with("Нет прогресса генерации (") => {
+            "Тайм-аут генерации"
+        }
+        s if s.starts_with("Нет первого вывода клиента (") => {
+            "Тайм-аут ожидания ответа клиента"
+        }
+        _ => match name {
+            "model" => "Не удалось получить или проверить ответ модели",
+            "diff" => "Сбой проверки изменений",
+            "check" => "Сбой проверки проекта",
+            "github" => "Ошибка обращения к GitHub",
+            "budget" => "Операция не допущена по лимитам задачи",
+            _ => "Сбой операции",
+        },
+    };
+    reason.into()
 }
 
 // The calling thread only. Child processes and provider GPU are not observable.
@@ -82,6 +149,7 @@ pub(super) fn measure<T>(
         cpu_us,
         breakdown,
         session: activity::session(),
+        error: result.as_ref().err().map(|e| diagnostic(name, e)),
         role: role.to_owned(),
         name: name.to_owned(),
         elapsed_us,
@@ -126,6 +194,10 @@ impl Job {
             if self.rev == 0 { "start" } else { "snapshot" }
         } else if new_logs.iter().any(|e| e["kind"] == "rework") {
             "rework"
+        } else if new_logs.iter().any(|e| e["kind"] == "redirect") {
+            "redirect"
+        } else if new_logs.iter().any(|e| e["kind"] == "consultation") {
+            "consultation"
         } else if new_logs.iter().any(|e| e["kind"] == "retry") {
             "retry"
         } else if new_logs.iter().any(|e| e["kind"] == "handoff") {
@@ -187,6 +259,45 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostics_only_store_known_reasons_and_accept_legacy_operations() -> Result<()> {
+        let (_, op) = measure("tester", "model", || -> Result<()> {
+            bail!("Невалидный JSON модели")
+        });
+        assert_eq!(json!(op)["error"], "Невалидный JSON модели");
+        let (_, op) = measure("developer", "model", || -> Result<()> {
+            bail!("secret tool output")
+        });
+        let mut saved = json!(op);
+        assert!(!saved.to_string().contains("secret"));
+        saved.as_object_mut().unwrap().remove("error");
+        assert!(serde_json::from_value::<Operation>(saved)?.error.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_task_timeline_retains_a_failed_read_path() -> Result<()> {
+        let (_, mut op) = measure("tester", "model", || Ok(()));
+        op.session = Some(activity::Session {
+            turns: 2,
+            retries: 0,
+            tools: vec![],
+            setup: specialists::Setup::standard("tester"),
+            incidents: vec![activity::Incident::ToolError {
+                time: now(),
+                turn: 1,
+                tool: "read_file".into(),
+                reason: Some("Файл не найден".into()),
+                file: Some("src/other.rs".into()),
+            }],
+        });
+        let usage = op.analytics_value();
+        assert!(!usage.to_string().contains("other.rs"));
+        assert_eq!(usage["session"]["incidents"][0]["reason"], "Файл не найден");
+        assert_eq!(json!(op)["session"]["incidents"][0]["file"], "src/other.rs");
+        Ok(())
+    }
+
     #[test]
     fn operation_usage_is_local_and_missing_cost_is_unknown() {
         let (_, op) = measure("tester", "model", || {

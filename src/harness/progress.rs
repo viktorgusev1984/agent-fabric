@@ -139,9 +139,9 @@ impl<'a> Stream<'a> {
         }
     }
 
-    pub fn developer(model: &'a str, setup: &developer::Setup) -> Self {
+    pub fn developer(model: &'a str, setup: &developer::Setup, dir: &Path) -> Self {
         Self {
-            native: Some(developer::Parser::new(setup)),
+            native: Some(developer::Parser::new(setup, dir)),
             ..Self::new(model)
         }
     }
@@ -208,7 +208,18 @@ impl<'a> Stream<'a> {
                             .as_str()
                             .is_some_and(|s| !s.is_empty())
                     }));
-            if parser.event(&e, self.model)? {
+            // A rejected terminal frame can still report billable work. Nessy
+            // also emits zero placeholders on errors without provider usage.
+            let accepted = parser.event(&e, self.model).inspect_err(|_| {
+                if e["type"] == "result"
+                    && ["input_tokens", "output_tokens", "total_tokens"]
+                        .iter()
+                        .any(|k| e["usage"][*k].as_u64().is_some_and(|n| n > 0))
+                {
+                    report_usage(&e, 1);
+                }
+            })?;
+            if accepted {
                 self.result = Some(e);
             }
             if progress {
@@ -527,6 +538,63 @@ mod tests {
 mod session_tests {
     use super::*;
     #[test]
+    fn rejected_native_result_keeps_measured_usage_only() -> Result<()> {
+        let setup = developer::Setup::standard("tester");
+        for (error, input) in [(true, 0), (true, 120), (false, 120)] {
+            overview::usage();
+            let mut s = Stream::developer("m", &setup, Path::new("/work"));
+            s.event(
+                json!({"type":"system","subtype":"init","model":"m","tools":setup.tools}),
+                Duration::ZERO,
+            )?;
+            let result = json!({"type":"result","subtype":if error {"error"} else {"success"},
+                "is_error":error,"permission_denials":[],"num_turns":3,
+                "usage":{"input_tokens":input,"output_tokens":0,"cache_read_input_tokens":input/2}});
+            assert!(s.event(result, Duration::ZERO).is_err());
+            assert!(s.finish().is_err());
+            let stats = overview::take_breakdown();
+            assert_eq!(stats.input_tokens, (input > 0).then_some(input));
+            assert_eq!(stats.cached_tokens, (input > 0).then_some(input / 2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_incidents_survive_retries_without_client_content() -> Result<()> {
+        let setup = developer::Setup::standard("tester");
+        activity::track("test-incidents", "tester", || -> Result<()> {
+            let mut s = Stream::developer("m", &setup, Path::new("/work"));
+            let now = Duration::from_secs(2);
+            let retry = json!({"type":"system","subtype":"retry","data":{"reason":"retry","delayMs":1500,"error":"hidden"}});
+            for e in [
+                json!({"type":"system","subtype":"init","model":"m","tools":setup.tools}),
+                retry.clone(),
+                retry,
+                json!({"type":"assistant","message":{"model":"m","content":[{"type":"tool_use","id":"r","name":"read_file","input":{"file_path":"/work/web/timeline.ts","extra":"hidden"}}]}}),
+                json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":"File not found: /hidden","is_error":true}]}}),
+            ] {
+                s.event(e, now)?;
+            }
+            let session = json!(activity::session().unwrap());
+            assert_eq!(session["turns"], 2);
+            assert_eq!(session["retries"], 2);
+            let events = &session["incidents"];
+            assert_eq!(events[1]["number"], 2);
+            assert_eq!(events[1]["delay_ms"], 1500);
+            assert_eq!(events[2]["turn"], 1);
+            assert_eq!(events[2]["tool"], "read_file");
+            assert_eq!(events[2]["file"], "web/timeline.ts");
+            assert_eq!(events[2]["reason"], "Файл не найден в рабочей папке агента");
+            for path in ["../bad.rs", "/other/file.rs", ".env", "src/secret.rs", "api_key.ts"] {
+                assert!(activity::source_path(Path::new("/work"), path).is_none());
+            }
+            assert!(!session.to_string().contains("/work"));
+            assert!(!session.to_string().contains("hidden"));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn native_rounds_do_not_count_deltas_or_duplicate_usage() -> Result<()> {
         let setup = developer::Setup::standard("developer");
         let init = json!({"type":"system","subtype":"init","model":"m","tools":setup.tools});
@@ -538,7 +606,7 @@ mod session_tests {
         let result = json!({"type":"result","subtype":"success","num_turns":2,"is_error":false,"permission_denials":[],"result":"done","usage":{"input_tokens":100,"output_tokens":5,"cache_read_input_tokens":50}});
         let now = Duration::from_secs(2);
         activity::track("test-native", "developer", || -> Result<()> {
-            let mut s = Stream::developer("m", &setup);
+            let mut s = Stream::developer("m", &setup, Path::new("/work"));
             for e in [
                 init.clone(),
                 assistant(json!({"type":"thinking","thinking":"hidden"})),
@@ -563,7 +631,7 @@ mod session_tests {
         })?;
         let mut bad = init.clone();
         bad["tools"] = json!(["run_shell_command"]);
-        assert!(Stream::developer("m", &setup).event(bad, now).is_err());
+        assert!(Stream::developer("m", &setup, Path::new("/work")).event(bad, now).is_err());
         for bad in [
             call.clone(),
             assistant(json!({"type":"tool_use","id":"x","name":"exec"})),
@@ -571,7 +639,7 @@ mod session_tests {
             json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"unknown","is_error":false}]}}),
             json!({"type":"assistant","message":{"model":"other","content":[]}}),
         ] {
-            let mut s = Stream::developer("m", &setup);
+            let mut s = Stream::developer("m", &setup, Path::new("/work"));
             s.event(init.clone(), now)?;
             s.event(call.clone(), now)?;
             assert!(s.event(bad, now).is_err());
