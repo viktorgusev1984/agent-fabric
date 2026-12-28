@@ -3,6 +3,7 @@ use super::*;
 use serde::Deserialize;
 use std::io::Seek;
 use std::process::{Command, Stdio};
+pub(crate) mod developer;
 mod progress;
 use progress::Output;
 
@@ -498,6 +499,11 @@ fn execute(
         .stderr(Stdio::null())
         .spawn()
         .context("Не удалось запустить клиент")?;
+    if matches!(mode, Output::Buffered(_))
+        || matches!(&mode, Output::Stream(s) if !s.is_native())
+    {
+        development::activity::report(development::activity::Phase::Waiting);
+    }
     const MAX: u64 = 2 * 1024 * 1024;
     loop {
         let status = child.try_wait()?;

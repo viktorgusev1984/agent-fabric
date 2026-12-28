@@ -9,6 +9,7 @@ fn factory_team() -> Team {
         prompt: String::new(),
         source: V::Null,
         title: "Фабрика".into(),
+        setups: Default::default(),
         roles: BTreeMap::new(),
     }
 }

@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) const WINDOW: usize = 512;
 
-// Only numeric usage and the outcome of the call cross the worker boundary.
+// Store usage and tool names/outcomes only, never arguments or tool output.
 // An answered model request can still fail acceptance later.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Operation {
@@ -22,6 +22,8 @@ pub(super) struct Operation {
     cpu_us: Option<u64>,
     #[serde(flatten)]
     breakdown: overview::TokenBreakdown,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<activity::Session>,
     role: String,
     name: String,
     elapsed_us: u64,
@@ -79,6 +81,7 @@ pub(super) fn measure<T>(
         iteration: None,
         cpu_us,
         breakdown,
+        session: activity::session(),
         role: role.to_owned(),
         name: name.to_owned(),
         elapsed_us,

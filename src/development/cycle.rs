@@ -421,11 +421,12 @@ fn assess_baseline(t: &Team, j: &mut Job, meter: analytics::Meter, ok: bool, out
         "context":{"check_exit":if ok { 0 } else { 1 },"check_output":output}
     });
     let (review, op) = meter.measure(BASELINE_ROLE, "model", || {
-        ask(
-            &t.model,
-            r#"Assess the actual baseline project check against the original defect described in owner_messages. Return {"reproduced":false,"related":null,"evidence":""}. Set related to true only for a failure directly demonstrating the reported defect, false for an unrelated failure, null for insufficient information. Successful checks, infrastructure failures and generic failure markers never prove reproduction. Set reproduced to true only for a failed check with a directly related, specific diagnostic. In that case evidence must be exactly one complete line copied verbatim from check_output, without its line ending, at most 500 ASCII characters. Two formats are supported. First, "FAIL add(2,3): expected 5, got -1". The subject must be an explicit test_name or a function call name() or name(1,-2), using ASCII identifiers beginning with a letter. Arguments and both values must be canonical decimal signed 64-bit integers without leading zeros or plus signs. Expected and observed values must differ. Second, for Rust libtest copy the exact "assertion failed: expression" line immediately after a named test panic at a Rust source location. The same test must appear in the failures list with a FAILED test result. Never construct or normalize evidence. Bare comparisons, standalone assertions, exceptions, counts, summaries, exit codes, environment errors, truncated lines and all other formats are insufficient. Do not propose or execute commands."#,
-            &data,
-        )
+        let rule = r#"Assess the actual baseline project check against the original defect described in owner_messages. Return {"reproduced":false,"related":null,"evidence":""}. Set related to true only for a failure directly demonstrating the reported defect, false for an unrelated failure, null for insufficient information. Successful checks, infrastructure failures and generic failure markers never prove reproduction. Set reproduced to true only for a failed check with a directly related, specific diagnostic. In that case evidence must be exactly one complete line copied verbatim from check_output, without its line ending, at most 500 ASCII characters. Two formats are supported. First, "FAIL add(2,3): expected 5, got -1". The subject must be an explicit test_name or a function call name() or name(1,-2), using ASCII identifiers beginning with a letter. Arguments and both values must be canonical decimal signed 64-bit integers without leading zeros or plus signs. Expected and observed values must differ. Second, for Rust libtest copy the exact "assertion failed: expression" line immediately after a named test panic at a Rust source location. The same test must appear in the failures list with a FAILED test result. Never construct or normalize evidence. Bare comparisons, standalone assertions, exceptions, counts, summaries, exit codes, environment errors, truncated lines and all other formats are insufficient. Do not propose or execute commands."#;
+        if meter.native(&t.model) {
+            developer::inspect(&t.model, &t.setup("tester"), &data, rule, None)
+        } else {
+            developer::single(&t.model, &t.setup("tester"), &data, rule, None)
+        }
     });
     j.pending_operations.push(op);
     review.unwrap_or(V::Null)
@@ -534,11 +535,15 @@ fn review_return(
         "completed_parts":j.adaptation.completed.iter().map(|n| n+1).collect::<Vec<_>>(),
     });
     let (result, op) = meter.measure("lead", "model", || {
-        let reply = ask(
-            j.lead_model(t),
-            r#"Review the rejection against the criteria and current patch. Give concrete correction instructions and verification steps to the existing assignees. Keep the task together and preserve completed_parts (1-based). Do not change criteria, assignments or scope. Return {"instructions":"..."} or, if essential information is missing, {"question":"..."}. Use at most 4096 bytes."#,
-            &json!({"specialist":"lead","brief":t.roles["lead"],"task":request,"context":context}),
-        )?;
+        let rule = r#"Review the rejection against the criteria and current patch. Give concrete correction instructions and verification steps to the existing assignees. Keep the task together and preserve completed_parts (1-based). Do not change criteria, assignments or scope. Return {"instructions":"..."} or, if essential information is missing, {"question":"..."}. Use at most 4096 bytes."#;
+        let mut data = json!({"specialist":"lead","brief":t.roles["lead"],"task":request,"context":context});
+        let model = j.lead_model(t);
+        let reply = if meter.native(model) {
+            data["context"]["files"] = json!(w.recovery_snapshot(&j.files)?);
+            developer::inspect(model, &t.setup("lead"), &data, rule, None)
+        } else {
+            developer::single(model, &t.setup("lead"), &data, rule, None)
+        }?;
         let question = reply.get("question").is_some();
         let field = if question { "question" } else { "instructions" };
         let message = text(&reply[field])?.trim();
@@ -643,7 +648,7 @@ fn develop(
         } else {
             "Implement the task now. If needed request additional files with {\"files\":[\"...\"]}. Previously selected files stay in the same assignment."
         };
-        requests.push((i,
+        requests.push((i,instruction,
                 format!(
                     r#"{instruction} Resolve feedback. Use project-relative paths and neutral synthetic examples. Omit local settings, private client names and credentials. Return {{"summary":"...","edits":[{{"path":"...","old":"unique exact substring","new":"replacement"}}]}}. Edits applied sequentially. Use short precise literal anchors, no ellipses, old empty only for new empty files. No unrelated changes, do not disable tests. Verify each of your files against the criteria using its current content. Return {{"ready":true}} only when no edit is needed in any assigned file."#
                 ),
@@ -668,13 +673,18 @@ fn develop(
         let mut unavailable = false;
         std::thread::scope(|scope| -> Result<()> {
             let (send, recv) = std::sync::mpsc::channel();
-            for (i, instruction, payload) in requests {
+            for (i, scope_rule, instruction, payload) in requests {
                 let sender = send.clone();
                 let key = j.adaptation.role(i);
                 let model = j.developer_model(t, i).clone();
                 scope.spawn(move || {
-                    let reply =
-                        meter.measure(&key, "model", || ask(&model, &instruction, &payload));
+                    let reply = meter.measure(&key, "model", || {
+                        if meter.native(&model) {
+                            developer::write(&model, &t.setup("developer"), &payload, scope_rule)
+                        } else {
+                            developer::single(&model, &t.setup("developer"), &payload, &instruction, None)
+                        }
+                    });
                     let _ = sender.send((i, reply));
                 });
             }
@@ -968,12 +978,14 @@ pub(super) fn step(
     }
     let ask_role =
         |role: &str, instruction: &str, context: V, project: Option<&tempfile::TempDir>| {
-            ask_in_project(
-                j.lead_model(t),
-                instruction,
-                &json!({"specialist":role,"brief":t.roles[role],"task":request,"context":context}),
-                project,
-            )
+            let data =
+                json!({"specialist":role,"brief":t.roles[role],"task":request,"context":context});
+            let model = j.lead_model(t);
+            if meter.native(model) {
+                developer::inspect(model, &t.setup(role), &data, instruction, project)
+            } else {
+                developer::single(model, &t.setup(role), &data, instruction, project)
+            }
         };
     match j.stage {
         Assess => maintenance::assess(t, j, w, meter)?,
@@ -996,8 +1008,8 @@ pub(super) fn step(
             let (response, op) = meter.measure("lead", "model", || {
                 ask_role(
                     "lead",
-                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. If task.fix_check is present, copy its criteria verbatim in order and omit reproduce. If these criteria do not cover the owner request, ask a question instead. Otherwise decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Default to a single developer for a complete change including its callers and tests. Neither file count nor past stalls are reasons to split. Each extra assignment starts another CLI. Developers work concurrently, each seeing only their assigned files. Only for independent outcomes that can each be verified separately, explicitly group the files by outcome in "parts":[["a"],["b"]] with 2 to 4 non-empty groups covering the selection exactly. Keep each change together with its tests and documentation, including during rework. Never partition by path, size or position. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. Omit parts for a single developer. If essential information is absent return {"question":"..."}."#,
-                    json!({"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":allowed,"previous_error":j.feedback}),
+                    r#"Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. If task.fix_check is present, copy its criteria verbatim in order and omit reproduce. If these criteria do not cover the owner request, ask a question instead. Otherwise decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Default to a single developer for a complete change including its callers and tests. Neither file count nor past stalls are reasons to split. Each extra assignment starts another CLI. Developers work concurrently, each seeing only their assigned files. Only for independent outcomes that can each be verified separately, explicitly group the files by outcome in "parts":[["a"],["b"]] with 2 to 4 non-empty groups covering the selection exactly. Keep each change together with its tests and documentation, including during rework. Never partition by path, size or position. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. Omit parts for a single developer. Only for a distinct additional risk, invite up to two independent read-only reviewers via "specialists":[{"title":"short Russian specialty","instructions":"specific review focus","setup":{...}}]. Choose their skills, tools and limits from catalog. Omit if the team covers the risk. If essential information is absent return {"question":"..."}."#,
+                    json!({"catalog":specialists::catalog(),"team":t.setups,"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":allowed,"previous_error":j.feedback}),
                     project.directory.as_ref(),
                 )
             });
@@ -1021,6 +1033,12 @@ pub(super) fn step(
                     .assign(&paths, serde_json::from_value(v["parts"].clone())?)?;
             }
             j.adaptation.configure(&v, j.strong.is_some())?;
+            j.adaptation.specialists = specialists::guests(&v)?;
+            if !j.adaptation.specialists.is_empty() {
+                let names = j.adaptation.specialists.iter()
+                    .map(|g| g.title.as_str()).collect::<Vec<_>>().join(", ");
+                j.log("lead", &format!("Приглашаю на независимую проверку — {names}."));
+            }
             if !j.adaptation.parts.is_empty() {
                 j.appointment(&format!(
                     "Назначил разработчиков по частям (план руководителя). Количество частей — {}.",
@@ -1179,6 +1197,9 @@ pub(super) fn step(
                     };
                     reviewers.push((role, title, None));
                 }
+                for (i, g) in j.adaptation.specialists.iter().enumerate() {
+                    reviewers.push((format!("guest#{}", i + 1), g.title.clone(), None));
+                }
             }
             let stage_key = if previous == Test { "test" } else { "critic" };
             let workers: Vec<V> = reviewers
@@ -1202,14 +1223,27 @@ pub(super) fn step(
                     };
                     let mut context = json!({"parts":j.adaptation.parts,"patch":diff,"check_exit":0,"check_output":j.tests});
                     if suite.is_some() {
-                        context["fix_evidence"] = j.history.iter().rev()
-                            .find_map(|e| e.get("evidence")).cloned().unwrap_or_default();
+                        context["fix_evidence"] = j
+                            .history
+                            .iter()
+                            .rev()
+                            .find_map(|e| e.get("evidence"))
+                            .cloned()
+                            .unwrap_or_default();
                     }
                     if let Some(files) = focus {
                         context["focus_files"] = json!(files);
                     }
+                    let guest = key
+                        .strip_prefix("guest#")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .and_then(|n| j.adaptation.specialists.get(n - 1));
+                    let (brief, setup) = match guest {
+                        Some(g) => (&g.instructions, g.setup.clone()),
+                        None => (&t.roles[role], t.setup(role)),
+                    };
                     let data = json!({
-                        "specialist":key, "brief":t.roles[role], "task":request, "context":context
+                        "specialist":key, "brief":brief, "task":request, "context":context
                     });
                     let instruction = format!(
                         r#"Independently review the actual patch against all {requirement_count} criteria in order. Examine behavior, missing work, regressions and tests. Pay special attention to focus_files if present. Do not request scope outside the task. Return {{"verdicts":[true,false],"reason":"concrete evidence or actionable defects"}} with exactly {requirement_count} booleans, true only if satisfied. When rejecting specific parts, add "affected_parts":[1,2] using the 1-based part numbers. Omit for a general rejection."#
@@ -1220,9 +1254,19 @@ pub(super) fn step(
                         &t.model
                     }
                     .clone();
+                    let mut data = data;
+                    if meter.native(&model) {
+                        data["context"]["files"] =
+                            json!(w.recovery_snapshot(focus.as_ref().unwrap_or(&j.files))?);
+                    }
                     scope.spawn(move || {
-                        let reply =
-                            meter.measure(key, "model", || ask(&model, &instruction, &data));
+                        let reply = meter.measure(key, "model", || {
+                            if meter.native(&model) {
+                                developer::inspect(&model, &setup, &data, &instruction, None)
+                            } else {
+                                developer::single(&model, &setup, &data, &instruction, None)
+                            }
+                        });
                         let _ = sender.send((idx, reply));
                     });
                 }
@@ -1595,6 +1639,7 @@ fn main() {
             prompt: String::new(),
             source: V::Null,
             title: "Тест".into(),
+            setups: Default::default(),
             roles: BTreeMap::new(),
         };
         let mut j = Job::new(&f, &t, &p, "Проверка публикации".into())?;

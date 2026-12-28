@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {assignmentView,returnedToLead} from '../dist/timeline.js';
+import {assignmentView,returnedToLead,liveAction} from '../dist/timeline.js';
 import {budgetBadges,budgetTerms,deliveryTerms,correction,reworkRoute,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
@@ -15,6 +15,43 @@ const job={
   ],adaptation:{parts:[],current:0},merged:'sha',state:'merged',stage:'done',rev:42,pr:7,
   url:'https://example.invalid/7',files:['later.ts'],patch:'private'
 };
+
+test('a guest appears at planning and keeps a single card on review',()=>{
+  const guest={title:'Аудитор',setup:{skills:['security'],tools:['read_file'],max_turns:5,max_tools:4}};
+  const planned={...job,...frame,adaptation:{...job.adaptation,specialists:[guest]}};
+  const reviewers=graph(roles,planned)[4];
+  assert.ok(reviewers.some(c=>c.key==='guest#1'&&c.invited&&c.planned&&c.title===guest.title));
+  const review={...planned,stage:'critic',workers:{critic:[{key:'guest#1',title:guest.title,status:'running'}]}};
+  assert.deepEqual(graph(roles,review)[4].map(c=>[c.key,c.state]),[['guest#1','active']]);
+});
+
+test('live cards describe assigned work and keep explicit statuses',()=>{
+  const active={key:'developer#1',state:'active',status:'В работе'};
+  const running={...job,...frame,timeline:[frame]};
+  assert.equal(liveAction(active,running),'Готовит правки');
+  const back={...frame,from:'critic',kind:'rework'};
+  assert.equal(liveAction(active,{...running,timeline:[back,frame]}),'Дорабатывает код');
+  for(const status of ['↻ Повтор','Разбирает замечания','↶ На доработку']){
+    assert.equal(liveAction({...active,status},running),status);
+  }
+  assert.equal(liveAction({...active,state:'passed',status:'Готово'},running),'Готово');
+  assert.equal(liveAction(active,{...running,state:'paused'}),'В работе');
+  for(const [stage,key,action] of [
+    ['plan','lead','Составляет план'],['check','check#project','Проверяет проект'],
+    ['test','tester#1','Сверяет критерии'],['critic','critic','Проверяет решение'],
+    ['publish','github','Публикует PR'],['merge','github','Проверяет слияние']
+  ])assert.equal(liveAction({...active,key},{...running,stage}),action);
+});
+
+test('the baseline card changes action after its own check completes',()=>{
+  const card={key:'tester#baseline',state:'active',status:'В работе'};
+  const check={...frame,operations:[{role:'check#project',name:'check'}]};
+  const running={state:'running',stage:'plan',timeline:[check]};
+  assert.equal(liveAction(card,running),'Проверяет исходный код');
+  check.operations[0].role=card.key;
+  running.timeline.push(frame);
+  assert.equal(liveAction(card,running),'Сверяет результат');
+});
 
 test('retry, reassignment and review return have distinct paths in live view and replay',()=>{
   const retry={...frame,from:'develop',kind:'retry',failed:[1],running:[]};
@@ -431,4 +468,21 @@ test('R21 shows the budget before dispatch and distinguishes unknown from zero',
   assert.deepEqual(budgetBadges({remaining_micros:null}), ['Расход неизвестен']);
   assert.deepEqual(budgetBadges({remaining_micros:0,remaining_iterations:0,remaining_seconds:0,reserved_micros:50}),
     ['Осталось итераций · 0','Осталось времени · 0 с','Доступно · 0 ед.','В резерве · 0,00005 ед.']);
+});
+
+test('live shows the actual tool and its outcome without exposing input or inventing calls',async()=>{
+  const {toolTrace}=await import('../dist/timeline.js');
+  const card={key:'developer',state:'active',status:'В работе'};
+  const j={...job,...frame};
+  const session={turns:2,tools:[{name:'read_file',ok:true},{name:'edit',ok:null}]};
+  const signal={phase:'tool',session};
+  assert.equal(liveAction(card,j,signal),'Правит файл');
+  assert.equal(toolTrace(session),'read_file → edit …');
+  session.tools[1].ok=true;
+  assert.equal(liveAction(card,j,signal),'Изменил файл');
+  session.tools[1].ok=false;
+  assert.equal(liveAction(card,j,signal),'Сбой · edit');
+  assert.equal(liveAction(card,{...j,state:'paused'},signal),'В работе');
+  assert.equal(liveAction(card,j,{phase:'waiting'}),'Ждёт ответа');
+  assert.equal(toolTrace({turns:1,tools:[]}),'Без вызовов инструментов');
 });

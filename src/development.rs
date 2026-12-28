@@ -1,6 +1,7 @@
 //! Prompt-built development teams. Only the server worker can publish changes.
 use super::*;
 use serde::{Deserialize, Serialize};
+pub(crate) mod activity;
 mod adaptation;
 mod admission;
 pub(crate) mod analytics;
@@ -8,6 +9,7 @@ mod budget;
 mod context_guard;
 mod cycle;
 mod delivery;
+mod developer;
 pub(crate) mod learning;
 mod learning_eval;
 mod learning_rules;
@@ -21,6 +23,7 @@ mod orchestration;
 mod projects;
 mod recovery_plan;
 mod regression;
+pub(crate) mod specialists;
 mod task_graph;
 mod task_rework;
 mod task_scheduler;
@@ -116,6 +119,8 @@ struct Team {
     prompt: String,
     source: V,
     title: String,
+    #[serde(default)]
+    setups: specialists::Setups,
     roles: BTreeMap<String, String>,
 }
 #[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug)]
@@ -377,7 +382,9 @@ fn team(db: &Connection, id: &str) -> Result<Team> {
         .query_row("SELECT doc FROM dev_teams WHERE id=?", [id], |r| r.get(0))
         .optional()?
         .ok_or_else(|| absent("Нет такой фабрики"))?;
-    Ok(serde_json::from_slice(&data)?)
+    let mut t: Team = serde_json::from_slice(&data)?;
+    t.setups = specialists::provision(&t.roles, t.setups)?;
+    Ok(t)
 }
 fn job(db: &Connection, id: &str) -> Result<Job> {
     let data: Vec<u8> = db
@@ -429,8 +436,8 @@ fn create(f: &Factory, b: &V) -> Result<V> {
     }
     let spec = cycle::ask(
         &model,
-        r#"Design a software factory for this owner. Use the source agent's specialization if supplied, adapting it to the request. Return {"title":"short name","roles":{"lead":"mission","developer":"mission","tester":"mission","critic":"mission"}}. Add extra independent review roles requested by owner using English slug keys. Give each a concrete, distinct brief. Use Russian."#,
-        &json!({"request":prompt,"source":source}),
+        r#"Design a software factory for this owner. Use the source agent's specialization if supplied, adapting it to the request. Return {"title":"short name","roles":{"lead":"mission","developer":"mission","tester":"mission","critic":"mission"}}. Add extra independent review roles requested by owner using English slug keys. Give each a concrete, distinct brief. Use Russian. Add "setups" keyed by every role. Select skills, tools, max_turns and max_tools from catalog to fit the owner request and each brief."#,
+        &json!({"request":prompt,"source":source,"catalog":specialists::catalog()}),
     )?;
     let roles: BTreeMap<String, String> = serde_json::from_value(spec["roles"].clone())?;
     ensure!(
@@ -455,6 +462,14 @@ fn create(f: &Factory, b: &V) -> Result<V> {
         prompt,
         source,
         title: title.into(),
+        setups: specialists::provision(
+            &roles,
+            spec.get("setups")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default(),
+        )?,
         roles,
     };
     insert_team(&db, &t, &p)?;
@@ -505,6 +520,8 @@ fn update_team(
         "Нужны руководитель, разработчик, тестировщик и критик"
     );
     t.title = title.into();
+    t.setups.retain(|role, _| roles.contains_key(role));
+    t.setups = specialists::provision(&roles, t.setups)?;
     t.roles = roles;
     tx.execute(
         "UPDATE dev_teams SET doc=? WHERE id=?",
@@ -541,7 +558,7 @@ pub fn list_all(f: &Factory) -> Result<V> {
         {
             let j = job(&db, &id?)?;
             let measurements: i64 = counter.query_row([&j.id], |r| r.get(0))?;
-            jobs.push(json!({"id":j.id,"project":j.project,"measurements":measurements,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
+            jobs.push(json!({"id":j.id,"project":j.project,"measurements":measurements,"activity":activity::snapshot(&j.id),"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
         }
         let mut improvements = vec![];
         for id in db
@@ -550,7 +567,7 @@ pub fn list_all(f: &Factory) -> Result<V> {
         {
             let j = job(&db, &id?)?;
             let measurements: i64 = counter.query_row([&j.id], |r| r.get(0))?;
-            improvements.push(json!({"id":j.id,"measurements":measurements,"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
+            improvements.push(json!({"id":j.id,"measurements":measurements,"activity":activity::snapshot(&j.id),"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
         }
         let mut v = json!(t);
         if let Some(client) = &strong {
@@ -1014,6 +1031,7 @@ mod tests {
             prompt: "секрет".into(),
             source: json!({"name":"a","id":"b","revision":1,"purpose":"p"}),
             title: "Оригинал".into(),
+            setups: Default::default(),
             roles: BTreeMap::from([
                 ("lead".into(), "ведёт".into()),
                 ("developer".into(), "пишет".into()),
@@ -1084,6 +1102,7 @@ mod tests {
             prompt: "секрет".into(),
             source: json!({"name":"a","id":"b","revision":1,"purpose":"p"}),
             title: "Оригинал".into(),
+            setups: Default::default(),
             roles: BTreeMap::from([
                 ("lead".into(), "ведёт".into()),
                 ("developer".into(), "пишет".into()),

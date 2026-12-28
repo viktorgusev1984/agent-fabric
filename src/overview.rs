@@ -43,6 +43,8 @@ pub fn provider_usage(result: &V, calls: u64) {
         .as_u64()
         .or_else(|| u["input_tokens_details"]["cached_tokens"].as_u64())
         .or_else(|| u["cached_input_tokens"].as_u64())
+        .or_else(|| u["cached_tokens"].as_u64())
+        .or_else(|| u["prompt_cache_hit_tokens"].as_u64())
         // Nessy stream-json includes cache hits in input_tokens, but omits stats.models.
         .or_else(|| {
             (result["type"] == "result")
@@ -348,4 +350,25 @@ pub fn probe(b: &V) -> Result<V> {
         "Клиент ответил, но не подтвердил проверку"
     );
     Ok(json!({"elapsed_ms":start.elapsed().as_millis()}))
+}
+
+#[test]
+fn explicit_cache_hit_is_a_fallback() {
+    for (usage, expected) in [
+        (
+            json!({"prompt_tokens":50,"prompt_cache_hit_tokens":20}),
+            Some(20),
+        ),
+        (
+            json!({"prompt_tokens":50,"prompt_cache_hit_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}),
+            Some(0),
+        ),
+        (
+            json!({"prompt_tokens":50,"prompt_cache_hit_tokens":51}),
+            None,
+        ),
+    ] {
+        provider_usage(&json!({"usage":usage}), 1);
+        assert_eq!(take_breakdown().cached_tokens, expected);
+    }
 }

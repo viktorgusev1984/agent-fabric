@@ -17,6 +17,8 @@ pub(super) enum Role {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Assignment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) setup: Option<specialists::Setup>,
     pub(super) role: Role,
     pub(super) slot: u8,
     pub(super) files: Vec<String>,
@@ -41,6 +43,13 @@ impl Assignment {
     }
 
     fn validate(&self, allowed: &[String]) -> Result<()> {
+        if let Some(setup) = &self.setup {
+            setup.validate(if self.role == Role::Developer {
+                "developer"
+            } else {
+                "reviewer"
+            })?;
+        }
         let limit = match self.role {
             Role::Developer | Role::Tester => 4,
             Role::Critic | Role::Reviewer => 2,
@@ -159,6 +168,7 @@ impl Worker {
                 let same = next[current.len()..].iter_mut().find(|w| {
                     let a = &w.assignment;
                     a.role == assignment.role
+                        && a.setup == assignment.setup
                         && a.files.len() == assignment.files.len()
                         && a.files.iter().all(|p| assignment.files.contains(p))
                 });
@@ -452,6 +462,7 @@ mod tests {
     fn review_fixture() -> (Worker, Team, Files) {
         let worker = Worker {
             assignment: Assignment {
+                setup: None,
                 role: Role::Tester,
                 slot: 1,
                 files: vec!["a.rs".into()],
@@ -468,10 +479,30 @@ mod tests {
             prompt: String::new(),
             source: V::Null,
             title: "Команда".into(),
+            setups: Default::default(),
             roles: BTreeMap::from([("tester".into(), "Проверить требования".into())]),
         };
         let files = Files::from([("a.rs".into(), "a".into()), ("b.rs".into(), "b".into())]);
         (worker, team, files)
+    }
+
+    #[test]
+    fn same_scope_keeps_distinct_specialist_permissions() -> Result<()> {
+        let (worker, _, _) = review_fixture();
+        let mut first = worker.assignment;
+        first.setup = Some(specialists::Setup::standard("tester"));
+        let mut second = first.clone();
+        second.slot = 2;
+        let mut setup = specialists::Setup::standard("security");
+        setup.tools = vec!["read_file".into()];
+        second.setup = Some(setup.clone());
+        let allowed = first.files.clone();
+        let (workers, allocation) = Worker::assign(&[], vec![first, second.clone()], &allowed)?;
+        assert_eq!(allocation.selected, vec![0, 1]);
+        assert_eq!(workers[1].assignment.setup, Some(setup));
+        second.setup = Some(specialists::Setup::standard("developer"));
+        assert!(Worker::assign(&workers, vec![second], &allowed).is_err());
+        Ok(())
     }
 
     #[test]
@@ -578,6 +609,7 @@ mod tests {
     fn proposal_fingerprint_tracks_only_effective_changes() -> Result<()> {
         let mut worker = Worker {
             assignment: Assignment {
+                setup: None,
                 role: Role::Developer,
                 slot: 1,
                 files: vec!["a.rs".into()],
