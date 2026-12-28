@@ -473,7 +473,7 @@ function paint(animate:boolean|Frame=false){
   btn('assignments').hidden=mode!=='current'||latestAssignments(events)<0;
   btn('replay').disabled=!job?.timeline?.length;
   btn('replay').title=btn('replay').disabled?'Нет записанных событий':'Воспроизвести события задачи';
-  el('chatTitle').textContent=replay?'Чат задачи · текущие данные':'Чат задачи';
+  el('chatTitle').textContent=replay?'Чат задачи · история':'Чат задачи';
   btn('editDesign').hidden=!design;
   btn('editDesign').disabled=t.jobs.some(x=>!['merged','stopped'].includes(x.state));
   el('player').hidden=design||!events.length;
@@ -489,6 +489,7 @@ function paint(animate:boolean|Frame=false){
   el('mapTask').title=el('mapTask').textContent;
   staffing(t,j);
   renderTask(j,t.id,replay);
+  if(replay)conversation(t,j,true);
   const used=j?.history.some(e=>e.kind==='experience');
   el('applied').hidden=!used;
   el('learning').hidden=replay;
@@ -567,6 +568,7 @@ function setMode(next:Mode,start=0){
   pause();mode=next;cursor=start;selected='';
   recording=next==='replay'?job:undefined;
   paint();
+  if(next!=='replay'&&team&&el('feed').classList.contains('historical'))conversation(team,job);
 }
 function step(n:number){
   if(mode==='current')return setMode('replay',Math.max(0,n));
@@ -646,16 +648,18 @@ function showBadges(j?:Job){
   if(j?.improvement)values.push(j.improvement.auto_merge?j.target?.merge?.mode==='manual'?'Слияние владельцем':'Автослияние в GitHub включено':'Только локальный коммит');
   el('badges').replaceChildren(...values.filter(Boolean).map(s=>node('span',s)));
 }
-function conversation(t:Team,j?:Job){
+function conversation(t:Team,j?:Job,historical=false){
   const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
-  el('candidate').hidden=!j?.patch;
+  el('candidate').hidden=historical||!j?.patch;
   el('candidate').querySelector('pre')!.textContent=j?.patch??'';
-  el('stop').hidden=newJob;el('resume').hidden=j?.state!=='paused';
-  const link=el('pr') as HTMLAnchorElement;link.hidden=!j?.url;
-  if(j?.url){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
+  el('stop').hidden=historical||newJob;el('resume').hidden=historical||j?.state!=='paused';
+  const link=el('pr') as HTMLAnchorElement;link.hidden=historical||!j?.url;
+  if(j?.url&&!historical){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
   else{link.removeAttribute('href');link.textContent=''}
-  showBadges(j);
+  if(historical)el('badges').replaceChildren();
+  else showBadges(j);
   const feed=el('feed');
+  feed.classList.toggle('historical',historical);
   const end=feed.scrollHeight-feed.clientHeight-feed.scrollTop<35||job?.id!==j?.id;
   feed.replaceChildren(...(j?.history??[]).map(e=>{
     const article=node('article','',e.role==='owner'?'owner':e.role==='system'?'system':'');
@@ -663,6 +667,10 @@ function conversation(t:Team,j?:Job){
     return article;
   }));
   if(end)feed.scrollTop=feed.scrollHeight;
+  if(historical){
+    el('send').hidden=true;
+    return;
+  }
   const intent=select('intent'),picker=select('destination');
   const scope=JSON.stringify([t.id,j?.id,newJob]);
   const same=picker.dataset.scope===scope;
@@ -855,7 +863,10 @@ async function refresh(){
       const update=job!==j||changed||targetChanged||previousOwner!==projectOwner||JSON.stringify(team?.projects)!==JSON.stringify(t.projects)||JSON.stringify(team?.jobs)!==JSON.stringify(t.jobs)||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
       const experience=JSON.stringify(team?.experience)!==JSON.stringify(t.experience);
       const last=job?.timeline?.at(-1)?.seq;
-      if(update){el('title').textContent=t.title;conversation(t,j)}
+      if(update){
+        el('title').textContent=t.title;
+        if(mode!=='replay')conversation(t,j);
+      }
       team=t;job=j;
       if(changed){
         el('taskMetrics').removeAttribute('open');
@@ -894,12 +905,13 @@ el('addRole').onclick=()=>addRole();
 el('edit').onsubmit=e=>{e.preventDefault();void saveEdit()};
 el('send').onsubmit=e=>{
   e.preventDefault();
+  if(mode==='replay')return;
   const message=input('message').value;
   const project=select('destination').value||undefined;
   if(select('intent').value==='start')void send('start',{team:team!.id,message,project,category:select("category").value,fix_check:select('fixCheck').disabled?undefined:select('fixCheck').value});
   else if(job)void send('message',{job:job.id,rev:job.rev,message});
 };
-for(const name of ['stop','resume'])el(name).onclick=()=>job&&void send(name,{job:job.id,rev:job.rev});
+for(const name of ['stop','resume'])el(name).onclick=()=>{if(mode==='replay')return;job&&void send(name,{job:job.id,rev:job.rev})};
 el('clone').onclick=()=>team&&void send('clone',{team:team.id});
 async function init(){
   const [profiles,agents]=await Promise.all([
@@ -926,7 +938,7 @@ async function init(){
     else if(timer)step(cursor);
   });
   setInterval(()=>{
-    if(!document.hidden&&job?.deadline_ms&&['running','paused'].includes(job.state))showBadges(job);
+    if(!document.hidden&&mode!=='replay'&&job?.deadline_ms&&['running','paused'].includes(job.state))showBadges(job);
     notify();
   },2500);
 }
