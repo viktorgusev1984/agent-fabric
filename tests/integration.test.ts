@@ -2194,11 +2194,12 @@ test('recovery publishes both patches when a successful developer takes over a f
   const invalid=edit('index.ts','missing');
   const pass={verdicts:[true],reason:'ok'};
   const dev=(slot:number,file:string)=>({role:'developer',slot,files:[file],instructions:'fix file',reason:'retry'});
+  const respond=(d:any)=>JSON.stringify(d.assignment.slot===3?invalid:edit('extra.ts','untouched'));
   answers.push(...[
     {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
     {criteria:['fix both'],files,split:false},invalid,invalid,invalid,invalid,
     {strategy:'assign',assignments:[dev(3,files[0]),dev(4,files[1])]},
-    invalid,edit('extra.ts','untouched'),
+  ].map(x=>JSON.stringify(x)),respond,respond,...[
     {strategy:'assign',assignments:[dev(4,files[0])]},
     edit('index.ts','initial'),pass,pass,
   ].map(x=>JSON.stringify(x)));
@@ -2388,5 +2389,43 @@ test('recovery starts a second round, verifies requested files and reviews the f
   assert.equal(rounds[0].round,2);
   assert.ok(done.history.some((e:any)=>e.kind==='retry'&&e.round===2));
   assert.equal(git('show',done.merged+':extra.ts'),'fixed');
+  assert.equal(answers.length,0);
+});
+
+test('parallel recovery starts both developers and releases a review before the unrelated writer finishes',async t=>{
+  const {answers,request,git,until}=await developmentFixture(t);
+  const files=['index.ts','extra.ts'];
+  const edit=(path:string,old:string)=>({summary:path,edits:[{path,old,new:'fixed'}]});
+  const invalid=edit('index.ts','missing');
+  const pass={verdicts:[true],reason:'ok'};
+  const task=(role:string,slot:number,path:string)=>({role,slot,files:[path],instructions:'fix or verify',reason:'retry'});
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  t.after(()=>release());
+  const respond=async (d:any)=>{
+    if(d.assignment.role==='tester'){
+      assert.deepEqual(d.files,{'extra.ts':'fixed'});
+      release();
+      return JSON.stringify(pass);
+    }
+    if(d.assignment.slot===1){
+      await gate;
+      return JSON.stringify(edit('index.ts','initial'));
+    }
+    return JSON.stringify(edit('extra.ts','untouched'));
+  };
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fix both'],files,split:false},invalid,invalid,invalid,invalid,
+    {strategy:'assign',assignments:[task('tester',1,files[1]),task('developer',1,files[0]),task('developer',2,files[1])]}
+  ].map(x=>JSON.stringify(x)),respond,respond,respond,JSON.stringify(pass),JSON.stringify(pass));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'fix both'});
+  const done=await until(j.id,j=>j.state==='merged');
+  const snapshots=done.timeline.map((f:any)=>f.workers.recovery).filter(Boolean);
+  assert.ok(snapshots.some((rows:any[])=>rows[1]?.status==='waiting'&&rows[1].waiting_for.join()==='developer#2'&&
+    rows[2].status==='running'&&rows[3].status==='running'));
+  assert.ok(snapshots.some((rows:any[])=>rows[1]?.status==='running'&&rows[2].status==='running'&&rows[3].status==='passed'));
+  for(const file of files)assert.equal(git('show',done.merged+':'+file),'fixed');
   assert.equal(answers.length,0);
 });
