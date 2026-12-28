@@ -44,6 +44,8 @@ pub(super) struct Adaptation {
     pub(super) completed: Vec<usize>,
     pub(super) running: Vec<usize>,
     pub(super) failed: Vec<usize>,
+    // A new local failure gets a direct retry even after unrelated setbacks.
+    pub(super) retry_failed: bool,
     pub(super) setbacks: usize,
     pub(super) experience: Experience,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,6 +62,7 @@ impl Adaptation {
         self.completed.clear();
         self.running.clear();
         self.failed.clear();
+        self.retry_failed = false;
     }
     pub(super) fn reset(&mut self) {
         self.parts.clear();
@@ -109,28 +112,63 @@ impl Adaptation {
         Ok(())
     }
 
-    /// Решает, нужно ли разбить файлы на части, и строит части.
-    ///
-    /// Разбиение выполняется, если файлов больше одного и (руководитель запросил,
-    /// файлов не меньше четырёх или есть пересечение с опытом), либо при двух и более
-    /// затруднениях даже для одного файла. Группы — непересекающиеся упорядоченные
-    /// смежные наборы путей: не более четырёх групп размером `ceil(files/4)`;
-    /// при двух-четырёх файлах каждый файл получает отдельного разработчика.
+    // File count and historical overlap are hints for the lead, not evidence
+    // of independent work. A replacement inherits the entire assignment.
     pub(super) fn plan(&mut self, files: &[String], requested: bool) -> bool {
-        let overlaps_learned = files
-            .iter()
-            .any(|f| self.experience.learned.iter().any(|l| l == f));
-        let multi = files.len() > 1 && (requested || files.len() >= 4 || overlaps_learned);
-        let split = multi || (self.setbacks >= 2 && !files.is_empty());
-        if split {
-            self.delegated_after_stall = self.setbacks >= 2 || self.switches >= 3;
-            let chunk = files.len().div_ceil(4);
-            self.depends_on.clear();
-            self.strong_parts.clear();
-            self.parts = files.chunks(chunk).map(|c| c.to_vec()).collect();
-            self.restart();
+        if files.is_empty() || !self.parts.is_empty() {
+            return false;
         }
-        split
+        if requested && files.len() > 1 {
+            let mid = files.len().div_ceil(2);
+            self.parts = vec![files[..mid].to_vec(), files[mid..].to_vec()];
+            self.strong_parts.clear();
+        } else if self.setbacks >= 2 {
+            self.parts = vec![files.to_vec()];
+        } else {
+            return false;
+        }
+        self.delegated_after_stall = self.setbacks >= 2;
+        self.depends_on.clear();
+        self.restart();
+        true
+    }
+
+    // Pack adjacent paths using actual JSON sizes (including escapes).
+    // Greedy maximal prefixes minimize the number of order-preserving groups.
+    pub(super) fn fit_context(
+        &mut self,
+        paths: &[String],
+        sources: &BTreeMap<String, String>,
+    ) -> Result<bool> {
+        let mut groups = Vec::new();
+        let mut group = Vec::new();
+        let mut bytes = 2; // {}
+        for path in paths {
+            let body = sources.get(path).context("Нет файла назначения")?;
+            let entry = serde_json::to_vec(path)?.len() + 1 + serde_json::to_vec(body)?.len();
+            ensure!(
+                entry + 2 <= workspace::FILE_CONTEXT_BYTES,
+                "Файл превышает лимит контекста"
+            );
+            if bytes + usize::from(!group.is_empty()) + entry > workspace::FILE_CONTEXT_BYTES {
+                groups.push(std::mem::take(&mut group));
+                bytes = 2;
+            }
+            bytes += usize::from(!group.is_empty()) + entry;
+            group.push(path.clone());
+        }
+        if groups.is_empty() {
+            return Ok(false);
+        }
+        groups.push(group);
+        ensure!(groups.len() <= 4, "Выберите меньше файлов для изменения");
+        let strong = self.strong_parts.contains(&1);
+        self.assign(paths, groups)?;
+        if strong {
+            self.strong_parts = (1..=self.parts.len()).collect();
+        }
+        self.delegated_after_stall = self.setbacks >= 2 || self.switches >= 3;
+        Ok(true)
     }
 
     /// '#' cannot collide with a permanent specialist's identifier.
@@ -309,11 +347,12 @@ mod tests {
             ..Default::default()
         };
         assert!(!next.plan(&["c".into(), "d".into()], false));
-        assert!(next.plan(&["a".into(), "d".into()], false));
+        assert!(!next.plan(&["a".into(), "d".into()], false));
         insert("4", "a", "merged", &json!({"files":["a","b"]}))?;
         refresh(&f, &mut seen)?;
         assert!(Experience::load(&f, "a").learned.is_empty());
-        assert_eq!(next.parts.len(), 2);
+        assert!(next.parts.is_empty());
+        assert_eq!(next.experience.learned, ["a", "b"]);
         Ok(())
     }
 
@@ -358,25 +397,41 @@ mod tests {
         let paths: Vec<_> = (0..24).map(|i| format!("file{i}")).collect();
         assert!(!a.plan(&paths[..1], true));
         assert!(!a.plan(&paths[..3], false));
-        assert!(a.plan(&paths[..4], false));
+        assert!(!a.plan(&paths, false));
         a.reset();
         a.setbacks = 2;
-        assert!(a.plan(&paths[..1], false));
+        assert!(a.plan(&paths[..3], false));
+        assert_eq!(a.parts, [paths[..3].to_vec()]);
         assert_eq!(a.role(0), "developer#2");
         assert!(a.delegated_after_stall);
         a.reset();
         a.switches = 3;
-        assert!(a.plan(&paths[..2], true));
-        assert!(a.delegated_after_stall);
+        assert!(!a.plan(&paths[..2], false));
         a.reset();
         assert!(!a.delegated_after_stall);
         assert!(a.parts.is_empty());
         assert_eq!(a.setbacks, 0);
         for n in 2..=24 {
+            a.reset();
             assert!(a.plan(&paths[..n], true));
-            assert!((2..=4).contains(&a.parts.len()));
+            assert_eq!(a.parts.len(), 2);
             assert_eq!(a.parts.concat(), paths[..n]);
         }
+    }
+
+    #[test]
+    fn context_groups_preserve_related_files_and_count_json_escapes() -> Result<()> {
+        let mut a = Adaptation::default();
+        let paths = ["module", "tests", "other", "docs"].map(String::from);
+        let mut sources: BTreeMap<_, _> = paths
+            .iter()
+            .map(|p| (p.clone(), "a".repeat(30_000)))
+            .collect();
+        assert!(!a.fit_context(&paths, &sources)?);
+        sources.insert(paths[0].clone(), "\n".repeat(40_000));
+        assert!(a.fit_context(&paths, &sources)?);
+        assert_eq!(a.parts, [paths[..2].to_vec(), paths[2..].to_vec()]);
+        Ok(())
     }
 
     #[test]

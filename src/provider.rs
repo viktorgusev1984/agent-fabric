@@ -65,11 +65,28 @@ pub fn request_timed(
     ollama: bool,
     timeout: Duration,
 ) -> Result<String> {
-    outbound::messages(messages)?;
-    ensure!(!config.is_null(), "Настройте провайдера LLM");
     if config["client"].is_string() {
         return harness::request_timed(config, messages, object_mode, timeout);
     }
+    http_request(
+        config,
+        messages,
+        object_mode,
+        ollama,
+        timeout.min(Duration::from_secs(60)),
+    )
+}
+
+// The blocking response reader applies this timeout to each read.
+pub(crate) fn http_request(
+    config: &V,
+    messages: &V,
+    object_mode: bool,
+    ollama: bool,
+    timeout: Duration,
+) -> Result<String> {
+    outbound::messages(messages)?;
+    ensure!(!config.is_null(), "Настройте провайдера LLM");
     let mut body = json!({"model":config["model"],"messages":messages,"stream":false});
     if object_mode {
         body["response_format"] = json!({"type":"json_object"})
@@ -82,7 +99,7 @@ pub fn request_timed(
     let body = body.to_string();
     ensure!(body.len() <= 192 * 1024, "Запрос LLM слишком велик");
     let client = reqwest::blocking::Client::builder()
-        .timeout(timeout.min(Duration::from_secs(60)))
+        .timeout(timeout)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

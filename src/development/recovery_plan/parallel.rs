@@ -55,6 +55,56 @@ impl Dependencies {
         Self(deps)
     }
 
+    // A lead may echo the full roster when retrying a failed writer.
+    // Preserve independent results only for an unchanged assignment. Explicit
+    // rework, changed instructions and contested files still take precedence.
+    pub(super) fn reuse_independent(
+        &self,
+        previous: &[Worker],
+        next: &mut [Worker],
+        allocation: &mut Allocation,
+    ) {
+        let mut failed = previous.iter().filter(|w| {
+            w.assignment.role == Role::Developer && matches!(w.outcome, Outcome::Failed { .. })
+        });
+        let requested: Vec<_> = allocation
+            .selected
+            .iter()
+            .map(|&i| &next[i].assignment)
+            .filter(|a| a.role == Role::Developer)
+            .flat_map(|a| a.files.iter().cloned())
+            .collect();
+        if !failed.any(|w| w.assignment.files.iter().any(|p| requested.contains(p))) {
+            return;
+        }
+        allocation.selected.retain(|&i| {
+            let a = &next[i].assignment;
+            if a.role != Role::Developer
+                || a.files.iter().any(|p| {
+                    allocation.resolved.contains_key(p)
+                        || self
+                            .0
+                            .get(p)
+                            .is_some_and(|deps| deps.iter().any(|input| requested.contains(input)))
+                })
+            {
+                return true;
+            }
+            if let Some(old) = previous.iter().find(|w| {
+                let b = &w.assignment;
+                b.role == a.role
+                    && b.slot == a.slot
+                    && b.files == a.files
+                    && b.instructions == a.instructions
+                    && matches!(w.outcome, Outcome::Proposed { .. } | Outcome::Ready)
+            }) {
+                next[i].outcome = old.outcome.clone();
+                return false;
+            }
+            true
+        });
+    }
+
     // A check skipped for a missing input can run again with its replacement writer.
     pub(super) fn include_blocked(
         &self,

@@ -2,17 +2,119 @@ use super::*;
 use std::io::Read;
 
 const FAIL: &str = "Неполный поток клиента или вызов инструментов";
-pub(super) const HARD: Duration = Duration::from_secs(360);
 // A single token can occupy an entire JSON envelope. Bound wire bytes
 // separately from the answer and never retain the full transcript in memory.
 const MAX_WIRE: u64 = 32 * 1024 * 1024;
+
+fn check_idle(last: Option<Duration>, now: Duration, idle: Duration) -> Result<()> {
+    if now.saturating_sub(last.unwrap_or_default()) >= idle {
+        let reason = if last.is_some() {
+            "Нет прогресса генерации"
+        } else {
+            "Нет первого вывода клиента"
+        };
+        bail!(ClientRunFailure(format!("{reason} ({} с)", idle.as_secs())))
+    }
+    Ok(())
+}
+
+// Project commands and explicitly timed requests keep their caller's deadline.
+// Only development agents use an inactivity timer.
+pub(super) enum Output<'a> {
+    Deadline,
+    Buffered(Option<Duration>),
+    Codex {
+        partial: Vec<u8>,
+        last: Option<Duration>,
+    },
+    Stream(Stream<'a>),
+}
+
+impl Output<'_> {
+    pub fn poll(
+        &mut self,
+        file: &mut fs::File,
+        now: Duration,
+        limit: Duration,
+        done: bool,
+    ) -> Result<()> {
+        // Drain pending output first, including a final frame at the boundary.
+        let last = match self {
+            Self::Deadline => {
+                if !done && now >= limit {
+                    bail!(ClientRunFailure(format!(
+                        "Истекло время ответа клиента ({} с)",
+                        limit.as_secs()
+                    )))
+                }
+                return Ok(());
+            }
+            Self::Stream(s) => {
+                s.poll(file, now, done)?;
+                s.last
+            }
+            Self::Codex { partial, last } => {
+                let remaining = file
+                    .metadata()?
+                    .len()
+                    .saturating_sub(file.stream_position()?);
+                if remaining > 0 {
+                    file.take(remaining).read_to_end(partial)?;
+                    if let Some(end) = partial.iter().rposition(|b| *b == b'\n') {
+                        for line in partial[..=end].split(|b| *b == b'\n') {
+                            if line.iter().all(u8::is_ascii_whitespace) {
+                                continue;
+                            }
+                            let e: V = serde_json::from_slice(line).ok().context(FAIL)?;
+                            if e["type"] == "item.completed"
+                                && matches!(
+                                    e["item"]["type"].as_str(),
+                                    Some("reasoning" | "agent_message")
+                                )
+                                && e["item"]["text"]
+                                    .as_str()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                            {
+                                *last = Some(now);
+                            }
+                        }
+                        partial.drain(..=end);
+                    }
+                }
+                *last
+            }
+            Self::Buffered(last) => {
+                let remaining = file
+                    .metadata()?
+                    .len()
+                    .saturating_sub(file.stream_position()?);
+                let mut pending = file.take(remaining);
+                let mut buf = [0; 8192];
+                loop {
+                    let n = pending.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if buf[..n].iter().any(|b| !b.is_ascii_whitespace()) {
+                        *last = Some(now);
+                    }
+                }
+                *last
+            }
+        };
+        if !done {
+            check_idle(last, now, limit)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Stream<'a> {
     model: &'a str,
     offset: u64,
     partial: Vec<u8>,
-    last: Duration,
+    last: Option<Duration>,
     initialized: bool,
     started: bool,
     block: Option<(&'static str, u64)>,
@@ -29,22 +131,6 @@ impl<'a> Stream<'a> {
             model,
             ..Default::default()
         }
-    }
-
-    pub fn check(&self, now: Duration, idle: Duration) -> Result<()> {
-        if now >= HARD {
-            bail!(ClientRunFailure(format!(
-                "Достигнут предел вызова клиента ({} с)",
-                HARD.as_secs()
-            )))
-        }
-        if now.saturating_sub(self.last) >= idle {
-            bail!(ClientRunFailure(format!(
-                "Нет прогресса генерации ({} с)",
-                idle.as_secs()
-            )))
-        }
-        Ok(())
     }
 
     pub fn poll(&mut self, file: &mut fs::File, now: Duration, done: bool) -> Result<()> {
@@ -172,8 +258,8 @@ impl<'a> Stream<'a> {
                     Some(i) == index && delta["type"] == format!("{kind}_delta"),
                     "{FAIL}"
                 );
-                if !delta[kind].as_str().context(FAIL)?.is_empty() {
-                    self.last = now;
+                if !delta[kind].as_str().context(FAIL)?.trim().is_empty() {
+                    self.last = Some(now);
                 }
             }
             Some("content_block_stop") if self.block.is_some_and(|(_, i)| Some(i) == index) => {
@@ -213,7 +299,62 @@ mod tests {
         ]
     }
     #[test]
-    fn only_complete_deltas_extend_idle_time_and_never_the_hard_cap() -> Result<()> {
+    fn buffered_progress_is_incremental_and_independent_of_command_deadlines() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        let mut reader = file.reopen()?;
+        let mut output = Output::Buffered(None);
+        assert!(
+            output
+                .poll(&mut reader, IDLE, IDLE, false)
+                .unwrap_err()
+                .to_string()
+                .contains("первого")
+        );
+        for n in 1..=4 {
+            write!(file, "data")?;
+            output.poll(&mut reader, IDLE * n, IDLE, false)?;
+        }
+        writeln!(file, "  ")?;
+        assert!(
+            output
+                .poll(&mut reader, IDLE * 5, IDLE, false)
+                .unwrap_err()
+                .to_string()
+                .contains("прогресса")
+        );
+        assert!(
+            Output::Deadline
+                .poll(&mut reader, IDLE, IDLE, false)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_ignores_service_events_and_partial_lines() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        let mut reader = file.reopen()?;
+        let mut output = Output::Codex {
+            partial: Vec::new(),
+            last: None,
+        };
+        let message = json!({"type":"item.completed","item":{"type":"reasoning","text":"working"}});
+        write!(file, "{message}")?;
+        output.poll(&mut reader, Duration::from_secs(119), IDLE, false)?;
+        writeln!(file)?;
+        output.poll(&mut reader, IDLE, IDLE, false)?;
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"item.completed","item":{"type":"error","severity":"warning","text":"retry"}})
+        )?;
+        write!(file, "{message}")?;
+        assert!(output.poll(&mut reader, IDLE * 2, IDLE, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_complete_deltas_extend_idle_time_even_over_a_week() -> Result<()> {
         let mut s = Stream::new("chosen");
         let mut file = tempfile::NamedTempFile::new()?;
         let mut reader = file.reopen()?;
@@ -225,11 +366,15 @@ mod tests {
         let split = delta.find("да").unwrap() + 1;
         file.write_all(&delta.as_bytes()[..split])?;
         s.poll(&mut reader, Duration::from_secs(110), false)?;
-        assert!(s.check(IDLE, IDLE).unwrap_err().is::<ClientRunFailure>());
+        assert!(
+            check_idle(s.last, IDLE, IDLE)
+                .unwrap_err()
+                .is::<ClientRunFailure>()
+        );
         file.write_all(&delta.as_bytes()[split..])?;
         writeln!(file)?;
         s.poll(&mut reader, Duration::from_secs(119), false)?;
-        s.check(Duration::from_secs(121), IDLE)?;
+        check_idle(s.last, Duration::from_secs(121), IDLE)?;
         s.event(
             json!({"type":"system","subtype":"retry"}),
             Duration::from_secs(200),
@@ -240,19 +385,23 @@ mod tests {
         )?;
         let mut empty = events[3].clone();
         empty["event"]["delta"]["text"] = json!("");
-        s.event(empty, Duration::from_secs(210))?;
-        assert!(s.check(Duration::from_secs(239), IDLE).is_err());
-        for t in [220, 330] {
+        s.event(empty.clone(), Duration::from_secs(210))?;
+        empty["event"]["delta"]["text"] = json!("  ");
+        s.event(empty, Duration::from_secs(215))?;
+        assert!(check_idle(s.last, Duration::from_secs(239), IDLE).is_err());
+        for t in (220..=604900).step_by(110) {
+            check_idle(s.last, Duration::from_secs(t), IDLE)?;
             writeln!(file, "{delta}")?;
             s.poll(&mut reader, Duration::from_secs(t), false)?;
         }
-        s.check(Duration::from_secs(359), IDLE)?;
-        assert!(s.check(HARD, IDLE).unwrap_err().is::<ClientRunFailure>());
+        let last = s.last.unwrap();
+        assert!(last >= Duration::from_secs(604800));
+        assert!(check_idle(s.last, last + IDLE, IDLE).is_err());
         for e in &events[4..7] {
             writeln!(file, "{e}")?;
         }
         write!(file, "{}", events[7])?;
-        s.poll(&mut reader, Duration::from_secs(350), true)?;
+        s.poll(&mut reader, last + Duration::from_secs(1), true)?;
         assert_eq!(s.finish()?, "да");
         Ok(())
     }
@@ -278,10 +427,10 @@ mod tests {
         assert!(s.event(retry.clone(), Duration::from_secs(70)).is_err());
         retry["data"]["discardedToolCalls"] = json!(0);
         s.event(retry, Duration::from_secs(71))?;
-        assert_eq!(s.last, Duration::from_secs(60));
+        assert_eq!(s.last, Some(Duration::from_secs(60)));
         assert!(s.event(events[3].clone(), Duration::from_secs(90)).is_err());
         s.event(fragment, Duration::from_secs(135))?;
-        s.check(Duration::from_secs(190), IDLE)?;
+        check_idle(s.last, Duration::from_secs(190), IDLE)?;
         for e in &events[2..] {
             s.event(e.clone(), Duration::from_secs(190))?;
         }

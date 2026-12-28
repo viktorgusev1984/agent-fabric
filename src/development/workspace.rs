@@ -6,6 +6,12 @@ pub(super) const FILE_CONTEXT_BYTES: usize = 125_000;
 pub(super) const PATCH_BYTES: usize = 110_000;
 pub(super) const PATCH_FILE_BYTES: usize = 64_000;
 
+pub(super) struct CheckReport {
+    pub ok: bool,
+    pub summary: String,
+    pub complete: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct PatchSize {
     total: usize,
@@ -374,30 +380,41 @@ impl<'a> Workspace<'a> {
             .stderr(Stdio::null());
         run_status(cmd, "", 900)
     }
-    pub fn check(&self) -> Result<(bool, String)> {
+    pub fn check(&self) -> Result<CheckReport> {
         self.files()?;
         let dir = tempfile::tempdir()?;
         let prefix = format!("--prefix={}/", dir.path().display());
         self.git(&["checkout-index", "-a", &prefix], "")?;
         let (code, s) = Self::local_check(dir.path(), &self.policy.check)?;
-        let ok = code == Some(0);
-        let summary = s
-            .chars()
-            .rev()
+        Ok(self.check_report(code == Some(0), &s, dir.path()))
+    }
+
+    fn check_report(&self, ok: bool, output: &str, dir: &Path) -> CheckReport {
+        // Redacting the checkout path can shorten a truncated diagnostic.
+        // Determine completeness before replacing it.
+        let mut tail = output.chars().rev();
+        let summary = tail
+            .by_ref()
             .take(3000)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
             .collect::<String>()
-            .replace(&dir.path().display().to_string(), ".");
+            .replace(&dir.display().to_string(), ".");
         if self.safe(&summary).is_err() {
-            return Ok((
+            return CheckReport {
                 ok,
-                "Вывод тестов скрыт локальным фильтром. Ориентируйтесь на статус выполнения."
-                    .into(),
-            ));
+                summary:
+                    "Вывод тестов скрыт локальным фильтром. Ориентируйтесь на статус выполнения."
+                        .into(),
+                complete: false,
+            };
         }
-        Ok((ok, summary))
+        CheckReport {
+            ok,
+            summary,
+            complete: tail.next().is_none(),
+        }
     }
 }
 
@@ -471,7 +488,17 @@ mod tests {
         assert_eq!(w.inventory()?["web/index.ts"], 2);
         change(&files[0], "aa", "updated")?;
         w.git(&["read-tree", &tree], "")?;
-        assert_eq!(w.check()?, (true, "aa".into()));
+        let report = w.check()?;
+        assert!(report.ok && report.complete);
+        assert_eq!(report.summary, "aa");
+        let output = format!(
+            "{}\n{}/web/index.ts(1,1): error TS123: bad",
+            "x".repeat(3000),
+            dir.path().display()
+        );
+        let report = w.check_report(false, &output, dir.path());
+        assert!(report.summary.chars().count() < 3000);
+        assert!(!report.complete);
         Ok(())
     }
 }

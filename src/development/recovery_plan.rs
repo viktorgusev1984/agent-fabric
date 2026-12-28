@@ -8,7 +8,7 @@ mod rounds;
 pub(super) use rounds::restore_exhausted;
 
 const MAX_ATTEMPTS: usize = 3;
-const LEAD: &str = r#"Пересмотри стратегию после затруднения. Каждое назначение запускает отдельный CLI. Начни с одного исполнителя для связанных файлов. Разделяй работу только для независимых изменений или при нехватке контекста. Не дублируй предстоящую приёмку. Временная проверка нужна только для конкретного риска до сборки. Объединяй близкие вопросы в одном назначении. Учитывай уже занятые номера и заменяй неудачное назначение в том же слоте. Проверяющие дождутся правок своих файлов. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений вместе с сохранёнными. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
+const LEAD: &str = r#"Пересмотри стратегию после затруднения. Каждое назначение запускает отдельный CLI. При сбое повтори только упавшие назначения, сохрани все пригодные предложения. Для связанных файлов, включая тесты, оставь одного исполнителя. Не дроби задание из-за числа файлов, повторных ошибок или смены раунда. Разделяй работу только для независимых изменений или при нехватке контекста. Не дублируй предстоящую приёмку. Временная проверка нужна только для конкретного риска до сборки. Объединяй близкие вопросы в одном назначении. Учитывай уже занятые номера и заменяй неудачное назначение в том же слоте. Проверяющие дождутся правок своих файлов. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений вместе с сохранёнными. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
 
 #[derive(Deserialize)]
 #[serde(tag = "strategy", rename_all = "snake_case", deny_unknown_fields)]
@@ -262,6 +262,8 @@ impl RecoveryPlan {
             Decision::Assign { assignments } => {
                 let (mut next, mut allocation) =
                     Worker::assign(&self.temporary, assignments, &self.files)?;
+                self.dependencies
+                    .reuse_independent(&self.temporary, &mut next, &mut allocation);
                 self.dependencies
                     .include_blocked(&mut next, &mut allocation.selected)?;
                 // Explicit reassignment supersedes only that file. Keep the
@@ -589,6 +591,42 @@ mod tests {
             "Не все запросы исполнены"
         );
         result
+    }
+
+    #[test]
+    fn repeating_the_plan_reuses_an_independent_proposal() -> Result<()> {
+        let (mut plan, team, files) = fixture();
+        let decision = assign(vec![
+            assignment("developer", 1, "a.rs"),
+            assignment("developer", 2, "b.rs"),
+        ]);
+        let edit = |path: &str, old: &str| json!({"summary":"fix","edits":[{"path":path,"old":old,"new":"fixed"}]});
+        run(
+            &mut plan,
+            &team,
+            &files,
+            vec![decision.clone(), edit("a.rs", "a"), V::Null],
+        )?;
+        assert!(matches!(
+            plan.temporary[0].outcome,
+            Outcome::Proposed { .. }
+        ));
+        assert!(matches!(plan.temporary[1].outcome, Outcome::Failed { .. }));
+        plan.attempt(&team, &files, "Повтор", &mut |_, _, data| {
+            let a = &data["assignment"];
+            if a.is_null() {
+                return Ok(decision.clone());
+            }
+            assert_eq!(a["slot"], 2);
+            Ok(edit("b.rs", "b"))
+        })?;
+        assert_eq!(plan.attempts[1].worker_inputs.len(), 1);
+        assert!(
+            plan.temporary
+                .iter()
+                .all(|w| matches!(w.outcome, Outcome::Proposed { .. }))
+        );
+        Ok(())
     }
 
     #[test]
@@ -1722,7 +1760,7 @@ fn stalled_part(a: &adaptation::Adaptation) -> Result<Option<usize>> {
         a.running.is_empty(),
         "Дождитесь завершения активных назначений"
     );
-    if a.completed.is_empty() {
+    if a.completed.is_empty() && (a.failed.is_empty() || a.parts.len() <= 1) {
         return Ok(None);
     }
     let scheduler = a.schedule()?.context("Нет плана частей")?;
