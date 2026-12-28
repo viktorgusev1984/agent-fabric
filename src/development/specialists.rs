@@ -51,6 +51,8 @@ pub(crate) struct Setup {
     pub max_tools: u8,
 }
 impl Setup {
+    pub(super) const MAX_TURNS: u8 = 32;
+    pub(super) const MAX_TOOLS: u8 = 48;
     pub(crate) fn standard(role: &str) -> Self {
         let skills = match role {
             "lead" => vec!["planning"],
@@ -106,7 +108,8 @@ impl Setup {
             "Инструменты не соответствуют роли"
         );
         ensure!(
-            (2..=32).contains(&self.max_turns) && (1..=48).contains(&self.max_tools),
+            (2..=Self::MAX_TURNS).contains(&self.max_turns)
+                && (1..=Self::MAX_TOOLS).contains(&self.max_tools),
             "Проверьте лимиты сеанса"
         );
         Ok(())

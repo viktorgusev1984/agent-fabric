@@ -518,8 +518,9 @@ fn execute(
             mode.poll(&mut output, elapsed, limit, status.is_some())
         })();
         if let Some(status) = status {
+            // The final poll may have identified a limit before the CLI exited.
             ensure!(
-                status.success(),
+                status.success() || check.as_ref().is_err_and(|e| e.is::<developer::SessionLimit>()),
                 ClientRunFailure("Клиент завершился с ошибкой".into())
             );
             check?;

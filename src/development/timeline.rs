@@ -23,7 +23,7 @@ pub(super) struct Operation {
     #[serde(flatten)]
     breakdown: overview::TokenBreakdown,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    session: Option<activity::Session>,
+    pub(super) session: Option<activity::Session>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     role: String,
@@ -55,6 +55,9 @@ impl Operation {
 
 // Never persist arbitrary stderr, exception details, model responses or tool arguments.
 fn diagnostic(name: &str, error: &anyhow::Error) -> String {
+    if let Some(limit) = error.downcast_ref::<harness::developer::SessionLimit>() {
+        return limit.to_string();
+    }
     let message = error.to_string();
     let reason = match message.as_str() {
         "Nessy завершил сеанс с ошибкой"
@@ -71,6 +74,8 @@ fn diagnostic(name: &str, error: &anyhow::Error) -> String {
         | "Нет правок. Ожидался JSON с подтверждением готовности или запросом файлов"
         | "Нет правок или явного подтверждения готовности"
         | "Неверный формат решения руководителя"
+        | "Недопустимое увеличение лимита сеанса"
+        | "При исчерпании лимита нужна рекомендация или увеличение лимита"
         | "Недопустимый этап возврата"
         | "Нужен краткий ответ руководителя"
         | "Вопрос руководителю нужно задать отдельно от правок"

@@ -304,21 +304,26 @@ new ResizeObserver(()=>{
 motion.onchange=()=>connect();
 verticalLayout.onchange=()=>paint();
 
+function sessionCounts(s:NonNullable<Card['session']>){
+  return 'Ход '+s.turns+'/'+s.setup.max_turns+' · вызовы '+s.tools.length+'/'+s.setup.max_tools;
+}
 function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   const signal=node('span','','signal');
+  const counts=c.session?sessionCounts(c.session):'';
   signal.setAttribute('aria-hidden','true');
   if(phase(i)===2){
     const text=node('span',c.title);
     if(c.waitReason)text.append(node('span',c.waitReason,'waitReason'));
-    if(c.state==='active'&&c.status!=='В работе')text.append(node('span',c.status,'liveAction'));
+    if((c.state==='active'&&c.status!=='В работе')||c.status==='Ждёт руководителя')text.append(node('span',c.status,'liveAction'));
+    if(counts)text.append(node('span',counts,'sessionCounts'));
     button.replaceChildren(signal,text);
-    button.setAttribute('aria-label',c.title+' · '+(c.waitReason??c.status));
-    button.title=c.title+' · '+(c.waitReason??c.status);
+    button.title=[c.title,c.waitReason??c.status,counts].filter(Boolean).join(' · ');
+    button.setAttribute('aria-label',button.title);
     return;
   }
   const local=j?.improvement&&!j.improvement.auto_merge;
   const title=i===5&&!local?'GitHub':c.title;
-  const sub=c.session?'Ход '+c.session.turns+' · вызовов '+c.session.tools.length:
+  const sub=counts?counts:
     c.signal?'Без инструментов':c.key===baselineKey?'До разработки':
     i===0?(j?.stage==='assess'?'Оценка улучшения':'План и критерии'):
     i===5?(local?'Ветка improvement':j?.pr?'PR #'+j.pr:'Pull request'):
@@ -328,7 +333,7 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   const status=c.state==='passed'?(c.key==='lead'?'План готов':c.key===baselineKey?'Готово':i===5&&j?label(j):'Готово'):(c.waitReason??c.status).replace(/^[↶!] /,'');
   const state=node('small','');
   state.append(node('span',status,'reason'));
-  button.replaceChildren(node('strong',title),node('span',sub,'sub'),state);
+  button.replaceChildren(node('strong',title),node('span',sub,counts?'sub sessionCounts':'sub'),state);
   if(i===1)button.prepend(signal);
   button.title=[title,sub,status,...(c.session?[toolTrace(c.session)]:[])].join(' · ');
 }
@@ -386,7 +391,7 @@ function draw(rows:Card[][],j?:Job){
         contents(button,c,i,j);
         if(usage){
           (button.querySelector('small')??button).append(node('b',usage,'nodeUsage'));
-          button.setAttribute('aria-label',[c.title,c.invited?'Приглашён':'',c.waitReason??c.status,usage].filter(Boolean).join(' · '));
+          button.setAttribute('aria-label',[c.title,c.invited?'Приглашён':'',c.waitReason??c.status,c.session&&sessionCounts(c.session),usage].filter(Boolean).join(' · '));
         }
       }
       button.onclick=()=>{
@@ -467,7 +472,7 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
       node('p','Итерация '+iteration+' · '+result));
     if(op.name==='model'){
       for(const e of op.session?.incidents??[])entry.append(node('p',new Date(e.time).toLocaleTimeString('ru')+' · '+incidentText(e)));
-      if(op.session)entry.append(node('p','Ходов · '+op.session.turns+' · вызовов · '+op.session.tools.length),node('p',toolTrace(op.session)),node('p','Навыки · '+op.session.setup.skills.join(', ')));
+      if(op.session)entry.append(node('p',sessionCounts(op.session)),node('p',toolTrace(op.session)),node('p','Навыки · '+op.session.setup.skills.join(', ')));
       entry.append(node('p','Токены · '+(op.tokens??'нет данных')+' · вход '+(op.input_tokens??'—')+
         ' · из кэша '+(op.cached_tokens??'—')+' · выход '+(op.output_tokens??'—')));
       const cost=op.cost_micros;
@@ -545,7 +550,7 @@ function paint(animate:boolean|Frame=false){
       card.signal=activity?.[card.key];
       card.session=card.signal?.session;
       card.status=liveAction(card,j,card.signal);
-    }else if(card.state==='passed'){
+    }else if(card.state==='passed'||card.key===j.workers?.consultation?.[0]?.requester){
       card.session=j.usage?.ops.filter(op=>op.role===card.key&&op.name==='model'&&matchesAssignment(card.key,i,op.stage)).at(-1)?.session;
     }
   }));

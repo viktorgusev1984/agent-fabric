@@ -1972,27 +1972,29 @@ pub(super) fn recover(
                 } else {
                     None
                 };
-                desk.run(&key, data.clone(), context, |event| report(Event::Consultation(event)), |data| {
-                    let setup = assignment
-                        .get("setup")
-                        .cloned()
-                        .map(serde_json::from_value)
-                        .transpose()?
-                        .unwrap_or_else(|| t.setup(role));
+                let setup = assignment
+                    .get("setup")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?
+                    .unwrap_or_else(|| t.setup(role));
+                let mut draft = Vec::new();
+                desk.run(&key, setup, data.clone(), context, |event| report(Event::Consultation(event)), |data, setup| {
                     if meter.native(model) {
                         if role == "developer" {
                             developer::write(
                                 model,
-                                &setup,
+                                setup,
                                 data,
                                 "Complete only your assigned work.",
                                 context.context("Нет снимка проекта для разработки")?,
+                                &mut draft,
                             )
                         } else {
-                            developer::inspect(model, &setup, data, rule, directory)
+                            developer::inspect(model, setup, data, rule, directory)
                         }
                     } else {
-                        developer::single(model, &setup, data, rule, directory)
+                        developer::single(model, setup, data, rule, directory)
                     }
                 })
             })
