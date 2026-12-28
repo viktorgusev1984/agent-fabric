@@ -8,6 +8,7 @@ export type Operation = {
   role:string;name:string;elapsed_us:number;tokens:number|null;cost_micros:number|null;ok:boolean;
 };
 export type Frame = Batch & {
+  rework_to?:string[];
   operations?:Operation[];
   seq:number;time:string;from:string|null;stage:string;state:string;iteration:number;
   kind:string;history_len:number;parts:number;pr:number|null;workers:Workers;
@@ -103,15 +104,33 @@ export function correction(frames:Frame[]){
   }
 }
 
+// Older recordings only identify the recipient when the first wave starts.
+// Stay within the displayed history, and keep that wave as workers finish.
+export function reworkRoute(frames:Frame[]){
+  const event=correction(frames);
+  if(!event)return;
+  for(let i=frames.indexOf(event)+1;i<frames.length;i++){
+    const f=frames[i];
+    const team=f.workers?.recovery?.filter(w=>w.status==='running').map(w=>w.key);
+    const targets=team?.length?team:(f.running??[]).filter(n=>n>=0&&n<f.parts)
+      .map(n=>'developer#'+(f.parts===1?2:n+1));
+    if(targets.length)return {event,targets,seq:event.rework_to?.length?event.seq:f.seq};
+  }
+  return {event,targets:event.rework_to??[],seq:event.seq};
+}
+
 export function movementTitle(rows:Card[][],j?:Job){
   const frame=j?.timeline?.at(-1);
   if(!frame)return '';
   const action=movement(frame);
-  if(action==='rework'){
+  const back=reworkRoute(j?.timeline??[]);
+  if(action==='rework'||back?.seq===frame.seq){
     // Automated checks used to log their result under the tester role.
-    const origin=frame.from??'';
+    const origin=back?.event.from??frame.from??'';
     const rejected=rows[column(origin)]?.filter(c=>c.state==='returned').map(c=>c.title);
-    return (rejected?.join(', ')||labels[origin]||'Проверка')+' → Разработка';
+    const recipients=rows.slice(0,2).flat().filter(c=>back?.targets.includes(c.key));
+    return (rejected?.join(', ')||labels[origin]||'Проверка')+' → '+
+      (recipients.map(c=>c.title).join(', ')||'Разработка');
   }
   const role=j?.history.at(-1)?.role;
   const actor=role==='system'&&action==='retry'?
@@ -131,6 +150,9 @@ export function planRoute<T>(nodes:T[]){
 }
 export function graph(roles:string[],j?:Job):Card[][] {
   const a=j?.adaptation, parts=a?.parts??[];
+  const frame=j?.timeline?.at(-1);
+  const returning=movement(frame)==='rework'&&j?.state==='running';
+  const recipients=returning?frame?.rework_to:undefined;
   const active=!j?-1:['merged','ready'].includes(j.state)?6:column(j.stage);
   function card(i:number,key:string,title:string,files:string[]=[],worker?:string):Card {
     let status=j?'Ожидает':'По плану',state='';
@@ -143,7 +165,8 @@ export function graph(roles:string[],j?:Job):Card[][] {
     }else if(j&&i===active&&worker!=='waiting'){
       state='active';status='В работе';
     }
-    if(i===1&&(!state||state==='active')&&movement(j?.timeline?.at(-1))==='rework'){
+    const recipient=recipients?.length?i<=1&&recipients.includes(key):i===1&&(!state||state==='active');
+    if(returning&&recipient){
       state='hold';status='↶ На доработку';
     }
     return {key,title,status,state,files,invited:key.startsWith('developer#')&&key!=='developer#1'};
@@ -162,7 +185,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
     const passed=a?.completed?.includes(i)||(!a?.completed?.length&&i<(a?.current??0));
     const status=passed?'passed':a?.failed?.includes(i)?'failed':a?.running?.includes(i)?'running':'waiting';
     return card(1,'developer#'+n,'Разработчик '+n,files,status);
-  }):[card(1,'developer','Разработчик',j?.files)];
+  }):[card(1,'developer','Разработчик',j?.files,returning?'waiting':undefined)];
   // Recovery takes place during development. Do not mark the later test
   // or approval stages complete when a temporary specialist participates.
   const recovery=j?.stage==='develop'?j.workers?.recovery:undefined;
@@ -175,7 +198,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
       const parents=a?.depends_on?.[i]?.filter(n=>!a.completed?.includes(n-1))??[];
       if(active===0)c.waitReason=assigned?'Ждёт входной проверки':'Ждёт плана';
       else if(nextRound)c.waitReason='До раунда '+nextRound;
-      else if(recovery?.some(w=>w.key==='lead'&&w.status==='running'))c.waitReason='Ждёт решения руководителя';
+      else if(recipients?.includes('lead')||recovery?.some(w=>w.key==='lead'&&w.status==='running'))c.waitReason='Ждёт решения руководителя';
       else if(recovery?.length){
         const owners=recovery.filter(w=>w.key.startsWith('developer#')&&w.files?.some(p=>c.files.includes(p)));
         c.waitReason=owners.length?'Передано '+owners.map(w=>'№'+w.key.split('#')[1]).join(', '):'Нет назначения в этой попытке';
@@ -263,6 +286,8 @@ export function liveHandoff(events:Frame[],previous?:number){
   const moves=changes.filter(e=>e.stage!==e.from||e.kind==='rework');
   const move=moves[0];
   if(moves.length===1&&move.from===events[pos].stage&&move.stage===last.stage&&transition(move))return move;
+  const back=reworkRoute(events);
+  if(!moves.length&&back?.targets.length&&back.seq>events[pos].seq)return back.event;
 }
 
 // Preserve the individual roles for inspection. Only the layout groups them.

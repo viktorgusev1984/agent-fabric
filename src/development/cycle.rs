@@ -24,6 +24,15 @@ pub(super) fn ask_in_project(
     Ok(v)
 }
 impl Job {
+    // Both dispatch and the rework checkpoint must agree on who goes first.
+    pub(super) fn needs_recovery(&self) -> bool {
+        let a = &self.adaptation;
+        self.improvement.is_none()
+            && (self.recovery.is_some() || (a.setbacks >= 3 && !a.retry_failed))
+            && (a.completed.is_empty() || !a.failed.is_empty())
+            && !self.feedback.trim().is_empty()
+    }
+
     fn appointment(&mut self, message: &str) {
         self.log("lead", message);
         self.history.last_mut().unwrap()["parts"] = json!(self.adaptation.parts);
@@ -1026,15 +1035,7 @@ pub(super) fn step(
             }
             j.stage = Develop;
         }
-        Develop
-            if j.improvement.is_none()
-                && (j.recovery.is_some()
-                    || (j.adaptation.setbacks >= 3 && !j.adaptation.retry_failed))
-                && (j.adaptation.completed.is_empty() || !j.adaptation.failed.is_empty())
-                && !j.feedback.trim().is_empty() =>
-        {
-            recovery_plan::recover(t, j, w, db, meter)?
-        }
+        Develop if j.needs_recovery() => recovery_plan::recover(t, j, w, db, meter)?,
         Develop => develop(t, j, w, db, &request, meter)?,
         Check => {
             let base = j.base.clone();
