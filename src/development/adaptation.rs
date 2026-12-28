@@ -35,6 +35,8 @@ impl Experience {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Adaptation {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) specialists: Vec<specialists::Guest>,
     pub(super) parts: Vec<Vec<String>>,
     pub(super) depends_on: Vec<Vec<usize>>,
     pub(super) parallel_tests: bool,
@@ -66,6 +68,7 @@ impl Adaptation {
         self.retry_failed = false;
     }
     pub(super) fn reset(&mut self) {
+        self.specialists.clear();
         self.parts.clear();
         self.parallel_tests = false;
         self.depends_on.clear();

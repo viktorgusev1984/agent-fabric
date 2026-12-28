@@ -8,7 +8,7 @@ mod rounds;
 pub(super) use rounds::restore_exhausted;
 
 const MAX_ATTEMPTS: usize = 3;
-const LEAD: &str = r#"Пересмотри стратегию после затруднения. Каждое назначение запускает отдельный CLI. При сбое повтори только упавшие назначения, сохрани все пригодные предложения. Для связанных файлов, включая тесты, оставь одного исполнителя. Не дроби задание из-за числа файлов, повторных ошибок или смены раунда. Сохраняй исходное распределение работы. При нехватке контекста уточни минимальный набор файлов исполнителя. Не дублируй предстоящую приёмку. Временная проверка нужна только для конкретного риска до сборки. Объединяй близкие вопросы в одном назначении. Учитывай уже занятые номера и заменяй неудачное назначение в том же слоте. Проверяющие дождутся правок своих файлов. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений вместе с сохранёнными. Области разработчиков не пересекаются. Не меняй критерии, постоянную команду и разрешения. При повторном отказе или отсутствии прогресса измени подход."#;
+const LEAD: &str = r#"Пересмотри стратегию после затруднения. Каждое назначение запускает отдельный CLI. При сбое повтори только упавшие назначения, сохрани все пригодные предложения. Для связанных файлов, включая тесты, оставь одного исполнителя. Не дроби задание из-за числа файлов, повторных ошибок или смены раунда. Сохраняй исходное распределение работы. При нехватке контекста уточни минимальный набор файлов исполнителя. Не дублируй предстоящую приёмку. Временная проверка нужна только для конкретного риска до сборки. Объединяй близкие вопросы в одном назначении. Учитывай уже занятые номера и заменяй неудачное назначение в том же слоте. Проверяющие дождутся правок своих файлов. Верни одно решение: {"strategy":"assign","assignments":[{"role":"developer","slot":1,"files":["путь"],"instructions":"задача","reason":"причина"}]} для назначения или замены специалистов, {"strategy":"rework","files":["путь"],"reason":"причина"} для адресной доработки либо {"strategy":"pause","reason":"причина"}. Для developer и tester доступны номера 1–4, для critic и reviewer 1–2. Всего не более 10 назначений вместе с сохранёнными. Области разработчиков не пересекаются. Для каждого назначения можно задать поле setup по каталогу catalog, выбери навыки, инструменты и лимиты для конкретного поручения. По умолчанию действует профиль роли. Не меняй критерии, постоянную команду и права проекта. При повторном отказе или отсутствии прогресса измени подход."#;
 
 #[derive(Deserialize)]
 #[serde(tag = "strategy", rename_all = "snake_case", deny_unknown_fields)]
@@ -344,7 +344,7 @@ impl RecoveryPlan {
     ) -> Result<()> {
         let index = self.attempts.len() - 1;
         let mut request = json!({
-            "brief":team.roles.get("lead"),"criteria":self.criteria,"files":self.files,
+            "catalog":specialists::catalog(),"defaults":team.setups,"brief":team.roles.get("lead"),"criteria":self.criteria,"files":self.files,
             "free_slots":temporary_workers::LIMIT.saturating_sub(self.temporary.len()),
             "feedback":feedback,"temporary":self.temporary.iter().map(|worker| {
                 let mut summary = json!(worker);
@@ -551,6 +551,7 @@ mod tests {
             prompt: String::new(),
             source: V::Null,
             title: "Команда".into(),
+            setups: Default::default(),
             roles: ["lead", "developer", "tester", "critic"]
                 .into_iter()
                 .map(|role| (role.to_string(), role.to_string()))
@@ -1955,7 +1956,26 @@ pub(super) fn recover(
                     None
                 };
                 let (response, op) = meter.measure(&key, "model", || {
-                    cycle::ask_in_project(model, rule, data, directory)
+                    let setup = assignment
+                        .get("setup")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?
+                        .unwrap_or_else(|| t.setup(role));
+                    if meter.native(model) {
+                        if role == "developer" {
+                            developer::write(
+                                model,
+                                &setup,
+                                data,
+                                "Complete only your assigned work.",
+                            )
+                        } else {
+                            developer::inspect(model, &setup, data, rule, directory)
+                        }
+                    } else {
+                        developer::single(model, &setup, data, rule, directory)
+                    }
                 });
                 report(Event::Operation(op))?;
                 response

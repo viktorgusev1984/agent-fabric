@@ -3,7 +3,11 @@ export type Worker = {key:string;title:string;status:string;files?:string[];wait
 export type Log = {parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string;round?:number};
 type Workers = Record<string,Worker[]>;
 type Batch = {completed?:number[];running?:number[];failed?:number[];depends_on?:number[][]};
+export type Setup={skills:string[];tools:string[];max_turns:number;max_tools:number};
+type Session={setup:Setup;turns:number;tools:{name:string;ok:boolean|null}[]};
+type Signal={phase:'waiting'|'answering'|'generating'|'retrying'|'tool';session?:Session};
 export type Operation = {
+  session?:Session;
   input_tokens?:number|null;cached_tokens?:number|null;output_tokens?:number|null;cpu_us?:number|null;stage?:string;rework?:boolean;
   role:string;name:string;elapsed_us:number;tokens:number|null;cost_micros:number|null;ok:boolean;
 };
@@ -13,7 +17,7 @@ export type Frame = Batch & {
   seq:number;time:string;from:string|null;stage:string;state:string;iteration:number;
   kind:string;history_len:number;parts:number;pr:number|null;workers:Workers;
 };
-export type Summary = {id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
+export type Summary = {activity?:Record<string,Signal>;id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
 export type MergePolicy = {mode:'manual'|'local'} | {mode:'github';timeout_seconds:number;required:{name:string;app_id:number;paths:string[]}[]};
 export function deliveryTerms(policy?:MergePolicy){
   if(!policy||policy.mode==='manual')return 'L2 · После локальной проверки и ревью команда откроет PR. Решение о слиянии принимает владелец в GitHub.';
@@ -42,7 +46,7 @@ export type Job = Summary & Balance & {
   target?:{repository:string;base:string;merge?:MergePolicy};
   usage?:import('./metrics.js').Report;
   improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];
-  adaptation?:Batch & {strong_parts?:number[];current:number;parts:string[][];setbacks:number};
+  adaptation?:Batch & {specialists?:{title:string;setup:Setup}[];strong_parts?:number[];current:number;parts:string[][];setbacks:number};
   team:string;iteration:number;history:Log[];url:string|null;pr:number|null;merged:string;
   files:string[];workers?:Workers;timeline?:Frame[];role_keys?:string[];
 };
@@ -71,8 +75,40 @@ export function atFrame(j:Job,f:Frame):Job {
   };
 }
 
-export type Card = {key:string;title:string;status:string;state:string;files:string[];invited:boolean;waitReason?:string;planned?:boolean};
+export type Card = {signal?:Signal;session?:Session;key:string;title:string;status:string;state:string;files:string[];invited:boolean;waitReason?:string;planned?:boolean};
 export const baselineKey='tester#baseline';
+
+// Describe the assigned work, without exposing prompts or guessing model progress.
+export function toolTrace(s:Session){
+  return s.tools.map(t=>t.name+(t.ok===false?' ×':t.ok===null?' …':'')).join(' → ')||'Без вызовов инструментов';
+}
+export function liveAction(c:Card,j:Job,signal?:Signal){
+  if(j.state!=='running'||c.state!=='active'||c.status!=='В работе')return c.status;
+  if(signal){
+    const tool=signal.session?.tools.at(-1);
+    if(signal.phase==='retrying')return 'Повторяет запрос';
+    if(tool){
+      const actions:Record<string,string[]>={read_file:['Читает файл','Прочитал файл'],edit:['Правит файл','Изменил файл'],write_file:['Записывает файл','Записал файл'],grep_search:['Ищет в коде','Проверил код'],glob:['Ищет файлы','Завершил поиск'],list_directory:['Смотрит каталог','Проверил каталог'],todo_write:['Обновляет план','Обновил план']};
+      return tool.ok===false?'Сбой · '+tool.name:actions[tool.name]?.[tool.ok?1:0]??tool.name;
+    }
+    return {waiting:'Ждёт ответа',generating:'Анализирует',answering:'Формирует ответ',tool:'Вызов инструмента'}[signal.phase];
+  }
+  if(c.key===baselineKey){
+    const checked=j.timeline?.some(f=>f.operations?.some(o=>o.role===baselineKey&&o.name==='check'));
+    return checked?'Сверяет результат':'Проверяет исходный код';
+  }
+  if(c.key==='check#diff')return 'Сверяет изменения';
+  if(c.key==='check#project')return 'Проверяет проект';
+  switch(c.key.split('#')[0]){
+    case 'lead':return j.stage==='assess'?'Оценивает задачу':'Составляет план';
+    case 'developer':return j.timeline?.some(f=>movement(f)==='rework')?'Дорабатывает код':'Готовит правки';
+    case 'tester':return 'Сверяет критерии';
+    case 'critic':return 'Проверяет решение';
+    case 'github':return j.stage==='merge'?'Проверяет слияние':j.improvement&&!j.improvement.auto_merge?'Создаёт коммит':'Публикует PR';
+    case 'system':return 'Проверяет проект';
+    default:return c.status;
+  }
+}
 
 // A numbered tester can participate in both recovery and acceptance.
 export function matchesAssignment(key:string,i:number,stage?:string){
@@ -200,7 +236,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
     if(returning&&recipient){
       state='hold';status='↶ На доработку';
     }
-    return {key,title,status,state,files,invited:key.startsWith('developer#')&&key!=='developer#1'};
+    return {key,title,status,state,files,invited:key.startsWith('guest#')||key.startsWith('developer#')&&key!=='developer#1'};
   }
   const baseline=j?.workers?.reproduce?.find(w=>w.key===baselineKey);
   const baselineEvents=j?.history?.filter(e=>e.role===baselineKey)??[];
@@ -297,6 +333,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
   }
   const reviewers=roles.filter(k=>!['lead','developer','tester'].includes(k))
     .map(k=>card(4,k,k==='critic'?'Критик':k));
+  a?.specialists?.forEach((guest,i)=>reviewers.push(card(4,'guest#'+(i+1),guest.title)));
   const result=j?.improvement&&!j.improvement.auto_merge?'Локальный коммит':j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR';
   const rows=[plan,developers,
     workers('check',[card(2,'system','Общие проверки')]),

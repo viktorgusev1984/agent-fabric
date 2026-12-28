@@ -1,10 +1,10 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
 import {returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
-import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView} from './timeline.js';
+import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,toolTrace,type Setup} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
-type Team={lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
+type Team={setups?:Record<string,Setup>;lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
 type Index={target:{repository:string;base:string;paths:string[];merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
@@ -310,6 +310,7 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   if(phase(i)===2){
     const text=node('span',c.title);
     if(c.waitReason)text.append(node('span',c.waitReason,'waitReason'));
+    if(c.state==='active'&&c.status!=='В работе')text.append(node('span',c.status,'liveAction'));
     button.replaceChildren(signal,text);
     button.setAttribute('aria-label',c.title+' · '+(c.waitReason??c.status));
     button.title=c.title+' · '+(c.waitReason??c.status);
@@ -317,7 +318,8 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   }
   const local=j?.improvement&&!j.improvement.auto_merge;
   const title=i===5&&!local?'GitHub':c.title;
-  const sub=c.key===baselineKey?'До разработки':
+  const sub=c.session?'Ход '+c.session.turns+' · вызовов '+c.session.tools.length:
+    c.signal?'Без инструментов':c.key===baselineKey?'До разработки':
     i===0?(j?.stage==='assess'?'Оценка улучшения':'План и критерии'):
     i===5?(local?'Ветка improvement':j?.pr?'PR #'+j.pr:'Pull request'):
     c.files.length?c.files[0].split('/').at(-1)!+(c.files.length>1?' +'+(c.files.length-1):''):
@@ -328,7 +330,7 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   state.append(node('span',status,'reason'));
   button.replaceChildren(node('strong',title),node('span',sub,'sub'),state);
   if(i===1)button.prepend(signal);
-  button.title=[title,sub,status].join(' · ');
+  button.title=[title,sub,status,...(c.session?[toolTrace(c.session)]:[])].join(' · ');
 }
 function draw(rows:Card[][],j?:Job){
   const flow=el('flow'),acceptance=el('acceptance');
@@ -420,10 +422,14 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   const inputs=workLinks.filter(link=>stage===1&&link.to===c.key);
   const snapshot=inputs.some(link=>link.from==='snapshot');
   const authors=inputs.map(link=>rows[1].find(item=>item.key===link.from)?.title).filter(Boolean);
-  const key=JSON.stringify([selected,t.id,j?.id,mode,c,snapshot,authors,events.length,calls.at(-1),t.roles[role]]);
+  const guest=c.key.startsWith('guest#')?j?.adaptation?.specialists?.[Number(c.key.split('#')[1])-1]:undefined;
+  const setup=c.session?.setup??guest?.setup??(mode==='design'?t.setups?.[role]:undefined);
+  const key=JSON.stringify([selected,t.id,j?.id,mode,c,snapshot,authors,events.length,calls.length,calls.at(-1),t.roles[role],setup]);
   if(box.dataset.key===key&&box.childElementCount)return;
   box.dataset.key=key;
   box.replaceChildren(node('strong',c.title+' · '+(c.waitReason??c.status)));
+  if(setup)box.append(node('p','Навыки · '+setup.skills.join(', ')),node('p','Инструменты · '+setup.tools.join(', ')),node('p','Лимиты · ходов '+setup.max_turns+' · вызовов '+setup.max_tools));
+  if(c.signal?.session)box.append(node('p',toolTrace(c.signal.session)));
   if(c.planned){
     box.append(node('p',['','','Проверка патча и запуск проверок проекта.','После автопроверок фабрика назначит тестирование по критериям задачи.','После тестирования фабрика назначит итоговое ревью.'][stage]));
     if(!calls.length)return;
@@ -445,14 +451,17 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   if(c.files.length)box.append(node('p',c.files.join('\n')));
   if(!j)return;
   const operations=node('div','');operations.id='operations';
+  const requests=calls.filter(({op})=>op.name==='model');
+  if(requests.length)operations.append(node('p','Сеансов — '+requests.length+', успешных — '+requests.filter(({op})=>op.ok).length));
   for(const {op,time,iteration} of calls.reverse()){
     const entry=node('details','');
-    const name=op.name==='model'?'Запрос модели':op.name==='diff'?'Проверка патча':op.name==='github'?'GitHub API':'Проверка проекта';
+    const name=op.session?'Сеанс Nessy':op.name==='model'?'Запрос модели':op.name==='diff'?'Проверка патча':op.name==='github'?'GitHub API':'Проверка проекта';
     const result=op.ok?(op.name==='model'?'Ответ получен':'Пройдено'):'Ошибка';
     const ms=(op.elapsed_us/1000).toLocaleString('ru',{maximumFractionDigits:2});
     entry.append(node('summary',new Date(time).toLocaleTimeString('ru')+' · '+name+' · '+ms+' мс'),
       node('p','Итерация '+iteration+' · '+result));
     if(op.name==='model'){
+      if(op.session)entry.append(node('p','Ходов · '+op.session.turns+' · вызовов · '+op.session.tools.length),node('p',toolTrace(op.session)),node('p','Навыки · '+op.session.setup.skills.join(', ')));
       entry.append(node('p','Токены · '+(op.tokens??'нет данных')+' · вход '+(op.input_tokens??'—')+
         ' · из кэша '+(op.cached_tokens??'—')+' · выход '+(op.output_tokens??'—')));
       const cost=op.cost_micros;
@@ -523,6 +532,17 @@ function paint(animate:boolean|Frame=false){
   el('briefs').parentElement!.hidden=replay;
   el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
   const live=mode==='current'&&j?.state==='running'&&!refreshError;
+  const current=live?(t.jobs.find(x=>x.id===j.id)??t.improvements?.find(x=>x.id===j.id)):undefined;
+  const activity=current?.rev===j?.rev?current?.activity:undefined;
+  if(j)rows.forEach((row,i)=>row.forEach(card=>{
+    if(live&&card.state==='active'){
+      card.signal=activity?.[card.key];
+      card.session=card.signal?.session;
+      card.status=liveAction(card,j,card.signal);
+    }else if(card.state==='passed'){
+      card.session=j.usage?.ops.filter(op=>op.role===card.key&&op.name==='model'&&matchesAssignment(card.key,i,op.stage)).at(-1)?.session;
+    }
+  }));
   el('liveFlag').hidden=!live;
   el('flow').classList.toggle('frozen',replay?!timer:!live);
   draw(rows,j);
@@ -899,7 +919,7 @@ async function refresh(){
       el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,(x.project?x.project+' · ':'')+label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
       const changed=entering||job?.id!==j?.id||team?.id!==t.id;
-      const update=job!==j||changed||targetChanged||previousOwner!==projectOwner||JSON.stringify(team?.projects)!==JSON.stringify(t.projects)||JSON.stringify(team?.jobs)!==JSON.stringify(t.jobs)||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
+      const update=job!==j||changed||targetChanged||previousOwner!==projectOwner||JSON.stringify(team?.projects)!==JSON.stringify(t.projects)||JSON.stringify(team?.jobs)!==JSON.stringify(t.jobs)||JSON.stringify(team?.improvements)!==JSON.stringify(t.improvements)||JSON.stringify(team?.setups)!==JSON.stringify(t.setups)||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);
       const experience=JSON.stringify(team?.experience)!==JSON.stringify(t.experience);
       const last=job?.timeline?.at(-1)?.seq;
       if(update){
@@ -921,7 +941,7 @@ async function refresh(){
     if(ticket!==epoch)return;
     refreshError='Не удалось обновить фабрику. '+String(e);
     el('liveFlag').hidden=true;
-    if(mode==='current')el('flow').classList.add('frozen');
+    if(mode==='current')paint();
     el('live').textContent='Связь прервана';
     el('error').textContent=refreshError;
   }finally{

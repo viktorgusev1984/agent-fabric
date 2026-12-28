@@ -79,6 +79,11 @@ impl Price {
 }
 
 impl Guard {
+    // A one-request monetary reservation cannot cover an autonomous session.
+    pub(super) fn allows_session(self) -> bool {
+        self.model.is_none()
+    }
+
     pub(super) fn for_job(j: &Job) -> Result<Self> {
         let Some(limits) = j.resources.as_ref().and_then(|p| p.budget) else {
             return Ok(Self::default());

@@ -1,4 +1,5 @@
 use super::*;
+use crate::development::activity::{self, Phase};
 use std::io::Read;
 
 const FAIL: &str = "Неполный поток клиента или вызов инструментов";
@@ -112,6 +113,7 @@ impl Output<'_> {
 #[derive(Default)]
 pub(super) struct Stream<'a> {
     model: &'a str,
+    native: Option<developer::Parser>,
     offset: u64,
     partial: Vec<u8>,
     last: Option<Duration>,
@@ -120,12 +122,30 @@ pub(super) struct Stream<'a> {
     block: Option<(&'static str, u64)>,
     closed: Option<(&'static str, u64)>,
     continuing: bool,
+    live: Option<Phase>,
     assistant: bool,
     stopped: bool,
     result: Option<V>,
 }
 
 impl<'a> Stream<'a> {
+    pub fn is_native(&self) -> bool {
+        self.native.is_some()
+    }
+
+    fn signal(&mut self, phase: Phase) {
+        if self.live.replace(phase) != Some(phase) {
+            activity::report(phase);
+        }
+    }
+
+    pub fn developer(model: &'a str, setup: &developer::Setup) -> Self {
+        Self {
+            native: Some(developer::Parser::new(setup)),
+            ..Self::new(model)
+        }
+    }
+
     pub fn new(model: &'a str) -> Self {
         Self {
             model,
@@ -174,6 +194,26 @@ impl<'a> Stream<'a> {
                 "{FAIL}"
             );
             self.initialized = true;
+            if let Some(parser) = &self.native {
+                parser.init(&e)?;
+                self.last = Some(now);
+            }
+            return Ok(());
+        }
+        if let Some(parser) = &mut self.native {
+            let progress = matches!(e["type"].as_str(), Some("assistant" | "user" | "result"))
+                || (e["type"] == "stream_event"
+                    && ["thinking", "text", "partial_json"].iter().any(|k| {
+                        e["event"]["delta"][*k]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty())
+                    }));
+            if parser.event(&e, self.model)? {
+                self.result = Some(e);
+            }
+            if progress {
+                self.last = Some(now);
+            }
             return Ok(());
         }
         match e["type"].as_str() {
@@ -188,6 +228,7 @@ impl<'a> Stream<'a> {
                 // A preserved attempt may append deltas to its last closed
                 // block without repeating block_start or block_stop.
                 self.continuing = info["preserveText"] == true;
+                self.signal(Phase::Retrying);
                 if self.stopped && !self.continuing {
                     self.started = false;
                     self.stopped = false;
@@ -260,6 +301,11 @@ impl<'a> Stream<'a> {
                 );
                 if !delta[kind].as_str().context(FAIL)?.trim().is_empty() {
                     self.last = Some(now);
+                    self.signal(if kind == "text" {
+                        Phase::Answering
+                    } else {
+                        Phase::Generating
+                    });
                 }
             }
             Some("content_block_stop") if self.block.is_some_and(|(_, i)| Some(i) == index) => {
@@ -474,5 +520,62 @@ mod tests {
             events.remove(i);
             assert!(parse(events).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[test]
+    fn native_rounds_do_not_count_deltas_or_duplicate_usage() -> Result<()> {
+        let setup = developer::Setup::standard("developer");
+        let init = json!({"type":"system","subtype":"init","model":"m","tools":setup.tools});
+        let assistant = |b: V| json!({"type":"assistant","message":{"model":"m","content":[b],"usage":{"input_tokens":60}}});
+        let call = assistant(
+            json!({"type":"tool_use","id":"r","name":"read_file","input":{"path":"hidden"}}),
+        );
+        let answer = assistant(json!({"type":"text","text":"hidden"}));
+        let result = json!({"type":"result","subtype":"success","num_turns":2,"is_error":false,"permission_denials":[],"result":"done","usage":{"input_tokens":100,"output_tokens":5,"cache_read_input_tokens":50}});
+        let now = Duration::from_secs(2);
+        activity::track("test-native", "developer", || -> Result<()> {
+            let mut s = Stream::developer("m", &setup);
+            for e in [
+                init.clone(),
+                assistant(json!({"type":"thinking","thinking":"hidden"})),
+                call.clone(),
+                json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":"hidden","is_error":false}]}}),
+                answer.clone(),
+                result.clone(),
+            ] {
+                s.event(e, now)?;
+            }
+            assert_eq!(s.finish()?, "done");
+            let stats = overview::take_breakdown();
+            assert_eq!(
+                (stats.input_tokens, stats.cached_tokens),
+                (Some(100), Some(50))
+            );
+            let session = activity::session().unwrap();
+            assert_eq!((session.turns, session.tools.len()), (2, 1));
+            assert_eq!(session.tools[0].ok, Some(true));
+            assert!(!json!(session).to_string().contains("hidden"));
+            Ok(())
+        })?;
+        let mut bad = init.clone();
+        bad["tools"] = json!(["run_shell_command"]);
+        assert!(Stream::developer("m", &setup).event(bad, now).is_err());
+        for bad in [
+            call.clone(),
+            assistant(json!({"type":"tool_use","id":"x","name":"exec"})),
+            result,
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"unknown","is_error":false}]}}),
+            json!({"type":"assistant","message":{"model":"other","content":[]}}),
+        ] {
+            let mut s = Stream::developer("m", &setup);
+            s.event(init.clone(), now)?;
+            s.event(call.clone(), now)?;
+            assert!(s.event(bad, now).is_err());
+        }
+        Ok(())
     }
 }

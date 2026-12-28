@@ -512,7 +512,7 @@ async function generationFixture(t: TestContext, usage?:object) {
   return { calls, answers, settings, cli, args, send, http };
 }
 
-async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts'],exclude:string[]=[],cost_micros?:number) {
+async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts'],exclude:string[]=[],cost_micros?:number,clients?:string) {
   const { answers, calls, settings } = await generationFixture(t,{
     prompt_tokens:90, prompt_tokens_details:{cached_tokens:30}, completion_tokens:20, total_tokens:110, cost_micros
   });
@@ -582,6 +582,7 @@ else if(method==='POST' && path==='pulls'){
     fs.appendFileSync(file+'.writes','1');fs.writeFileSync(file+'.merged',sha);emit({merged:true,sha});
   } else process.exit(1);
 }`,{mode:0o755});
+  if(clients)Object.assign(settings,{FABRIC_CLIENTS_FILE:clients,FABRIC_DEVELOPMENT_HARNESS:'work'});
   const { request, url, dir:db }=await start(t,settings);
   const mcp=(name:string,args:object,development=true)=>JSON.parse(execFileSync(bin,
     ['--home',db,'mcp',...(development?['--development']:[])],{env:settings,encoding:'utf8',
@@ -2424,6 +2425,66 @@ test('recovery recruits a scoped developer and still checks and reviews before p
   for(const role of ['tester','critic','github'])assert.ok(roles.indexOf(role)>roles.lastIndexOf('developer'));
   assert.equal(answers.length,0);
 });
+test('native factory provisions tools and a guest checks the actual edited tree before merge',async t=>{
+  const {profiles,settings}=native(t);
+  const developer={tools:['read_file','edit'],skills:['implementation'],max_turns:7,max_tools:5};
+  const guest={tools:['read_file'],skills:['security'],max_turns:4,max_tools:3};
+  const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'},setups:{developer}};
+  const plan={criteria:['fixed'],files:['index.ts'],specialists:[{title:'Audit',instructions:'Inspect the change',setup:guest}]};
+  writeFileSync(profiles.clients.work.bin,`#!/usr/bin/env node
+const fs=require('node:fs'),assert=require('node:assert/strict');
+const input=fs.readFileSync(0,'utf8'),args=process.argv.slice(2);
+const option=k=>args[args.indexOf(k)+1];
+const emit=o=>console.log(JSON.stringify(o));
+if(option('--max-tool-calls')==='0'){
+  assert.ok(input.includes('catalog'));
+  emit([{type:'result',subtype:'success',is_error:false,result:JSON.stringify(${JSON.stringify(team)}),stats:{tools:{totalCalls:0}}}]);
+  process.exit(0);
+}
+const {assignment,tools,skills}=JSON.parse(input),role=assignment.specialist;
+const setup=role==='developer'?${JSON.stringify(developer)}:role==='guest#1'?${JSON.stringify(guest)}:null;
+if(setup){
+  assert.deepEqual(tools,setup.tools);
+  assert.deepEqual(skills.map(s=>s[0]),setup.skills);
+  assert.equal(Number(option('--max-session-turns')),setup.max_turns);
+  assert.equal(Number(option('--max-tool-calls')),setup.max_tools);
+}
+assert.equal(option('--approval-mode'),role==='developer'?'auto-edit':'default');
+for(const name of ['read_file','grep_search','glob','edit','write_file','run_shell_command']){
+  assert.equal(args.includes(name),!tools.includes(name));
+}
+emit({type:'system',subtype:'init',model:'local',tools});
+const assistant=b=>emit({type:'assistant',message:{model:'local',content:[b]}});
+let turns=1;
+function call(name){
+  const id=String(turns++);
+  assistant({type:'tool_use',name,id,input:{path:'index.ts'}});
+  emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:false}]}});
+}
+call('read_file');
+const lead=role==='lead',writer=role==='developer';
+assert.equal(fs.readFileSync('index.ts','utf8'),lead||writer?'initial':'fixed');
+if(writer){call('edit');fs.writeFileSync('index.ts','fixed');call('read_file')}
+const result=lead?JSON.stringify(${JSON.stringify(plan)}):writer?'Fixed addition':JSON.stringify({verdicts:[true],reason:'checked'});
+assistant({type:'text',text:result});
+emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_denials:[],result,
+  usage:{input_tokens:100,cache_read_input_tokens:50,output_tokens:8}});
+`);
+  const {request,until,git}=await developmentFixture(t,undefined,[],undefined,settings.FABRIC_CLIENTS_FILE);
+  const created=await request('api/factories/create',{message:'build a software team',client:'work'});
+  assert.deepEqual(created.setups.developer,developer);
+  const job=await request('api/factories/start',{team:created.id,message:'fix index.ts'});
+  const done=await until(job.id,j=>j.state==='merged');
+  const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
+  const edit=ops.find((o:any)=>o.role==='developer');
+  assert.equal(edit.session.turns,4);
+  assert.deepEqual(edit.session.tools.map((x:any)=>x.name),['read_file','edit','read_file']);
+  assert.equal(edit.cached_tokens,50);
+  assert.deepEqual(ops.find((o:any)=>o.role==='guest#1').session.setup,guest);
+  assert.ok(done.history.some((e:any)=>e.role==='guest#1'&&e.review));
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
+});
+
 test('development streams use the selected profile and preserve literal file references', t => {
   const { dir, profiles, settings } = native(t);
   const policy = join(dir, 'policy.json');

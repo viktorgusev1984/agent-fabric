@@ -19,7 +19,7 @@ impl Profile {
         Ok(Self {
             started: Some(now()),
             version: Some(
-                hash(&json!([t.model, t.roles, t.source, binding(p)?]))[..12].to_string(),
+                hash(&json!([t.model, t.roles, t.setups, t.source, binding(p)?]))[..12].to_string(),
             ),
             category: "general".into(),
             ..Default::default()
@@ -59,6 +59,9 @@ impl<'a> Meter<'a> {
         self.guard = guard;
         self
     }
+    pub(super) fn native(&self, model: &V) -> bool {
+        self.guard.allows_session() && harness::developer::enabled(model)
+    }
     pub fn measure<T>(
         &self,
         role: &str,
@@ -73,6 +76,10 @@ impl<'a> Meter<'a> {
             Ok(None)
         };
         let (reservation, (result, mut op)) = match admission {
+            Ok(id) if name == "model" => (
+                id,
+                activity::track(self.job, role, || timeline::measure(role, name, run)),
+            ),
             Ok(id) => (id, timeline::measure(role, name, run)),
             Err(error) => (None, timeline::measure(role, "budget", || Err(error))),
         };
