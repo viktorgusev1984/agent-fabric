@@ -146,6 +146,24 @@ pub(super) struct Parser {
     live: Phase,
 }
 
+// Only an observed session limit can grant a worker a limit consultation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SessionLimit {
+    Tools,
+    Turns,
+}
+
+impl std::fmt::Display for SessionLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tools => "Исчерпан лимит вызовов инструментов",
+            Self::Turns => "Исчерпан лимит ходов",
+        })
+    }
+}
+impl std::error::Error for SessionLimit {}
+
 const INVALID: &str = "Нарушена последовательность событий сеанса Nessy";
 impl Parser {
     pub fn new(setup: &Setup, dir: &Path) -> Self {
@@ -244,20 +262,19 @@ impl Parser {
                             let id = text(&b["id"])?;
                             let n = self.session.tools.len();
                             ensure!(
-                                self.session.setup.tools.iter().any(|t| t == name)
-                                    && n < self.session.setup.max_tools as usize,
+                                self.session.setup.tools.iter().any(|t| t == name),
                                 "Инструмент вне назначения"
                             );
+                            ensure!(!id.is_empty() && !self.ids.contains_key(id), "{INVALID}");
+                            ensure!(n < self.session.setup.max_tools as usize, SessionLimit::Tools);
+                            ensure!(self.session.turns <= self.session.setup.max_turns as u64, SessionLimit::Turns);
                             let file = if name == "read_file" {
                                 b["input"]["file_path"].as_str().or_else(|| b["input"]["path"].as_str())
                                     .and_then(|path| activity::source_path(&self.root, path))
                             } else {
                                 None
                             };
-                            ensure!(
-                                !id.is_empty() && self.ids.insert(id.into(), (n, file)).is_none(),
-                                "{INVALID}"
-                            );
+                            self.ids.insert(id.into(), (n, file));
                             self.session.tools.push(Tool {
                                 name: name.to_string(),
                                 ok: None,
@@ -298,6 +315,19 @@ impl Parser {
                 self.start();
             }
             Some("result") => {
+                if e["permission_denials"].as_array().is_none_or(Vec::is_empty) {
+                    if self.session.turns > self.session.setup.max_turns as u64
+                        || (e["subtype"] == "error_max_turns"
+                            && self.session.turns == self.session.setup.max_turns as u64)
+                    {
+                        bail!(SessionLimit::Turns);
+                    }
+                    if e["subtype"] == "error_max_tool_calls"
+                        && self.session.tools.len() == self.session.setup.max_tools as usize
+                    {
+                        bail!(SessionLimit::Tools);
+                    }
+                }
                 ensure!(
                     e["subtype"] == "success" && e["is_error"] == false,
                     "Nessy завершил сеанс с ошибкой"
@@ -329,8 +359,7 @@ impl Parser {
                 ensure!(
                     self.answered
                         && self.session.tools.iter().all(|t| t.ok.is_some())
-                        && e["num_turns"].as_u64() == Some(self.session.turns)
-                        && self.session.turns <= self.session.setup.max_turns as u64,
+                        && e["num_turns"].as_u64() == Some(self.session.turns),
                     "Незавершённый сеанс Nessy"
                 );
                 return Ok(true);

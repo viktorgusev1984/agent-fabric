@@ -538,6 +538,39 @@ mod tests {
 mod session_tests {
     use super::*;
     #[test]
+    fn native_limits_allow_the_final_answer_and_never_override_denials() -> Result<()> {
+        use developer::SessionLimit;
+        let mut setup = developer::Setup::standard("tester");
+        setup.max_tools = 1;
+        setup.max_turns = 2;
+        let assistant = |b: V| json!({"type":"assistant","message":{"model":"m","content":[b]}});
+        let now = Duration::ZERO;
+        let at_limit = || -> Result<_> {
+            let mut s = Stream::developer("m", &setup, Path::new("/work"));
+            s.event(json!({"type":"system","subtype":"init","model":"m","tools":setup.tools}),now)?;
+            s.event(assistant(json!({"type":"tool_use","id":"r","name":"read_file"})),now)?;
+            s.event(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","is_error":false}]}}),now)?;
+            Ok(s)
+        };
+        let mut s = at_limit()?;
+        s.event(assistant(json!({"type":"text","text":"done"})),now)?;
+        s.event(json!({"type":"result","subtype":"success","num_turns":2,"is_error":false,"permission_denials":[],"result":"done"}),now)?;
+        assert_eq!(s.finish()?, "done");
+        for (event, expected) in [
+            (assistant(json!({"type":"tool_use","name":"exec","id":"x"})),None),
+            (assistant(json!({"type":"tool_use","name":"read_file","id":"r"})),None),
+            (assistant(json!({"type":"tool_use","name":"read_file","id":"x"})),Some(SessionLimit::Tools)),
+            (json!({"type":"result","subtype":"error_max_turns","permission_denials":[{}]}),None),
+            (json!({"type":"result","subtype":"error_max_turns","permission_denials":[]}),Some(SessionLimit::Turns)),
+            (json!({"type":"result","subtype":"error_max_tool_calls","permission_denials":[]}),Some(SessionLimit::Tools)),
+        ] {
+            let error = at_limit()?.event(event,now).unwrap_err();
+            assert_eq!(error.downcast_ref::<SessionLimit>().copied(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejected_native_result_keeps_measured_usage_only() -> Result<()> {
         let setup = developer::Setup::standard("tester");
         for (error, input) in [(true, 0), (true, 120), (false, 120)] {

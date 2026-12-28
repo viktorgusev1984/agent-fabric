@@ -423,12 +423,12 @@ fn assess_baseline(t: &Team, j: &mut Job, db:&Connection, meter: analytics::Mete
         "context":{"check_exit":if ok { 0 } else { 1 },"check_output":output}
     });
     let desk = Desk::new(t,j,meter);
-    let review = desk.run(BASELINE_ROLE, data, None, |event| event.record(j, db), |data| {
+    let review = desk.run(BASELINE_ROLE, t.setup("tester"), data, None, |event| event.record(j, db), |data, setup| {
         let rule = r#"Assess the actual baseline project check against the original defect described in owner_messages. Return {"reproduced":false,"related":null,"evidence":""}. Set related to true only for a failure directly demonstrating the reported defect, false for an unrelated failure, null for insufficient information. Successful checks, infrastructure failures and generic failure markers never prove reproduction. Set reproduced to true only for a failed check with a directly related, specific diagnostic. In that case evidence must be exactly one complete line copied verbatim from check_output, without its line ending, at most 500 ASCII characters. Two formats are supported. First, "FAIL add(2,3): expected 5, got -1". The subject must be an explicit test_name or a function call name() or name(1,-2), using ASCII identifiers beginning with a letter. Arguments and both values must be canonical decimal signed 64-bit integers without leading zeros or plus signs. Expected and observed values must differ. Second, for Rust libtest copy the exact "assertion failed: expression" line immediately after a named test panic at a Rust source location. The same test must appear in the failures list with a FAILED test result. Never construct or normalize evidence. Bare comparisons, standalone assertions, exceptions, counts, summaries, exit codes, environment errors, truncated lines and all other formats are insufficient. Do not propose or execute commands."#;
         if meter.native(&t.model) {
-            developer::inspect(&t.model, &t.setup("tester"), data, rule, None)
+            developer::inspect(&t.model, setup, data, rule, None)
         } else {
-            developer::single(&t.model, &t.setup("tester"), data, rule, None)
+            developer::single(&t.model, setup, data, rule, None)
         }
     });
     desk.finish(j);
@@ -690,11 +690,12 @@ fn develop(
                 let project = &project;
                 let desk = &desk;
                 scope.spawn(move || {
-                    let reply = desk.run(&key, payload, Some(project), |event| sender.send(Reply::Progress(event)).map_err(|_|anyhow!("Этап завершён")), |payload| {
+                    let mut draft = Vec::new();
+                    let reply = desk.run(&key, t.setup("developer"), payload, Some(project), |event| sender.send(Reply::Progress(event)).map_err(|_|anyhow!("Этап завершён")), |payload, setup| {
                         if meter.native(&model) {
-                            developer::write(&model, &t.setup("developer"), payload, scope_rule, project)
+                            developer::write(&model, setup, payload, scope_rule, project, &mut draft)
                         } else {
-                            developer::single(&model, &t.setup("developer"), payload, &instruction, None)
+                            developer::single(&model, setup, payload, &instruction, None)
                         }
                     });
                     let _ = sender.send(Reply::Done(i, reply));
@@ -1298,11 +1299,11 @@ pub(super) fn step(
                     let desk = &desk;
                     let snapshot = sources.get().and_then(|files| files.as_ref().ok());
                     scope.spawn(move || {
-                        let reply = desk.run(key, data, snapshot, |event| sender.send(Reply::Progress(event)).map_err(|_|anyhow!("Этап завершён")), |data| {
+                        let reply = desk.run(key, setup, data, snapshot, |event| sender.send(Reply::Progress(event)).map_err(|_|anyhow!("Этап завершён")), |data, setup| {
                             if meter.native(&model) {
-                                developer::inspect(&model, &setup, data, &instruction, project.as_ref())
+                                developer::inspect(&model, setup, data, &instruction, project.as_ref())
                             } else {
-                                developer::single(&model, &setup, data, &instruction, None)
+                                developer::single(&model, setup, data, &instruction, None)
                             }
                         });
                         let _ = sender.send(Reply::Done(idx, reply));

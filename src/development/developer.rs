@@ -74,7 +74,7 @@ fn collect(root: &Path, files: &Files, dependencies: &Files) -> Result<Vec<V>> {
 }
 
 fn prompt(setup: &Setup, data: &V, rule: &str) -> V {
-    json!({"skills":setup.instructions(),"tools":setup.tools,"assignment":data,"instruction":rule})
+    json!({"skills":setup.instructions(),"tools":setup.tools,"limits":{"max_tools":setup.max_tools,"max_turns":setup.max_turns},"assignment":data,"instruction":rule})
 }
 
 // Profiles without a native session still receive the assigned skill instructions.
@@ -118,6 +118,7 @@ pub(super) fn write(
     data: &V,
     scope: &str,
     project: &Files,
+    draft: &mut Vec<V>,
 ) -> Result<V> {
     setup.validate("developer")?;
     outbound::check(data)?;
@@ -129,11 +130,27 @@ pub(super) fn write(
         &mut task["context"]
     };
     let (files, dependencies) = prepare(dir.path(), ctx, project)?;
+    // Keep the original baseline for the final diff. Never share unverified
+    // edits with peers or the lead, even during a consultation.
+    if !draft.is_empty() {
+        for edit in draft.iter() {
+            let name = text(&edit["path"])?;
+            ensure!(files.contains_key(name), "Файл вне назначения");
+            fs::write(dir.path().join(name), text(&edit["new"])?)?;
+        }
+        task["draft_files"] = json!(draft.iter().map(|edit| &edit["path"]).collect::<Vec<_>>());
+    }
     let rule = format!(
         "{scope} Use glob, grep_search and read_file as granted to inspect project sources and imports in the current directory. Only paths in files are editable. All other paths, including read_only_dependencies, are for reading only. Request extra files only if an edit is required. Re-read changes, verify against the criteria and address feedback. Do not disable tests. The coordinator runs project checks separately. After edits end with a short plain text summary, no patch or code. Only if the assigned files already satisfy every criterion, return {{\"ready\":true}}."
     );
     let rule = consultation::instruction(&rule, data);
-    let answer = harness::developer::run(model, dir.path(), &prompt(setup, &task, &rule), setup)?;
+    let answer = match harness::developer::run(model, dir.path(), &prompt(setup, &task, &rule), setup) {
+        Err(e) if e.is::<harness::developer::SessionLimit>() => {
+            *draft = collect(dir.path(), &files, &dependencies)?;
+            return Err(e);
+        }
+        result => result?,
+    };
     let edits = collect(dir.path(), &files, &dependencies)?;
     outbound::check(&json!(answer))?;
     if edits.is_empty() {
@@ -149,6 +166,9 @@ pub(super) fn write(
         !provider::object(answer.trim()).is_ok_and(|v| v.get("ask_lead").is_some()),
         "Вопрос руководителю нужно задать отдельно от правок"
     );
+    if !draft.is_empty() && edits == *draft && provider::object(answer.trim()).is_ok_and(|v| v == json!({"ready":true})) {
+        return Ok(json!({"summary":"Проверены сохранённые правки.","edits":edits}));
+    }
     ensure!(
         temporary_workers::valid_text(&answer),
         "Нужно краткое описание правки"
@@ -297,6 +317,7 @@ mod tests {
                 &test,
                 "Correct the bug.",
                 &Files::new(),
+                &mut Vec::new(),
             )?;
             let session = activity::session().unwrap();
             let usage = overview::take_breakdown();
