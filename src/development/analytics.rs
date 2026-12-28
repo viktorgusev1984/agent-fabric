@@ -225,6 +225,22 @@ mod tests {
     fn cli_cache_is_included_and_incomplete_batches_do_not_invent_zeroes() {
         for (result, expected) in [
             (
+                json!({"type":"result","usage":{"input_tokens":5045,"cache_read_input_tokens":0,"output_tokens":41,"total_tokens":5086}}),
+                (Some(5045), Some(0), Some(41)),
+            ),
+            (
+                json!({"type":"result","usage":{"input_tokens":10,"cache_read_input_tokens":6,"output_tokens":3}}),
+                (Some(10), Some(6), Some(3)),
+            ),
+            (
+                json!({"type":"result","usage":{"input_tokens":10,"output_tokens":3}}),
+                (Some(10), None, Some(3)),
+            ),
+            (
+                json!({"type":"result","usage":{"input_tokens":10,"cache_read_input_tokens":11,"output_tokens":3}}),
+                (Some(10), None, Some(3)),
+            ),
+            (
                 json!({"usage":{"input_tokens":10,"cached_input_tokens":9,"output_tokens":5}}),
                 (Some(10), Some(9), Some(5)),
             ),

@@ -50,6 +50,48 @@ test('a cache hit is not charged twice and missing counters are not free', () =>
   );
 });
 
+test('only unsplit input varies, including reversed, zero and equal cache rates', () => {
+  const unknown = { ...sample, cached_tokens: null };
+  const range = { kopecks: 105, maxKopecks: 270, partial: true };
+  assert.deepEqual(estimate([unknown], defaults), range);
+  assert.deepEqual(estimate([unknown], [50, 200, ...defaults.slice(2)]), range);
+  assert.deepEqual(estimate([unknown], [0, 200, ...defaults.slice(2)]),
+    { kopecks: 50, maxKopecks: 270, partial: true });
+  assert.deepEqual(estimate([unknown], [200, 200, ...defaults.slice(2)]), { kopecks: 270, partial: false });
+  assert.deepEqual(estimate([{ ...sample, cached_tokens: 0 }], defaults), { kopecks: 270, partial: false });
+  assert.deepEqual(estimate([sample, unknown], defaults), { kopecks: 345, maxKopecks: 510, partial: true });
+  for (const op of [{ ...unknown, input_tokens: null }, { ...unknown, output_tokens: null }]) {
+    const cost = estimate([op], defaults);
+    assert.ok(cost.partial);
+    assert.equal(cost.maxKopecks, undefined);
+  }
+});
+
+test('R43 includes checks in both bounds and keeps the cumulative chart aligned with the total', () => {
+  const ops = [
+    ...[[7488, 250, 0], [24156, 9813, null], [7708, 3478, null], [6654, 355, 0]]
+      .map(([input_tokens, output_tokens, cached_tokens], i) =>
+        ({ ...sample, time: iso(i), input_tokens, output_tokens, cached_tokens })),
+    { ...sample, time: iso(2), name: 'check', elapsed_us: 76144332 },
+  ];
+  assert.deepEqual(estimate(ops, defaults), { kopecks: 1289, maxKopecks: 1767, partial: true });
+  const chart = cumulative({ ...task, ops }, defaults);
+  assert.equal(chart.missing, false);
+  assert.equal(chart.points.length, 4);
+  assert.deepEqual(chart.points.at(-1), { at: start + 3, value: 1289, upper: 1767 });
+  assert.equal(chart.points[0].upper, undefined);
+});
+
+test('the upper bound can grow alone and both endpoints round once after accumulation', () => {
+  const ops = Array.from({ length: 100 }, (_, i) =>
+    ({ ...sample, time: iso(i), input_tokens: 1, cached_tokens: null, output_tokens: 0 }));
+  const rates = [200, 0, ...defaults.slice(2)];
+  assert.deepEqual(estimate(ops, rates), { kopecks: 0, maxKopecks: 2, partial: true });
+  const last = cumulative({ ...task, ops }, rates).points.at(-1);
+  assert.equal(last?.value, 0);
+  assert.equal(last?.upper, 2);
+});
+
 test('one accepted result absorbs retries and cancellations while wall time stays independent', () => {
   const jobs = [
     task,

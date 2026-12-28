@@ -526,13 +526,14 @@ dialog.analytics::backdrop {
   content: ''; display: inline-block; width: 8px; height: 8px;
   margin-right: 8px; border-radius: 2px; background: var(--blue);
 }
-#liveTotal > div:nth-child(4) span::before { background: #7798ef; }
-#liveTotal > div:nth-child(5) span::before { background: #139783; }
+#liveTotal .rangeNote { display: block; color: var(--muted); line-height: 1.4; margin-bottom: 8px; }
+#liveTotal > div:nth-of-type(4) span::before { background: #7798ef; }
+#liveTotal > div:nth-of-type(5) span::before { background: #139783; }
 #liveTotal > div:last-child span::before { background: var(--amber); }
 #liveBars { display: grid; gap: 10px; }
 #liveBars span { width: 32%; overflow-wrap: anywhere; }
 #liveBars i { flex: 1; height: 6px; background: #eaf0f9; border-radius: 5px; }
-#liveBars i i { display: block; background: #486af5; }
+#liveBars i i { display: block; background: linear-gradient(90deg, #486af5 var(--solid), #acbffd var(--solid)); }
 #liveBars b { min-width: 5.6em; text-align: right; }
 #livePlot { display: flex; justify-content: space-between; flex-wrap: wrap; min-height: 130px; color: var(--muted); margin-bottom: 12px; }
 #livePlot svg { width: 100%; height: 106px; color: var(--blue); }

@@ -43,6 +43,12 @@ pub fn provider_usage(result: &V, calls: u64) {
         .as_u64()
         .or_else(|| u["input_tokens_details"]["cached_tokens"].as_u64())
         .or_else(|| u["cached_input_tokens"].as_u64())
+        // Nessy stream-json includes cache hits in input_tokens, but omits stats.models.
+        .or_else(|| {
+            (result["type"] == "result")
+                .then(|| u["cache_read_input_tokens"].as_u64())
+                .flatten()
+        })
         .or_else(|| aggregate("cached"))
         .filter(|&c| input.is_none_or(|n| c <= n));
     let total = u["total_tokens"]
