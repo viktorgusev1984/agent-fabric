@@ -170,7 +170,7 @@ impl Entry {
 
     // Queue snapshots alone cannot exclude a worker that is already writing,
     // a resumed earlier job or a background improvement in another process.
-    pub fn claim_writes(&self, f: &Factory) -> Result<Option<Vec<fs::File>>> {
+    pub fn claim_writes(&self, f: &Factory) -> Result<Option<Vec<Claim>>> {
         let mut locks = Vec::new();
         if self.stage == Stage::Develop && !self.budget.expired() {
             let mut paths = BTreeMap::new();
@@ -257,7 +257,7 @@ impl Entry {
         Ok(v)
     }
 
-    pub fn claim_check(&self, f: &Factory, db: &Connection) -> Result<Option<fs::File>> {
+    pub fn claim_check(&self, f: &Factory, db: &Connection) -> Result<Option<Claim>> {
         let Some(lock) = claim_job(f, &format!("acceptance/{}", self.destination))? else {
             return Ok(None);
         };
@@ -430,6 +430,8 @@ mod tests {
         other.destination = projects::project_key("owner/repo", "dev");
         assert!(other.claim_writes(&f)?.is_some());
         assert!(other.waiting_for(&queue, 0).is_none());
+        // Retain a duplicate as a child would between fork and exec.
+        let _copies = locks.iter().map(|lock| lock.0.try_clone()).collect::<std::io::Result<Vec<_>>>()?;
         drop(locks);
         let _nested = second.claim_writes(&f)?.unwrap();
         assert!(first.claim_writes(&f)?.is_none());
