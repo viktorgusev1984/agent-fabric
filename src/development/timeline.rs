@@ -58,7 +58,10 @@ impl Operation {
 }
 
 // Never persist arbitrary stderr, exception details, model responses or tool arguments.
-fn diagnostic(name: &str, error: &anyhow::Error) -> String {
+pub(super) fn diagnostic(name: &str, error: &anyhow::Error) -> String {
+    if let Some(reason) = error.downcast_ref::<harness::developer::UnassignedTool>() {
+        return reason.to_string();
+    }
     if let Some(reason) = error.downcast_ref::<harness::ClientDiagnostic>() {
         return reason.to_string();
     }
@@ -78,6 +81,9 @@ fn diagnostic(name: &str, error: &anyhow::Error) -> String {
         | "Инструмент вне назначения"
         | "Изменена зависимость только для чтения"
         | "Файл вне назначения"
+        | "Каталог вне назначения"
+        | "Нужно краткое описание правки"
+        | "Исполнитель не смог продолжить после двух рекомендаций"
         | "Удалён файл назначения"
         | "Невалидный JSON модели"
         | "Нет правок. Ожидался JSON с подтверждением готовности или запросом файлов"
@@ -162,7 +168,7 @@ pub(super) fn measure<T>(
     // only the measured prefix is known, including when a retry costs extra.
     let mut tokens = stats["usage"]["tokens"].as_u64();
     let mut partial_tokens = None;
-    if result.is_err() && tokens.is_none() && breakdown == Default::default()
+    if tokens.is_none() && breakdown == Default::default()
         && let Some(usage) = observed
     {
         let (measured, total) = usage.observed();
@@ -312,6 +318,7 @@ mod tests {
         let (_, mut op) = measure("tester", "model", || Ok(()));
         op.session = Some(activity::Session {
             turns: 2,
+            usage_by_turn: vec![],
             retries: 0,
             tools: vec![],
             setup: specialists::Setup::standard("tester"),

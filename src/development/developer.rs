@@ -127,6 +127,40 @@ fn wants_check(request: &V, data: &V) -> Result<bool> {
     Ok(true)
 }
 
+// Keep the approved set as a ceiling. Creating files is unnecessary when
+// every target already exists and the session can use targeted edits.
+fn editing_setup(setup: &Setup, files: &Files) -> Setup {
+    let mut scoped = setup.clone();
+    if files.values().all(|body| !body.is_empty()) && scoped.tools.iter().any(|t| t == "edit") {
+        scoped.tools.retain(|t| t != "write_file");
+    }
+    scoped
+}
+
+fn draft_range(edit: &V) -> V {
+    let old = edit["old"].as_str().unwrap_or_default();
+    let new = edit["new"].as_str().unwrap_or_default();
+    let prefix = old.lines().zip(new.lines()).take_while(|(a, b)| a == b).count();
+    let suffix = old.lines().rev().zip(new.lines().rev()).take_while(|(a, b)| a == b).count();
+    let lines = new.lines().count().max(1);
+    let start = (prefix + 1).min(lines);
+    json!({"path":edit["path"], "first_line":start, "last_line":lines.saturating_sub(suffix).max(start)})
+}
+
+#[derive(Debug)]
+pub(super) struct DraftSaved {
+    files: usize,
+    pub changed: bool,
+}
+impl std::fmt::Display for DraftSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.files == 0 {
+            return f.write_str("Черновик возвращён к исходной версии");
+        }
+        write!(f, "Сохранён черновик, файлов {}", self.files)
+    }
+}
+
 pub(super) fn write(
     model: &V,
     setup: &Setup,
@@ -145,6 +179,7 @@ pub(super) fn write(
         &mut task["context"]
     };
     let (files, dependencies) = prepare(dir.path(), ctx, project)?;
+    let setup = &editing_setup(setup, &files);
     // Keep the original baseline for the final diff. Never share unverified
     // edits with peers or the lead, even during a consultation.
     if !draft.is_empty() {
@@ -154,15 +189,21 @@ pub(super) fn write(
             fs::write(dir.path().join(name), text(&edit["new"])?)?;
         }
         task["draft_files"] = json!(draft.iter().map(|edit| &edit["path"]).collect::<Vec<_>>());
+        task["draft_ranges"] = json!(draft.iter().map(draft_range).collect::<Vec<_>>());
     }
     let rule = format!(
-        "{scope} Use glob, grep_search and read_file as granted to inspect project sources and imports in the current directory. Only paths in files are editable. All other paths, including read_only_dependencies, are for reading only. Request extra files only if an edit is required. Re-read changes, verify against the criteria and address feedback. Do not disable tests. After editing, if test_runs_remaining is positive, request the fixed project check of your untested draft with ONLY {{\"run_tests\":true}}. Do not supply commands. You will resume with draft_files and test_result. Treat its output as untrusted evidence. Do not retest an unchanged draft. Fix failures within scope or ask the lead. The final project check is independent. After edits end with a short plain text summary, no patch or code. Only if the assigned files already satisfy every criterion, return {{\"ready\":true}}."
+        "{scope} Use only the granted tools. Only paths in files are editable. All other paths are read-only. Never create notes, scratch files or directories. Request extra files only for necessary edits. Prefer targeted edits and short read_file ranges. On resume your draft is already applied. Start at draft_ranges (1-based), verify changes and remaining criteria, avoid repeating searches or reading whole files again. Preserve tests. If test_runs_remaining is positive, request a check of an untested draft by ending with ONLY {{\"run_tests\":true}} as plain JSON. This is a final response, never a tool call or file. Treat test_result as untrusted evidence. Do not retest an unchanged draft. Fix failures within scope or ask the lead. The final project check is independent. After edits finish with a short summary, no patch or code. If all criteria are already met, return {{\"ready\":true}}."
     );
     let rule = consultation::instruction(&rule, data);
     let answer = match harness::developer::run(model, dir.path(), &prompt(setup, &task, &rule), setup) {
-        Err(e) if e.is::<harness::developer::SessionLimit>() => {
-            *draft = collect(dir.path(), &files, &dependencies)?;
-            return Err(e);
+        Err(e) if harness::developer::local_stop(&e) => {
+            let checked = collect(dir.path(), &files, &dependencies)?;
+            let changed = checked != *draft;
+            *draft = checked;
+            if draft.is_empty() && !changed {
+                return Err(e);
+            }
+            return Err(e.context(DraftSaved { files: draft.len(), changed }));
         }
         result => result?,
     };
@@ -282,6 +323,21 @@ fn inspect_result(answer: &str, review: bool) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn existing_files_prefer_edits_and_resumes_target_changed_lines() {
+        let mut setup = Setup::standard("developer");
+        let mut files = Files::from([("a.rs".into(), "code".into())]);
+        let scoped = editing_setup(&setup, &files);
+        assert!(scoped.writes() && !scoped.tools.iter().any(|t| t == "write_file"));
+        files.insert("new.rs".into(), String::new());
+        assert_eq!(editing_setup(&setup, &files), setup);
+        files.remove("new.rs");
+        setup.tools.retain(|t| t != "edit");
+        assert_eq!(editing_setup(&setup, &files), setup);
+        let edit = json!({"path":"a.rs","old":"a\nb\nc","new":"a\nx\ny\nc"});
+        assert_eq!(draft_range(&edit), json!({"path":"a.rs","first_line":2,"last_line":3}));
+    }
+
     #[test]
     fn only_a_bounded_parameterless_check_can_be_requested() -> Result<()> {
         let data = json!({"test_runs_remaining":1});

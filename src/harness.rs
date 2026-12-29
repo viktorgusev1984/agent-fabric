@@ -535,8 +535,8 @@ fn execute(
             mode.poll(&mut output, elapsed, limit, status.is_some())
         })();
         if let Some(status) = status {
-            // The final poll may have identified a limit before the CLI exited.
-            if !status.success() && !check.as_ref().is_err_and(|e| e.is::<developer::SessionLimit>()) {
+            // A local guard is not a transport failure eligible for a blind retry.
+            if !status.success() && !check.as_ref().is_err_and(developer::local_stop) {
                 let reason = check.as_ref().err().and_then(|e| e.downcast_ref::<ClientDiagnostic>())
                     .map(ToString::to_string)
                     .or_else(|| {

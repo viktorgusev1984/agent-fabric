@@ -7,11 +7,12 @@ export type Setup={skills:string[];tools:string[];max_turns:number;max_tools:num
 type Incident={time:string;turn:number}&(
   {kind:'retry';number:number;delay_ms?:number|null;reason?:string}|{kind:'tool_error';tool:string;file?:string;reason?:string}
 );
-type Session={setup:Setup;turns:number;tools:{name:string;ok:boolean|null}[];retries?:number;incidents?:Incident[]};
-type LiveUsage = {
-  id:string; stage:string; rework:boolean; time:string; turns:number;
+type Session={setup:Setup;turns:number;tools:{name:string;ok:boolean|null}[];retries?:number;incidents?:Incident[];usage_by_turn?:TurnUsage[]};
+export type TurnUsage = {
+  time:string; turns:number;
   input_tokens:number; cached_tokens:number|null; output_tokens:number; tokens:number;
 };
+type LiveUsage = TurnUsage & {id:string; stage:string; rework:boolean};
 type Signal={phase:'waiting'|'answering'|'generating'|'retrying'|'testing'|'tool';session?:Session;usage?:LiveUsage;last_file?:string;retry_limit?:number;updated?:string};
 export type Operation = {
   id?:string|null;seq?:number|null;

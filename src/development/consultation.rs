@@ -122,6 +122,11 @@ fn question(response: &Result<V>) -> Result<Option<String>> {
             outbound::check(v)?;
             Ok(Some(q.trim().to_owned()))
         }
+        // A rejected request can be corrected without granting any permissions.
+        Err(e) if e.is::<harness::developer::UnassignedTool>() => {
+            let tool = timeline::diagnostic("model", e);
+            Ok(Some(format!("{tool}. Как завершить работу только с назначенными инструментами?")))
+        }
         // Session limits are handled separately. Never escalate denials or job budgets.
         Err(e)
             if matches!(
@@ -131,6 +136,7 @@ fn question(response: &Result<V>) -> Result<Option<String>> {
                     | "Модель должна вернуть объект JSON"
                     | "Нет правок. Ожидался JSON с подтверждением готовности или запросом файлов"
                     | "Нет правок или явного подтверждения готовности"
+                    | "Нужно краткое описание правки"
             ) =>
         {
             Ok(Some(format!(
@@ -322,6 +328,8 @@ impl<'a> Desk<'a> {
                 continue;
             }
             let last_error = op.last_tool_error().cloned();
+            let draft = response.as_ref().err().and_then(|e| e.downcast_ref::<developer::DraftSaved>());
+            let granted = op.session.as_ref().map(|session| session.setup.tools.clone());
             let limit = response
                 .as_ref()
                 .err()
@@ -358,29 +366,35 @@ impl<'a> Desk<'a> {
             if key == "lead" {
                 return response;
             }
-            let (q, limit_context) = if let Some(request) = escalation {
+            let (mut q, limit_context) = if let Some(request) = escalation {
                 request
             } else if let Some(q) = question(&response)? {
                 (q, V::Null)
             } else {
                 return response;
             };
+            if let Some(saved) = draft {
+                q.push_str(&format!(" {saved}."));
+                // A previous check cannot attest to a newly interrupted edit.
+                if saved.changed {
+                    data["test_result"].take();
+                }
+            }
             let _lead = self.lead.lock().unwrap();
             ensure!(!self.redirected(), "Руководитель меняет маршрут");
             if round == 2 {
-                if let Some(reason) = limit {
-                    self.redirect
-                        .set(Handoff::Pause(format!(
-                            "{key}. {reason} после двух консультаций. Нужна рекомендация владельца."
-                        )))
-                        .unwrap();
-                }
+                let reason = response.as_ref().err()
+                    .map(|e| timeline::diagnostic("model", e))
+                    .unwrap_or_else(|| "Повторный вопрос исполнителя".into());
+                self.redirect.set(Handoff::Pause(format!(
+                    "{key}. {reason} после двух консультаций. Нужна рекомендация владельца."
+                ))).unwrap();
                 bail!("Исполнитель не смог продолжить после двух рекомендаций");
             }
             round += 1;
             report(Event::Ask(key.into(), q.clone()))?;
             let mut payload = json!({"specialist":"lead","brief":self.team.roles.get("lead"),"task":self.task,
-                "context":{"requester":key,"question":q,"last_tool_error":last_error,"previous":data["lead_reply"],"assignment":data["assignment"]["instructions"],"focus_files":data["context"]["focus_files"],
+                "context":{"requester":key,"question":q,"tools":granted,"last_tool_error":last_error,"previous":data["lead_reply"],"assignment":data["assignment"]["instructions"],"focus_files":data["context"]["focus_files"],
                 "brief":data["brief"],"part":data["context"]["assignment"]["part"]}});
             let limit = limit.filter(|l| *l != SessionLimit::Retries);
             let rule = if limit.is_some() {

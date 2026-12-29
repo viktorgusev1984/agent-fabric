@@ -444,9 +444,18 @@ impl Worker {
                     reason: "Некорректный ответ специалиста".into(),
                     kind: FailureKind::InvalidResponse,
                 }),
-            Err(_) => Outcome::Failed {
-                reason: "Модель специалиста недоступна".into(),
-                kind: FailureKind::Transport,
+            Err(error) => Outcome::Failed {
+                reason: timeline::diagnostic("model", &error),
+                kind: if harness::developer::local_stop(&error)
+                    || matches!(error.to_string().as_str(),
+                        "Файл вне назначения" | "Каталог вне назначения"
+                        | "Изменена зависимость только для чтения" | "Невалидный JSON модели"
+                        | "Нужно краткое описание правки" | "Модель должна вернуть объект JSON")
+                {
+                    FailureKind::InvalidResponse
+                } else {
+                    FailureKind::Transport
+                },
             },
         };
         hash(&V::Array(vec![team.model.clone(), rule.into(), data]))

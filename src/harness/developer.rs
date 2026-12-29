@@ -142,6 +142,12 @@ fn tool_error(name: &str, result: &V) -> &'static str {
                     "text",
                     "content",
                     "details",
+                    "cause",
+                    "description",
+                    "errorMessage",
+                    "error_message",
+                    "response",
+                    "data",
                     "output",
                     "stderr",
                     "result",
@@ -169,6 +175,8 @@ fn tool_error(name: &str, result: &V) -> &'static str {
         "Путь за пределами рабочей папки"
     } else if has(&["timeout", "timed out", "time limit exceeded"]) {
         "Истекло время выполнения инструмента"
+    } else if search && has(&["invalid glob", "error parsing glob", "glob parse error"]) {
+        "Некорректная маска файлов"
     } else if search
         && has(&[
             "invalid regex",
@@ -178,6 +186,10 @@ fn tool_error(name: &str, result: &V) -> &'static str {
             "unclosed character class",
             "invalid pattern",
             "regex syntax",
+            "error parsing regex",
+            "unsupported look-around",
+            "backreferences are not supported",
+            "repetition operator missing",
         ])
     {
         "Некорректное регулярное выражение"
@@ -187,6 +199,8 @@ fn tool_error(name: &str, result: &V) -> &'static str {
             "no results",
             "no matching",
             "pattern not found",
+            "no files matched",
+            "no files were searched",
         ])
     {
         "Совпадений не найдено"
@@ -234,6 +248,8 @@ fn tool_error(name: &str, result: &V) -> &'static str {
         "invalid input",
         "validation error",
         "required property",
+        "invalid params",
+        "schema validation",
     ]) {
         "Неверные параметры вызова"
     } else if message.trim().is_empty() {
@@ -245,12 +261,19 @@ fn tool_error(name: &str, result: &V) -> &'static str {
 
 // A retry may carry provider text, paths or credentials. Only emit fixed labels.
 pub(super) fn failure_reason(data: &V) -> Option<&'static str> {
-    let error = &data["error"];
-    for field in [&data["status"], &data["statusCode"], &error["status"], &data["code"],
-        &error["code"], &data["reason"], &data["subtype"], error, &error["message"], &data["message"]]
-    {
+    fn classify(field: &V, depth: u8) -> Option<&'static str> {
+        if depth == 0 { return None; }
+        if let Some(fields) = field.as_object() {
+            return ["status", "statusCode", "status_code", "httpStatus", "code", "error",
+                "cause", "response", "details", "data", "reason", "retryReason", "retry_reason",
+                "subtype", "errorType", "type", "errorMessage", "error_message", "message"]
+                .iter().filter_map(|k| fields.get(*k)).find_map(|v| classify(v, depth - 1));
+        }
+        if let Some(items) = field.as_array() {
+            return items.iter().take(4).find_map(|v| classify(v, depth - 1));
+        }
         let value = if field.is_number() { field.to_string() } else {
-            field.as_str().unwrap_or_default().chars().take(512).collect::<String>().to_ascii_lowercase()
+            field.as_str()?.chars().take(512).collect::<String>().to_ascii_lowercase()
         };
         let reason = match value.as_str() {
             "429" | "rate_limit" | "rate_limit_exceeded" => "Сервис ограничил частоту запросов",
@@ -258,24 +281,26 @@ pub(super) fn failure_reason(data: &V) -> Option<&'static str> {
             "403" | "permission_denied" => "Сервис запретил доступ",
             "408" | "504" | "timeout" | "etimedout" => "Истекло время ожидания ответа",
             "500" | "502" | "503" | "overloaded_error" => "Ошибка сервиса модели",
-            "network_error" | "econnreset" | "econnrefused" | "enotfound" => "Ошибка соединения",
+            "network_error" | "econnreset" | "econnrefused" | "enotfound" | "eai_again" | "epipe" => "Ошибка соединения",
             "context_length_exceeded" | "context_overflow" => "Превышен размер контекста",
-            "stream_error" | "stream_interrupted" => "Поток ответа прерван",
-            "empty_response" | "empty_content" => "Пустой ответ модели",
+            "stream_error" | "stream_interrupted" | "stream_closed" | "incomplete_stream" => "Поток ответа прерван",
+            "empty_response" | "empty_content" | "empty_stream" | "no_content" => "Пустой ответ модели",
+            s if s.contains("empty response") || s.contains("no content received") => "Пустой ответ модели",
+            s if s.contains("stream ended") || s.contains("stream interrupted") => "Поток ответа прерван",
             s if s.contains("rate limit") || s.contains("too many requests") => "Сервис ограничил частоту запросов",
             s if s.contains("timed out") || s.contains("timeout") => "Истекло время ожидания ответа",
             s if s.contains("econnreset") || s.contains("connection reset") || s.contains("fetch failed") => "Ошибка соединения",
             s if s.contains("context length") => "Превышен размер контекста",
-            _ => continue,
+            _ => return None,
         };
-        return Some(reason);
+        Some(reason)
     }
-    None
+    classify(data, 7)
 }
 
 pub(super) struct Parser {
     session: Session,
-    usage: Option<TurnUsage>,
+    usage: TurnUsage,
     ids: HashMap<String, (usize, Option<String>)>,
     root: PathBuf,
     next_turn: bool,
@@ -287,7 +312,7 @@ pub(super) struct Parser {
 
 // Nessy can split one turn into thinking, text and tool messages. Only
 // one of them carries non-placeholder counters. Never count tool blocks.
-#[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TurnUsage {
     turns: u64,
     #[serde(rename = "input_tokens")]
@@ -310,30 +335,53 @@ impl TurnUsage {
         }, self.total)
     }
 
-    fn add(mut self, turn: u64, usage: &V) -> Option<Self> {
+    fn sample(turn: u64, usage: &V) -> Option<Self> {
         let input = usage["prompt_tokens"]
             .as_u64()
             .or_else(|| usage["input_tokens"].as_u64())?;
         let output = usage["completion_tokens"]
             .as_u64()
             .or_else(|| usage["output_tokens"].as_u64())?;
-        if input == 0 || self.turns + 1 != turn {
+        if input == 0 {
             return None;
         }
         let cached = overview::cache_hits(usage, true).filter(|&n| n <= input);
-        self.cached = if self.turns == 0 {
-            cached
-        } else {
-            self.cached.zip(cached).and_then(|(a, b)| a.checked_add(b))
-        };
-        self.input = self.input.checked_add(input)?;
-        self.output = self.output.checked_add(output)?;
-        let total = usage["total_tokens"].as_u64().unwrap_or(input.checked_add(output)?);
-        self.total = self.total.checked_add(total)?;
-        self.turns = turn;
-        self.time = crate::now();
-        Some(self)
+        let total = usage["total_tokens"].as_u64().filter(|n| *n > 0).unwrap_or(input.checked_add(output)?);
+        Some(Self { turns: turn, input, output, cached, total, time: crate::now() })
     }
+
+    fn add(&self, sample: &Self) -> Option<Self> {
+        Some(Self {
+            turns: self.turns + 1,
+            input: self.input.checked_add(sample.input)?,
+            output: self.output.checked_add(sample.output)?,
+            cached: if self.turns == 0 {
+                sample.cached
+            } else {
+                self.cached.zip(sample.cached).and_then(|(a, b)| a.checked_add(b))
+            },
+            total: self.total.checked_add(sample.total)?,
+            time: sample.time.clone(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct UnassignedTool(Option<&'static str>);
+
+impl std::fmt::Display for UnassignedTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Инструмент вне назначения")?;
+        if let Some(name) = self.0 {
+            write!(f, " · {name}")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for UnassignedTool {}
+
+pub(crate) fn local_stop(e: &anyhow::Error) -> bool {
+    e.is::<SessionLimit>() || e.is::<UnassignedTool>()
 }
 
 // Only an observed session limit can grant a worker a limit consultation.
@@ -361,9 +409,10 @@ impl Parser {
     pub fn new(setup: &Setup, dir: &Path) -> Self {
         Self {
             root: dir.canonicalize().unwrap_or_else(|_| dir.to_owned()),
-            usage: Some(TurnUsage::default()),
+            usage: TurnUsage::default(),
             session: Session {
                 turns: 1,
+                usage_by_turn: vec![],
                 tools: vec![],
                 incidents: vec![],
                 retries: 0,
@@ -378,13 +427,19 @@ impl Parser {
         }
     }
     pub(super) fn turns_exhausted(&self) -> bool {
-        self.next_turn && self.session.turns > u64::from(self.session.setup.max_turns)
+        self.next_turn && self.session.turns >= u64::from(self.session.setup.max_turns)
     }
-    pub(super) fn report_limit_usage(&self) {
-        let Some(u) = &self.usage else { return };
-        // A completed batch advances the counter before the next request.
-        let turns = self.session.turns - u64::from(self.next_turn);
-        if turns > 0 && u.turns == turns && self.session.retries == 0 {
+    fn begin_turn(&mut self) -> Result<()> {
+        if self.next_turn {
+            ensure!(!self.turns_exhausted(), SessionLimit::Turns);
+            self.session.turns += 1;
+            self.next_turn = false;
+        }
+        Ok(())
+    }
+    pub(super) fn report_complete_usage(&self) {
+        let u = &self.usage;
+        if u.turns == self.session.turns && self.session.retries == 0 {
             report_usage(&json!({"type":"result","usage":{
                 "input_tokens":u.input, "output_tokens":u.output,
                 "cache_read_input_tokens":u.cached, "total_tokens":u.total
@@ -407,7 +462,7 @@ impl Parser {
         Ok(())
     }
     fn start(&self) {
-        let usage = self.usage.as_ref().filter(|u| u.turns > 0);
+        let usage = (self.usage.turns > 0).then_some(&self.usage);
         activity::publish(self.live, Some(&self.session), usage, self.last_file.as_deref());
     }
     fn phase(&mut self, phase: Phase) {
@@ -429,13 +484,21 @@ impl Parser {
                         && info.get("discardedToolCalls").is_none_or(|n| n == 0),
                     "{INVALID}"
                 );
+                self.begin_turn()?;
                 self.session.retries += 1;
                 self.session.record(Incident::Retry {
                     time: crate::now(),
                     turn: self.session.turns,
                     number: self.session.retries,
                     delay_ms: info["delayMs"].as_u64(),
-                    reason: Some(failure_reason(info).unwrap_or("Клиент не передал распознанную причину").into()),
+                    reason: Some(failure_reason(e).unwrap_or_else(|| {
+                        if info.get("error").is_some() || info.get("message").is_some()
+                            || info["reason"].as_str().is_some_and(|r| r != "retry") {
+                            "Неизвестная причина повтора у клиента"
+                        } else {
+                            "Клиент не указал причину повтора"
+                        }
+                    }).into()),
                 });
                 self.live = Phase::Retrying;
                 self.start();
@@ -450,6 +513,9 @@ impl Parser {
                     "{INVALID}"
                 );
                 // Deltas are liveness signals. Only canonical blocks count as calls.
+                if event["delta"]["type"].is_string() {
+                    self.begin_turn()?;
+                }
                 match event["delta"]["type"].as_str() {
                     Some("thinking_delta") => self.phase(Phase::Generating),
                     Some("text_delta" | "input_json_delta") => self.phase(Phase::Answering),
@@ -459,18 +525,13 @@ impl Parser {
             Some("assistant") => {
                 let msg = &e["message"];
                 ensure!(msg["model"] == model, "{INVALID}");
-                if self.next_turn {
-                    ensure!(
-                        self.session.tools.iter().all(|t| t.ok.is_some()),
-                        "{INVALID}"
-                    );
-                    self.next_turn = false;
-                }
-                let usage = &msg["usage"];
-                if ["input_tokens", "output_tokens", "total_tokens", "prompt_tokens", "completion_tokens"]
-                    .iter().any(|k| usage[*k].as_u64().is_some_and(|n| n > 0))
+                self.begin_turn()?;
+                if self.session.usage_by_turn.last().is_none_or(|u| u.turns != self.session.turns)
+                    && let Some(sample) = TurnUsage::sample(self.session.turns, &msg["usage"])
+                    && let Some(total) = self.usage.add(&sample)
                 {
-                    self.usage = self.usage.take().and_then(|u| u.add(self.session.turns, usage));
+                    self.usage = total;
+                    self.session.usage_by_turn.push(sample);
                     // The preceding delta may already have set this phase.
                     self.start();
                 }
@@ -486,13 +547,14 @@ impl Parser {
                             let name = text(&b["name"])?;
                             let id = text(&b["id"])?;
                             let n = self.session.tools.len();
-                            ensure!(
-                                self.session.setup.tools.iter().any(|t| t == name),
-                                "Инструмент вне назначения"
-                            );
+                            if !self.session.setup.tools.iter().any(|t| t == name) {
+                                let known = self.session.setup.excluded().chain(
+                                    ["run_shell_command", "exec", "list_directory", "todo_write", "run_tests"]
+                                ).find(|t| *t == name);
+                                bail!(UnassignedTool(known));
+                            }
                             ensure!(!id.is_empty() && !self.ids.contains_key(id), "{INVALID}");
                             ensure!(n < self.session.setup.max_tools as usize, SessionLimit::Tools);
-                            ensure!(self.session.turns <= self.session.setup.max_turns as u64, SessionLimit::Turns);
                             let file = if matches!(name, "read_file" | "edit" | "write_file" | "grep_search") {
                                 b["input"]["file_path"].as_str().or_else(|| b["input"]["path"].as_str())
                                     .or_else(|| b["input"]["dir_path"].as_str())
@@ -515,7 +577,9 @@ impl Parser {
                 }
             }
             Some("user") => {
-                for b in list(&e["message"]["content"])? {
+                let results = list(&e["message"]["content"])?;
+                ensure!(!results.is_empty() && !self.next_turn, "{INVALID}");
+                for b in results {
                     ensure!(b["type"] == "tool_result", "{INVALID}");
                     let (i, file) = self.ids.get(text(&b["tool_use_id"])?).context(INVALID)?;
                     let tool = &mut self.session.tools[*i];
@@ -533,9 +597,8 @@ impl Parser {
                     }
                 }
                 // A failed result in a parallel batch must be observable immediately.
-                if !self.next_turn && self.session.tools.iter().all(|t| t.ok.is_some()) {
+                if self.session.tools.iter().all(|t| t.ok.is_some()) {
                     self.next_turn = true;
-                    self.session.turns += 1;
                     self.answered = false;
                     self.live = Phase::Waiting;
                 }
@@ -543,9 +606,9 @@ impl Parser {
             }
             Some("result") => {
                 if e["permission_denials"].as_array().is_none_or(Vec::is_empty) {
-                    if self.session.turns > self.session.setup.max_turns as u64
+                    if self.turns_exhausted()
                         || (e["subtype"] == "error_max_turns"
-                            && self.session.turns == self.session.setup.max_turns as u64)
+                            && self.session.turns + u64::from(self.next_turn) == self.session.setup.max_turns as u64)
                     {
                         bail!(SessionLimit::Turns);
                     }
