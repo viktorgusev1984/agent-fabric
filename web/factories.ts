@@ -1,6 +1,6 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask,sessionEstimate,turnDetail} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
+import {roleCounts,sessionCounts,TurnFeed,type TurnEvent,cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
 import {pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
@@ -414,13 +414,9 @@ new ResizeObserver(()=>{
 motion.onchange=()=>connect();
 verticalLayout.onchange=()=>paint();
 
-function sessionCounts(s:NonNullable<Card['session']>){
-  const turn=s.turns>s.setup.max_turns?'Лимит ходов '+s.setup.max_turns:'Ход '+s.turns+'/'+s.setup.max_turns;
-  return turn+' · вызовы '+s.tools.length+'/'+s.setup.max_tools;
-}
 function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   const signal=node('span','','signal');
-  const counts=c.session?sessionCounts(c.session):'';
+  const counts=c.counts??'';
   const detail=liveDetail(c.signal);
   signal.setAttribute('aria-hidden','true');
   if(phase(i)===2){
@@ -510,7 +506,7 @@ function draw(rows:Card[][],j?:Job){
         contents(button,c,i,j);
         if(usage){
           (button.querySelector('small')??button).append(node('b',usage,'nodeUsage'));
-          button.setAttribute('aria-label',[c.title,c.invited?'Приглашён':'',c.waitReason??c.status,c.session&&sessionCounts(c.session),liveDetail(c.signal),c.consultation,usage].filter(Boolean).join(' · '));
+          button.setAttribute('aria-label',[c.title,c.invited?'Приглашён':'',c.waitReason??c.status,c.counts,liveDetail(c.signal),c.consultation,usage].filter(Boolean).join(' · '));
         }
       }
       button.onclick=()=>{
@@ -531,7 +527,10 @@ function turnHistory(box:HTMLElement,session:Card['session'],open=false){
   history.className='turnHistory';
   history.open=open;
   history.append(node('summary','Расход токенов по ходам · '+turns.length+' из '+session.turns));
-  for(const turn of [...turns].reverse())history.append(node('p',turnDetail(turn)));
+  for(const turn of [...turns].reverse()){
+    const tools=session.tools.filter(tool=>tool.turn===turn.turns).map(tool=>tool.name+(tool.ok===false?' ×':''));
+    history.append(node('p',[turnDetail(turn),tools.join(', ')].filter(Boolean).join(' · ')));
+  }
   box.append(history);
 }
 function inspect(t:Team,j:Job|undefined,rows:Card[][]){
@@ -692,12 +691,12 @@ function paint(animate:boolean|Frame=false){
   el('mapTask').title=el('mapTask').textContent;
   staffing(t,j);
   renderMemory(j,rows);
-  const live=mode==='current'&&j?.state==='running'&&!refreshError;
+  const live=mode==='current'&&j?.state==='running'&&(!refreshError||streaming);
   const current=live?(t.jobs.find(x=>x.id===j.id)??t.improvements?.find(x=>x.id===j.id)):undefined;
-  const activity=current?.rev===j?.rev?current?.activity:undefined;
+  const activity=live?feed.activity(j,current?.rev===j.rev?current.activity:undefined):undefined;
   const waiting=current?.rev===j?.rev&&current?.waiting_for?label(current):undefined;
   if(waiting)el('state').textContent=waiting;
-  renderTask(j,t.id,replay,activity);
+  const report=renderTask(j,t.id,replay,activity,live?[...feed.pending.values()]:undefined);
   if(replay)conversation(t,j,true);
   const used=j?.history.some(e=>e.kind==='experience');
   el('applied').hidden=!used;
@@ -707,12 +706,10 @@ function paint(animate:boolean|Frame=false){
   if(j)rows.forEach((row,i)=>row.forEach(card=>{
     if(live&&card.state==='active'){
       card.signal=activity?.[card.key];
-      card.session=card.signal?.session;
       card.status=waiting??liveAction(card,j,card.signal);
       if(waiting)card.waitReason=waiting;
-    }else if(card.state==='passed'||card.key===j.workers?.consultation?.[0]?.requester){
-      card.session=j.usage?.ops.filter(op=>op.role===card.key&&op.name==='model'&&matchesAssignment(card.key,i,op.stage)).at(-1)?.session;
     }
+    Object.assign(card,roleCounts(report?.ops??[],card.key,i,card.signal));
   }));
   el('liveFlag').hidden=!live;
   el('flow').classList.toggle('frozen',replay?!timer:!live||!!waiting);
@@ -1072,6 +1069,8 @@ eventLine.addEventListener('focus',()=>setExpanded(eventLine,true));
 eventLine.addEventListener('blur',()=>setExpanded(eventLine,false));
 let projectOwner:string|undefined,defaultTarget:Index["target"]=null;
 const repositoryKey=(name:string)=>name.toLowerCase().replace(/\.git$/,'');
+const feed=new TurnFeed();
+let streaming=false;
 let refreshing=0,refreshQueued=false,refreshError='';
 async function refresh(){
   const ticket=++epoch;
@@ -1137,6 +1136,7 @@ async function refresh(){
         if(mode!=='replay')conversation(t,j);
       }
       team=t;job=j;
+      feed.reconcile(j);
       if(changed){
         el('taskMetrics').removeAttribute('open');
         setMode(j?'current':'design');
@@ -1150,9 +1150,11 @@ async function refresh(){
   }catch(e){
     if(ticket!==epoch)return;
     refreshError='Не удалось обновить фабрику. '+String(e);
-    el('liveFlag').hidden=true;
-    if(mode==='current')el('flow').classList.add('frozen');
-    el('live').textContent='Показаны последние данные · повторяю обновление';
+    if(!streaming){
+      el('liveFlag').hidden=true;
+      if(mode==='current')el('flow').classList.add('frozen');
+    }
+    el('live').textContent=streaming?'Поток ходов подключён · повторяю загрузку этапов':'Показаны последние данные · повторяю обновление';
     el('error').textContent=refreshError;
   }finally{
     if(refreshing===ticket){
@@ -1230,8 +1232,14 @@ async function init(){
     },100);
   }
   if('EventSource' in window){
-    const changes=new EventSource('/api/factories/watch/events');
-    changes.onmessage=changes.onopen=notify;
+    const changes=new EventSource('/api/factories/watch/events?turns=1');
+    changes.onmessage=notify;
+    changes.onopen=()=>{streaming=true;notify()};
+    changes.onerror=()=>{streaming=false;notify()};
+    changes.addEventListener('turn',e=>{
+      if(!job||!feed.receive(job,JSON.parse(e.data) as TurnEvent))return;
+      if(mode==='current'&&!document.hidden)paint();
+    });
   }
   document.addEventListener('visibilitychange',()=>{
     if(!document.hidden)notify();

@@ -1,3 +1,4 @@
+import {TurnFeed,roleCounts} from '../dist/timeline.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -974,4 +975,44 @@ test('R49 the period cost chart keeps the known minimum column and separates the
     if (realElement === undefined) Reflect.deleteProperty(globalThis, 'Element');
     else global.Element = realElement;
   }
+});
+
+test('turn stream wins over delayed polling, preserves both attempts and yields to the ledger', () => {
+  const feed = new TurnFeed();
+  const j = {...task,state:'running',history:[],usage:{...task,ops:[]}};
+  const event = (id:string,turns:number,t:number) => ({job:j.id,role:'developer',
+    signal:{updated:iso(t),phase:'waiting',usage:{...sample,id,turns,stage:'develop'},
+      session:{turns,tools:[],setup:{max_turns:24,max_tools:32}}}});
+  const a=event('a',1,1),b=event('a',2,2),c=event('b',1,3);
+  assert.equal(feed.receive(j,{...a,job:'other'}),false);
+  assert.ok(feed.receive(j,b));
+  assert.equal(feed.receive(j,a),false);
+  assert.equal(feed.activity(j,{developer:a.signal}).developer.usage.turns,2);
+  assert.ok(feed.receive(j,c));
+  const pending=[...feed.pending.values()];
+  const activity=feed.activity(j,{developer:b.signal});
+  assert.equal(activity.developer.usage.id,'b');
+  assert.equal(projection(j,false,activity,pending).ops.length,2);
+  assert.equal(projection(j,true,activity,pending).ops.length,0);
+  const saved={...j,usage:{...task,ops:[{...sample,id:'a'}]}};
+  feed.reconcile(saved);
+  assert.equal(feed.pending.size,1);
+  assert.equal(feed.receive(saved,b),false);
+  feed.reconcile({...saved,state:'merged'});
+  assert.equal(feed.pending.size,0);
+});
+
+test('card totals include earlier sessions, limits belong only to the active one', () => {
+  const calls = [[24,32],[12,24],[17,20]].map(([turns,n])=>({
+    role:'developer',name:'model',session:{turns,tools:Array(n),setup:{max_tools:32,max_turns:24}}
+  }));
+  const counts=roleCounts(calls,'developer',1).counts.replaceAll(' ',' ');
+  assert.equal(counts,'Всего · сеансов 3 · ходов 53 · вызовов 76');
+  const current=roleCounts(calls,'developer',1,{session:calls[2].session,usage:{id:'live'}});
+  assert.equal(current.counts.replaceAll(' ',' '),counts+' · Сейчас · Ход 17/24 · вызовы 20/32');
+  const starting=roleCounts(calls.slice(0,2),'developer',1,{session:calls[2].session});
+  assert.equal(starting.counts,current.counts);
+  const reviewers=calls.map((o,i)=>({...o,role:'tester#1',stage:i?'test':'develop'}));
+  assert.match(roleCounts(reviewers,'tester#1',1).counts,/ходов 24/);
+  assert.match(roleCounts(reviewers,'tester#1',3).counts,/ходов 29/);
 });

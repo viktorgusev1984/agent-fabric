@@ -1,6 +1,6 @@
 // Inputs include cache reads. An unreported counter stays unknown, even if
 // another counter for that operation (e.g. total_tokens) was reported.
-import type { Job, Operation, Summary } from './timeline.js';
+import type { Job, Operation, Summary, TurnEvent } from './timeline.js';
 export type Sample = Operation & {
   liveTurns?: number;
   iteration?: number;
@@ -34,7 +34,7 @@ export const categories: Record<string, string> = {
   improvement: 'Фоновое улучшение',
 };
 export const category = (r: Report) => categories[r.category] ?? categories.general;
-export function projection(j: Job, replay: boolean, activity?: Summary['activity']): Report {
+export function projection(j: Job, replay: boolean, activity?: Summary['activity'], pending: TurnEvent[] = []): Report {
   const frames = j.timeline ?? [],
     report = j.usage;
   const ops: Sample[] = report
@@ -51,8 +51,9 @@ export function projection(j: Job, replay: boolean, activity?: Summary['activity
       );
   // Activity and the ledger are read separately. A committed session wins even
   // when the last signal is still visible. Never append to the stored report.
-  if (!replay && j.state === 'running' && activity) {
-    for (const [role, signal] of Object.entries(activity)) {
+  if (!replay && j.state === 'running') {
+    const samples = Object.entries(activity ?? {}).map(([role,signal]) => ({role,signal}));
+    for (const {role,signal} of [...samples, ...pending.filter(e => e.job === j.id)]) {
       const u = signal.usage;
       if (!u || ops.some(o => o.id === u.id)) continue;
       const { turns, ...usage } = u;

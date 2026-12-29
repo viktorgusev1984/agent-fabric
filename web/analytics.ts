@@ -22,7 +22,7 @@ import {
   type Report,
   type Sample,
 } from './metrics.js';
-import { column, correction, labels, matchesAssignment, type Job, type Operation, type Summary, type TurnUsage } from './timeline.js';
+import { column, correction, labels, matchesAssignment, type Job, type Operation, type Summary, type TurnEvent, type TurnUsage } from './timeline.js';
 
 const el = (id: string) => document.getElementById(id)!;
 const select = (id: string) => el(id) as HTMLSelectElement;
@@ -320,7 +320,7 @@ export function badge(id: string, stage: number) {
   const ops = jobReport.ops.filter((o) => id === 'system' ? o.stage === 'check' :
     o.role === id && matchesAssignment(id, stage, o.stage));
   if (id === 'github' && ops.length && !cash) return 'API × ' + ops.length;
-  if (ops.some(o => o.liveTurns)) {
+  if (ops.some(o => o.liveTurns || o.session)) {
     const { input, cache } = totals(ops);
     if (input.missing || cache.missing) {
       const current = ops.find(o => o.liveTurns);
@@ -424,9 +424,9 @@ function taskStrip(r: Report, ms: number | null) {
     ) + coverage([r])
   );
 }
-export function renderTask(j: Job | undefined, id: string, replay = false, signals?: Summary['activity']) {
+export function renderTask(j: Job | undefined, id: string, replay = false, signals?: Summary['activity'], pending?: TurnEvent[]) {
   loadSettings(id);
-  const r = j ? projection(j, replay, signals) : undefined;
+  const r = j ? projection(j, replay, signals, pending) : undefined;
   jobReport = r;
 
   el('liveStats').hidden = el('taskMetrics').hidden = !r;
@@ -439,6 +439,7 @@ export function renderTask(j: Job | undefined, id: string, replay = false, signa
     '<div class="between"><h2>Разбивка по задаче</h2><button data-formula>ƒx Формула</button></div><div id="taskTable">' +
     breakdown([r], 'task') +
     '</div>';
+  return r;
 }
 function factoryStrip(jobs: Report[]) {
   const m = metrics(jobs);

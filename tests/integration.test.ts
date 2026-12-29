@@ -2719,8 +2719,19 @@ if(role==='lead'){
 assistant({type:'text',text:result});
 emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_denials:[],result,usage});
 `);
-  const {request,until,git}=await developmentFixture(t,undefined,[],undefined,settings.FABRIC_CLIENTS_FILE);
+  const {request,until,git,url}=await developmentFixture(t,undefined,[],undefined,settings.FABRIC_CLIENTS_FILE);
   const created=await request('api/factories/create',{message:'build a software team',client:'work'});
+  // Disconnect before work starts, then replay every turn after guard drop.
+  const endpoint=url+'api/factories/watch/events?turns=1';
+  let cursor='';
+  if(scenario==='turns'){
+    const initial=await fetch(endpoint,{signal:AbortSignal.timeout(10000)});
+    const stream=initial.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let data='';
+    while(!data.includes('\n\n'))data+=(await stream.read()).value;
+    cursor=data.match(/^id: *(.*)$/m)![1];
+    await stream.cancel();
+  }
   const job=await request('api/factories/start',{team:created.id,message:'fix index.ts'});
   let liveId:string|undefined;
   if(!pause)for(const turn of [1,2]){
@@ -2762,6 +2773,18 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
     assert.ok(!JSON.stringify(done).includes('hidden secret'));
   }else assert.equal(dev[0].cached_tokens,missing?30:50);
   if(!pause)assert.equal(dev[0].id,liveId);
+  if(scenario==='turns'){
+    const response=await fetch(endpoint,{headers:{'Last-Event-ID':cursor},signal:AbortSignal.timeout(10000)});
+    const reader=response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let data='';
+    while(!data.includes('data: refresh'))data+=(await reader.read()).value;
+    await reader.cancel();
+    const events=data.split('\n\n').filter(row=>row.includes('event: turn'))
+      .map(row=>JSON.parse(row.match(/^data: *(.*)$/m)![1]));
+    assert.deepEqual(events.filter(e=>e.signal.usage.id===liveId).map(e=>e.signal.usage.turns),[1,2]);
+    assert.ok(events.every(e=>e.job===job.id));
+    assert.deepEqual(dev[0].session.tools.map(x=>x.turn),[1,2]);
+  }
   const reviews=ops.filter((o:any)=>o.role==='tester');
   assert.deepEqual(reviews.map(o=>o.session.setup.max_tools),[1,1,pause?1:3]);
   assert.equal(reviews[0].error,'Исчерпан лимит вызовов инструментов');
