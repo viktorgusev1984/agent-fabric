@@ -1251,6 +1251,10 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
   assert.deepEqual(calls.slice(7,9).map(c=>JSON.parse(c.messages[1].content).specialist),['lead','developer']);
   const retry=JSON.parse(calls[9].messages[1].content).context;
   assert.match(retry.review_feedback,/wrong value/);
+  assert.equal(JSON.parse(calls[6].messages[1].content).context.previous_rejection,undefined);
+  for(const call of calls.slice(10,12)){
+    assert.match(JSON.parse(call.messages[1].content).context.previous_rejection,/wrong value/);
+  }
   assert.match(retry.feedback,/ровно один раз/);
   assert.equal(answers.length,0);
 });
