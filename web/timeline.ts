@@ -62,6 +62,28 @@ export type Job = Summary & Balance & {
   team:string;iteration:number;history:Log[];url:string|null;pr:number|null;merged:string;
   files:string[];workers?:Workers;timeline?:Frame[];role_keys?:string[];
 };
+
+// Один пункт обзора «Все фабрики»: обычные задачи команды. Фоновые улучшения
+// обзор отдаёт отдельным списком и в выбор паузы не попадают.
+export type RecommendationTeam = {title:string;jobs:readonly Pick<Summary,'id'|'title'|'state'>[]};
+export type PausedRecommendation = {jobId:string;teamTitle:string;jobTitle:string;reason:string};
+
+// Чистый выбор одной задачи на паузе для рекомендации владельцу. Берётся
+// первый paused в порядке команд и задач API; входные данные не меняются.
+export function pausedRecommendation(teams:readonly RecommendationTeam[]):PausedRecommendation|undefined{
+  for(const team of teams){
+    for(const job of team.jobs){
+      if(job.state!=='paused')continue;
+      return {
+        jobId:job.id,
+        teamTitle:team.title,
+        jobTitle:job.title,
+        reason:'Задача на паузе. Проверьте причину и решите, как продолжить работу.'
+      };
+    }
+  }
+  return undefined;
+}
 export const labels:Record<string,string> = {
   assess:'Оценка улучшения',ready:'Локальный коммит',skipped:'Изменений не требуется',
   merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',
