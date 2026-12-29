@@ -1008,7 +1008,7 @@ function tuneView(j?:Job){
   box.dataset.job=j.id;
   const reports=tune(j);
   el('tuneNotes').replaceChildren(...reports.map(text=>node('p',text)));
-  box.hidden=!reports.length||(!j.observations?.length&&!j.history.some(e=>e.kind==='rework'));
+  box.hidden=!reports.length||(!j.tuning&&!j.observations?.length&&!j.history.some(e=>e.kind==='rework'));
 }
 
 function conversation(t:Team,j?:Job,historical=false){

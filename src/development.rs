@@ -34,6 +34,7 @@ mod task_rework;
 mod task_scheduler;
 mod temporary_workers;
 mod timeline;
+mod tuning;
 mod workspace;
 
 // SSE wakes clients and optionally streams turns. SQLite remains authoritative.
@@ -648,6 +649,7 @@ pub(super) fn snapshot(f: &Factory, id: &str, usage: bool) -> Result<V> {
     let mut view = j.view(&team(&db, &j.team)?);
     project_memory::show(&db, &j, &mut view)?;
     observation::show(&db, &j, &mut view)?;
+    tuning::show(&db, &j, &mut view)?;
     budget::Guard::for_job(&j)?.show(&db, id, &mut view)?;
     if usage {
         view["usage"] = analytics::report(&db, &j)?;
@@ -932,6 +934,7 @@ pub fn worker(f: Factory) {
     if let Err(e) = recovery_plan::restore_exhausted(&f) {
         eprintln!("Восстановление очереди — {e}");
     }
+    tuning::start(f.clone());
     adaptation::background(f.clone());
     run_queue(f.clone(), true);
     for _ in 0..dispatch::WORKERS {

@@ -180,6 +180,9 @@ pub(super) fn record(f: &Factory, b: &V) -> Result<V> {
     // Invalidate Studio's revision cache without manufacturing another turn,
     // a merge or a new entry in project memory.
     j.persist(&tx)?;
+    if outcome == "incident" {
+        tuning::write(&tx, &j, Utc::now().timestamp())?;
+    }
     tx.commit()?;
     CHANGES.send_replace(());
     Ok(payload)

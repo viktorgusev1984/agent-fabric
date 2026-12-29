@@ -3450,6 +3450,8 @@ test('merged jobs distinguish deployed, observed and ambiguous releases and dedu
   assert.equal(parent.state,'merged');
   assert.equal(parent.observations.length,5);
   assert.equal(parent.observations[0].followup,incident.followup);
+  assert.equal(parent.tuning.incident,true);
+  assert.equal(parent.tuning.revision,parent.rev);
   assert.deepEqual(parent.timeline,merged.timeline);
   const child=await request('api/factories/'+incident.followup);
   assert.equal(child.state,'paused');

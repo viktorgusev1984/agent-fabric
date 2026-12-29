@@ -133,3 +133,8 @@ CREATE TABLE IF NOT EXISTS dev_observations(
 );
 CREATE INDEX IF NOT EXISTS dev_observations_job ON dev_observations(job);
 CREATE INDEX IF NOT EXISTS dev_observations_followup ON dev_observations(followup);
+
+CREATE TABLE IF NOT EXISTS dev_tune(
+  job TEXT PRIMARY KEY NOT NULL REFERENCES dev_jobs(id) ON DELETE CASCADE,
+  rev INTEGER NOT NULL, checked INTEGER NOT NULL, doc BLOB NOT NULL
+);
