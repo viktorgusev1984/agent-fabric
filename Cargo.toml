@@ -24,3 +24,8 @@ tempfile = "3"
 tokio = {version = "1",features=["rt-multi-thread","macros","net","sync"]}
 unicode-normalization = "0.1"
 uuid = {version = "1", features = ["v4"]}
+
+# Studio fingerprints the actual checker on every admission, including large
+# runtimes. Keep full verification affordable in development and test builds.
+[profile.dev.package.sha2]
+opt-level = 3
