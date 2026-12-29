@@ -5,16 +5,17 @@ type Workers = Record<string,Worker[]>;
 type Batch = {completed?:number[];running?:number[];failed?:number[];depends_on?:number[][]};
 export type Setup={skills:string[];tools:string[];max_turns:number;max_tools:number};
 type Incident={time:string;turn:number}&(
-  {kind:'retry';number:number;delay_ms?:number|null}|{kind:'tool_error';tool:string;file?:string;reason?:string}
+  {kind:'retry';number:number;delay_ms?:number|null;reason?:string}|{kind:'tool_error';tool:string;file?:string;reason?:string}
 );
 type Session={setup:Setup;turns:number;tools:{name:string;ok:boolean|null}[];retries?:number;incidents?:Incident[]};
 type LiveUsage = {
   id:string; stage:string; rework:boolean; time:string; turns:number;
   input_tokens:number; cached_tokens:number|null; output_tokens:number; tokens:number;
 };
-type Signal={phase:'waiting'|'answering'|'generating'|'retrying'|'tool';session?:Session;usage?:LiveUsage};
+type Signal={phase:'waiting'|'answering'|'generating'|'retrying'|'tool';session?:Session;usage?:LiveUsage;last_file?:string;retry_limit?:number;updated?:string};
 export type Operation = {
   id?:string|null;seq?:number|null;
+  partial_tokens?:boolean;
   session?:Session;
   error?:string;
   input_tokens?:number|null;cached_tokens?:number|null;output_tokens?:number|null;cpu_us?:number|null;stage?:string;rework?:boolean;
@@ -100,7 +101,8 @@ export function toolTrace(s:Session){
 export function incidentText(e:Incident){
   const action=e.kind==='tool_error'?
     ['Ошибка инструмента '+e.tool,e.file,e.reason??'Причина не сохранена в этом сеансе'].filter(Boolean).join(' · '):
-    'Повтор запроса №'+e.number+(e.delay_ms==null?'':' · задержка '+e.delay_ms+' мс');
+    'Повтор запроса №'+e.number+(e.delay_ms==null?'':' · задержка '+e.delay_ms+' мс')+
+      ' · '+(e.reason??'Причина не сохранена в этом сеансе');
   return 'Ход '+e.turn+' · '+action;
 }
 
@@ -163,6 +165,16 @@ export function jobJournal(j:Job,activity?:Summary['activity']){
     if(signal.session)append(role,j.stage,j.iteration,signal.session);
   }
   return entries.sort((a,b)=>Date.parse(a.time)-Date.parse(b.time));
+}
+export function liveDetail(signal?:Signal){
+  const s=signal?.session;
+  if(!s)return '';
+  const tool=s.tools.at(-1);
+  const action=tool?[tool.name,signal?.last_file,tool.ok===null?'…':tool.ok?'✓':'×'].filter(Boolean).join(' '):'';
+  const retry=s.incidents?.filter(e=>e.kind==='retry').at(-1);
+  const count=s.retries?'Повторы '+s.retries+(signal?.retry_limit?'/'+signal.retry_limit:''):'';
+  const updated=signal?.updated?'Сигнал '+new Date(signal.updated).toLocaleTimeString('ru'):'';
+  return [action,count,retry?.turn===s.turns?retry.reason:'',updated].filter(Boolean).join(' · ');
 }
 export function liveAction(c:Card,j:Job,signal?:Signal){
   if(j.state!=='running'||c.state!=='active'||(c.status!=='В работе'&&!(signal&&c.status==='↻ Повтор')))return c.status;

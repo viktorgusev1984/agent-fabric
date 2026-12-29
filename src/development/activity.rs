@@ -45,6 +45,8 @@ pub(crate) enum Incident {
         turn: u64,
         number: u64,
         delay_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     ToolError {
         time: String,
@@ -57,7 +59,7 @@ pub(crate) enum Incident {
     },
 }
 
-// Keep only a relative source path for failed reads. Never log the input block.
+// Only a filtered relative path may appear in Live or a failed read.
 pub(crate) fn source_path(root: &Path, path: &str) -> Option<String> {
     let path = Path::new(path);
     let relative = if path.is_absolute() {
@@ -83,6 +85,11 @@ pub(crate) struct Tool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Signal {
     phase: Phase,
+    updated: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_limit: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<Session>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,14 +152,23 @@ pub(super) fn begin(job: &str, role: &str, stage: Stage, rework: bool) -> Guard 
 }
 
 pub(crate) fn report(phase: Phase) {
-    publish(phase, None, None)
+    publish(phase, None, None, None)
 }
 
-pub(crate) fn publish(phase: Phase, session: Option<&Session>, usage: Option<&TurnUsage>) {
+pub(crate) const RETRY_LIMIT: u64 = 3;
+
+pub(crate) fn can_consult() -> bool {
+    CALLS.lock().unwrap().get(&current().id()).is_some_and(|c| c.role != "lead")
+}
+
+pub(crate) fn publish(phase: Phase, session: Option<&Session>, usage: Option<&TurnUsage>, last_file: Option<&str>) {
     let mut calls = CALLS.lock().unwrap();
     if let Some(call) = calls.get_mut(&current().id()) {
         let signal = Signal {
             phase,
+            updated: crate::now(),
+            last_file: last_file.map(str::to_owned),
+            retry_limit: (session.is_some() && call.role != "lead").then_some(RETRY_LIMIT),
             session: session.cloned(),
             usage: usage.map(|counters| LiveUsage {
                 id: call.id.clone(),
@@ -168,11 +184,12 @@ pub(crate) fn publish(phase: Phase, session: Option<&Session>, usage: Option<&Tu
     }
 }
 
-pub(super) fn measurement() -> Option<(String, Option<Session>)> {
+pub(super) fn measurement() -> Option<(String, Option<Session>, Option<TurnUsage>)> {
     let calls = CALLS.lock().unwrap();
     let call = calls.get(&current().id())?;
     let session = call.signal.as_ref().and_then(|s| s.session.clone());
-    Some((call.id.clone(), session))
+    let usage = call.signal.as_ref().and_then(|s| s.usage.as_ref()).map(|u| u.counters.clone());
+    Some((call.id.clone(), session, usage))
 }
 
 #[cfg(test)]

@@ -473,6 +473,15 @@ impl std::fmt::Display for ClientRunFailure {
 }
 impl std::error::Error for ClientRunFailure {}
 
+#[derive(Debug)]
+pub(crate) struct ClientDiagnostic(String);
+impl std::fmt::Display for ClientDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ClientDiagnostic {}
+
 fn execute(
     mut cmd: Command,
     mut input: fs::File,
@@ -493,10 +502,18 @@ fn execute(
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     ensure!(start.elapsed() < limit, "Время вызова истекло");
+    let mut errors = if matches!(&mode, Output::Stream(s) if s.is_native()) {
+        Some(tempfile::tempfile()?)
+    } else {
+        None
+    };
     let mut child = cmd
         .stdin(input)
         .stdout(writer)
-        .stderr(Stdio::null())
+        .stderr(match &errors {
+            Some(file) => Stdio::from(file.try_clone()?),
+            None => Stdio::null(),
+        })
         .spawn()
         .context("Не удалось запустить клиент")?;
     if matches!(mode, Output::Buffered(_))
@@ -519,10 +536,21 @@ fn execute(
         })();
         if let Some(status) = status {
             // The final poll may have identified a limit before the CLI exited.
-            ensure!(
-                status.success() || check.as_ref().is_err_and(|e| e.is::<developer::SessionLimit>()),
-                ClientRunFailure("Клиент завершился с ошибкой".into())
-            );
+            if !status.success() && !check.as_ref().is_err_and(|e| e.is::<developer::SessionLimit>()) {
+                let reason = check.as_ref().err().and_then(|e| e.downcast_ref::<ClientDiagnostic>())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        use std::io::Read;
+                        let file = errors.as_mut()?;
+                        let mut buf = [0; 4096];
+                        file.seek(std::io::SeekFrom::End(-(file.metadata().ok()?.len().min(4096) as i64))).ok()?;
+                        let n = file.read(&mut buf).ok()?;
+                        developer::failure_reason(&json!({"message":String::from_utf8_lossy(&buf[..n])})).map(str::to_owned)
+                    });
+                let exit = status.code().map(|n| format!("код выхода {n}")).unwrap_or_else(|| status.to_string());
+                let message = format!("{} · {exit}", reason.as_deref().unwrap_or("Клиент завершился с ошибкой"));
+                return Err(anyhow!(ClientRunFailure(message.clone())).context(ClientDiagnostic(message)));
+            }
             check?;
             break;
         }
@@ -580,6 +608,25 @@ pub fn project(id: &str) -> Result<(String, bool, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn client_exit_reports_only_category_and_status() -> Result<()> {
+        let setup = developer::Setup::standard("developer");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo 'fetch failed at private-url' >&2; exit 17"]);
+        let error = execute(
+            cmd,
+            tempfile::tempfile()?,
+            std::time::Instant::now(),
+            Duration::from_secs(5),
+            Output::Stream(progress::Stream::developer("m", &setup, Path::new("/work"))),
+        ).unwrap_err();
+        assert!(error.is::<ClientRunFailure>());
+        assert!(error.is::<ClientDiagnostic>());
+        assert_eq!(error.to_string(), "Ошибка соединения · код выхода 17");
+        Ok(())
+    }
+
     #[test]
     fn native_account_requires_consistent_model_metadata() {
         let answer_for = |events: V| answer("qwen-code", &events.to_string(), Some("chosen"));

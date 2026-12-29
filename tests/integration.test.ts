@@ -2503,10 +2503,11 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   assert.equal(git('show',done.merged+':index.ts'),'fixed');
 });
 
-for(const pause of [false,true])test('native factory session limits '+(pause?'pause after two consultations':'keep drafts and apply advice or higher limits'),async t=>{
+for(const scenario of ['turns','missing result','retries','pause'])test('native factory session limits '+scenario,async t=>{
+  const pause=scenario==='pause',retry=scenario==='retries',missing=scenario==='missing result';
   const {profiles,settings}=native(t);
   const gate=profiles.clients.work.bin+'.turn';
-  const developer={tools:['read_file','edit'],skills:['implementation'],max_turns:2,max_tools:5};
+  const developer={tools:['read_file','edit'],skills:['implementation'],max_turns:retry?4:2,max_tools:5};
   const tester={tools:['read_file'],skills:['testing'],max_turns:4,max_tools:1};
   const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'},setups:{developer,tester}};
   writeFileSync(profiles.clients.work.bin,`#!/usr/bin/env node
@@ -2546,9 +2547,17 @@ if(role==='lead'){
   if(!requester)result=JSON.stringify({criteria:['fixed'],files:['index.ts']});
   else if(requester==='developer'){
     assert.equal(file,'initial');
-    assert.equal(limit.exhausted,'turns');
-    assert.equal(limit.max_turns,2);
-    result=JSON.stringify({action:'increase',max_turns:5,message:'Verify the draft'});
+    if(${retry}){
+      assert.equal(limit,undefined);
+      assert.equal(assignment.context.retry.retries,3);
+      assert.equal(assignment.context.retry.recent_calls.at(-1).name,'edit');
+      assert.match(assignment.context.question,/Ошибка соединения/);
+      result=JSON.stringify({action:'advise',message:'Verify the draft'});
+    }else{
+      assert.equal(limit.exhausted,'turns');
+      assert.equal(limit.max_turns,2);
+      result=JSON.stringify({action:'increase',max_turns:5,message:'Verify the draft'});
+    }
   }else{
     assert.equal(requester,'tester');
     assert.equal(limit.exhausted,'tools');
@@ -2563,10 +2572,14 @@ if(role==='lead'){
   if(!assignment.lead_reply){
     call('edit');
     fs.writeFileSync('index.ts','fixed');
-    emit({type:'result',subtype:'error_max_turns',num_turns:turns,is_error:true,permission_denials:[],usage});
+    if(${retry}){
+      for(let i=0;i<3;i++)emit({type:'system',subtype:'retry',data:{reason:'network_error',message:'hidden secret'}});
+    }else if(!${missing}){
+      emit({type:'result',subtype:'error_max_turns',num_turns:turns,is_error:true,permission_denials:[],usage});
+    }
     process.exit(1);
   }
-  assert.equal(limits.max_turns,5);
+  assert.equal(limits.max_turns,${retry}?4:5);
   assert.equal(file,'fixed');
   assert.deepEqual(assignment.draft_files,['index.ts']);
   result=JSON.stringify({ready:true});
@@ -2610,9 +2623,14 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   const done=await until(job.id,j=>j.state===(pause?'paused':'merged'));
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
   const dev=ops.filter((o:any)=>o.role==='developer');
-  assert.deepEqual(dev.map(o=>o.session.setup.max_turns),[2,5]);
-  assert.equal(dev[0].error,'Исчерпан лимит ходов');
-  assert.equal(dev[0].cached_tokens,50);
+  assert.deepEqual(dev.map(o=>o.session.setup.max_turns),retry?[4,4]:[2,5]);
+  assert.equal(dev[0].error,retry?'Достигнут лимит повторов запроса':'Исчерпан лимит ходов');
+  if(retry){
+    assert.equal(dev[0].session.incidents.length,3);
+    assert.equal(dev[0].partial_tokens,true);
+    assert.deepEqual([dev[0].input_tokens,dev[0].cached_tokens,dev[0].tokens],[80,30,86]);
+    assert.ok(!JSON.stringify(done).includes('hidden secret'));
+  }else assert.equal(dev[0].cached_tokens,missing?30:50);
   if(!pause)assert.equal(dev[0].id,liveId);
   const reviews=ops.filter((o:any)=>o.role==='tester');
   assert.deepEqual(reviews.map(o=>o.session.setup.max_tools),[1,1,pause?1:3]);

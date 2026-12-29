@@ -191,6 +191,14 @@ impl<'a> Stream<'a> {
             }
         }
         self.partial.drain(..start);
+        // A client can exit without a result after the final batch. Do not
+        // infer a limit just from a nonzero exit or the last allowed tool.
+        if done && self.result.is_none()
+            && self.native.as_ref().is_some_and(developer::Parser::turns_exhausted)
+        {
+            self.report_limit_usage(&[]);
+            bail!(developer::SessionLimit::Turns);
+        }
         Ok(())
     }
 
@@ -665,6 +673,23 @@ mod session_tests {
             assert_eq!(stats.cached_tokens, (input > 0).then_some(input / 2));
         }
         Ok(())
+    }
+
+    #[test]
+    fn retries_do_not_send_the_lead_to_itself_or_forward_untrusted_errors() -> Result<()> {
+        let setup = developer::Setup::standard("lead");
+        activity::track("lead-retry", "lead", || -> Result<()> {
+            let mut s = Stream::developer("m", &setup, Path::new("/work"));
+            s.event(json!({"type":"system","subtype":"init","model":"m","tools":setup.tools}),Duration::ZERO)?;
+            for _ in 0..=activity::RETRY_LIMIT {
+                s.event(json!({"type":"system","subtype":"retry","data":{"reason":"private", "error":{"status":429,"message":"secret"}}}), Duration::ZERO)?;
+            }
+            let session = json!(activity::session());
+            assert_eq!(session["incidents"][0]["reason"], "Сервис ограничил частоту запросов");
+            assert!(!session.to_string().contains("private"));
+            assert!(!session.to_string().contains("secret"));
+            Ok(())
+        })
     }
 
     #[test]

@@ -86,7 +86,7 @@ fn resolve(decision: Decision, limit: Option<SessionLimit>, setup: &mut Setup) -
                     && match limit {
                         Some(SessionLimit::Tools) => tools > setup.max_tools,
                         Some(SessionLimit::Turns) => turns > setup.max_turns,
-                        None => false,
+                        Some(SessionLimit::Retries) | None => false,
                     },
                 "Недопустимое увеличение лимита сеанса"
             );
@@ -256,7 +256,19 @@ impl<'a> Desk<'a> {
                 .copied();
             let escalation = limit.zip(op.session.as_ref()).map(|(reason, session)| {
                 let tools = session.tools.len();
-                let turns = session.turns;
+                let turns = session.turns.min(u64::from(setup.max_turns));
+                if reason == SessionLimit::Retries {
+                    let cause = session.incidents.iter().rev().find_map(|incident| match incident {
+                        activity::Incident::Retry { reason, .. } => reason.as_deref(),
+                        _ => None,
+                    }).unwrap_or("Причина неизвестна");
+                    let q = format!(
+                        "{reason}. Повторов за сеанс {}. Ход {turns}, вызовов {tools}. {cause}. Как продолжить работу?",
+                        session.retries
+                    );
+                    return (q, json!({"retries":session.retries, "turn":turns, "reason":cause,
+                        "recent_calls":&session.tools[tools.saturating_sub(6)..]}));
+                }
                 let q = format!(
                     "{reason}. Вызовы {tools}/{}, ходы {turns}/{}. Можно увеличить лимит? Если нет, подскажите, как продолжить.",
                     setup.max_tools, setup.max_turns
@@ -296,10 +308,14 @@ impl<'a> Desk<'a> {
             let mut payload = json!({"specialist":"lead","brief":self.team.roles.get("lead"),"task":self.task,
                 "context":{"requester":key,"question":q,"last_tool_error":last_error,"previous":data["lead_reply"],"assignment":data["assignment"]["instructions"],"focus_files":data["context"]["focus_files"],
                 "brief":data["brief"],"part":data["context"]["assignment"]["part"]}});
+            let limit = limit.filter(|l| *l != SessionLimit::Retries);
             let rule = if limit.is_some() {
                 payload["context"]["limit"] = limit_context;
                 LIMIT_RULE
             } else {
+                if !limit_context.is_null() {
+                    payload["context"]["retry"] = limit_context;
+                }
                 RULE
             };
             if let Some(notes) = &self.memory {

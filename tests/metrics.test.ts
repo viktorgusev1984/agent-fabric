@@ -354,7 +354,15 @@ test('Live keeps the developer subtotal after a tool limit without usage and exp
       assert.ok(getElementById('liveTotal').innerHTML.includes(cost));
       assert.ok(getElementById('livePlot').innerHTML.includes(cost));
       assert.ok(getElementById('liveTotal').innerHTML.includes(((1+turns)*2000).toLocaleString('ru-RU')));
+      const gap = {...active,usage:{...active.usage,ops:[limit]}};
+      renderTask(gap,'limit-cost',false,{developer:{phase:'waiting',usage}});
+      const minimum = turns===1?'≥ 2,40 ₽':'≥ 4,80 ₽';
+      assert.equal(badge('developer',1), minimum+' · кэш сеанса 18,2%');
+      renderTask(gap,'limit-cost',false,{developer:{phase:'generating',usage,session:{retries:1}}});
+      assert.equal(badge('developer',1), minimum+' · кэш учтённых ходов 18,2%');
     }
+    render([{...op,ok:false,partial_tokens:true}]);
+    assert.equal(badge('developer',1), '≥ 2,40 ₽');
   } finally {
     global.document = document;
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
