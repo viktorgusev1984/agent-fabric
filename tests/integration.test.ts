@@ -3407,3 +3407,52 @@ test('project memory separates voluntary agent notes from merge evidence and pas
   assert.match(prompt[0].content,/save_project_memory/);
   assert.deepEqual(JSON.parse(prompt[1].content).project_memory,[{source:'merge',text:lesson},{source:'agent',text:note}]);
 });
+
+test('merged jobs distinguish deployed, observed and ambiguous releases and deduplicate incident replay across processes',async t=>{
+  const {request,answers,mcp,until,calls}=await developmentFixture(t);
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['new value'],files:['index.ts']},
+    {summary:'update',edits:[{path:'index.ts',old:'initial',new:'final'}]},
+    {verdicts:[true],reason:'ok'},{verdicts:[true],reason:'ok'}
+  ].map(item=>JSON.stringify(item)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'update value'});
+  const post='api/factories/observe',path='api/factories/'+j.id;
+  const merged=await until(j.id,j=>j.state==='merged');
+  assert.equal(merged.observation,undefined);
+  const event={job:j.id,rev:merged.rev,event:'deploy-1',environment:'stage',version:merged.merged,receipt:'release-1',result:'deployed'};
+  assert.equal((await request(post,event)).outcome,'deployed');
+  const current=async()=>await request(path);
+  const observed={...event,rev:(await current()).rev,event:'obs-1',from:'2025-01-01T10:00:00Z',until:'2025-01-01T10:10:00Z',result:'healthy'};
+  await request(post,{...observed,until:observed.from},400);
+  assert.equal((await request(post,observed)).outcome,'healthy');
+  const mismatch={...observed,rev:(await current()).rev,version:'unknown',event:'alert-1',result:'incident',note:'value mismatch'};
+  const review=await request(post,mismatch);
+  assert.equal(review.outcome,'review');
+  assert.equal(review.followup,null);
+  assert.equal((await request('api/factories')).teams[0].jobs.length,1);
+  const feedback=await request(post,{...event,rev:(await current()).rev,event:'feedback-1',result:'feedback',note:'check this change'});
+  assert.equal(feedback.outcome,'review');
+  assert.equal(feedback.followup,null);
+  const alert={...mismatch,rev:(await current()).rev,version:merged.merged,event:'alert-2'};
+  const incident=await request(post,alert);
+  assert.equal(incident.outcome,'incident');
+  // Each MCP invocation opens a new factory on the persisted database.
+  assert.deepEqual(mcp('factory_observe',alert).structuredContent,incident);
+  assert.deepEqual(await request(post,alert),incident);
+  await request(post,{...alert,note:'different'},409);
+  const parent=await current();
+  assert.equal(parent.state,'merged');
+  assert.equal(parent.observations.length,5);
+  assert.equal(parent.observations[0].followup,incident.followup);
+  assert.deepEqual(parent.timeline,merged.timeline);
+  const child=await request('api/factories/'+incident.followup);
+  assert.equal(child.state,'paused');
+  assert.equal(child.reported_from,j.id);
+  assert.equal(child.pr,null);
+  const jobs=(await request('api/factories')).teams[0].jobs;
+  assert.equal(jobs.length,2);
+  assert.deepEqual(jobs.find((x:any)=>x.id===j.id).observation,parent.observation);
+  assert.equal(calls.length,5);
+});

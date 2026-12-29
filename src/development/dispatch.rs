@@ -110,6 +110,9 @@ impl Entry {
         if let Some(owner) = self.waiting_for(queue, now) {
             v["waiting_for"] = json!({"id":owner.id,"pr":owner.pr});
         }
+        if self.state == "merged" && let Some(last) = observation::latest(db, &self.id)? {
+            v["observation"] = last;
+        }
         Ok(v)
     }
 

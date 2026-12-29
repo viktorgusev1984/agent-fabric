@@ -28,7 +28,13 @@ export type Frame = Batch & {
   seq:number;time:string;from:string|null;stage:string;state:string;iteration:number;
   kind:string;history_len:number;parts:number;pr:number|null;workers:Workers;
 };
-export type Summary = {waiting_for?:{id:string;pr:number|null};activity?:Record<string,Signal>;id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
+type Observation = {environment:string;outcome:'healthy'|'deployed'|'incident'|'review'};
+export function observed(o?:Observation){
+  if(!o)return 'Исход в среде неизвестен';
+  const names={healthy:'Работа подтверждена',deployed:'Выложено, наблюдений нет',incident:'Подтверждён инцидент',review:'Нужен разбор'};
+  return o.environment+' · '+names[o.outcome];
+}
+export type Summary = {observation?:Observation;waiting_for?:{id:string;pr:number|null};activity?:Record<string,Signal>;id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
 export type MergePolicy = {mode:'manual'|'local'} | {mode:'github';timeout_seconds:number;required:{name:string;app_id:number;paths:string[]}[]};
 export function deliveryTerms(policy?:MergePolicy){
   if(!policy||policy.mode==='manual')return 'L2 · После локальной проверки и ревью команда откроет PR. Открытие PR не меняет общую ветку: решение о слиянии принимает владелец в GitHub. Риск: без решения владельца изменения останутся в PR. Этим решением выкладка не разрешена.';
@@ -55,6 +61,8 @@ export function budgetBadges(b:Balance,now=Date.now()){
 }
 type MemoryNote={job:string;seq:number;time:string;role:string;source:'agent'|'merge';text:string;pr:number|null};
 export type Job = Summary & Balance & {
+  reported_from?:string;
+  observations?:(Observation & {event:string;version:string;receipt:string;result:string;recorded:string;from?:string;until?:string;note?:string;followup?:string})[];
   project_memory?:{saved:MemoryNote[];inherited:MemoryNote[]};
   lead_model?:string;
   target?:{repository:string;base:string;merge?:MergePolicy};
@@ -91,10 +99,10 @@ export const labels:Record<string,string> = {
   merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',
   check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'
 };
-export const label = (j:Pick<Summary,'state'|'stage'|'waiting_for'>)=>
+export const label = (j:Pick<Summary,'state'|'stage'|'waiting_for'|'observation'>)=>
   j.state==='running'&&j.stage==='check'&&j.waiting_for?
     (j.waiting_for.pr?'Ожидает слияния PR #'+j.waiting_for.pr:'В очереди за задачей #'+j.waiting_for.id.slice(0,6)):
-  j.state==='merged'?'Слито · Исход в среде неизвестен':labels[j.state]??labels[j.stage]??j.stage;
+  j.state==='merged'?'Слито · '+observed(j.observation):labels[j.state]??labels[j.stage]??j.stage;
 export function column(stage:string){
   return ['plan','develop','check','test','critic','publish'].indexOf(
     stage==='assess'?'plan':stage==='merge'?'publish':stage);
@@ -555,7 +563,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
     workers('check',[card(2,'system','Общие проверки')]),
     workers('test',[card(3,'tester','Тестировщик')]),
     workers('critic',reviewers),[card(5,'github',result)]];
-  if(merged)rows[5][0].status='Исход в среде неизвестен';
+  if(merged)rows[5][0].status=observed(j?.observation);
   const requester=j?.workers?.consultation?.[0]?.requester;
   if(requester&&j?.state==='running'){
     Object.assign(plan[0],{state:'active',status:'В работе'});
