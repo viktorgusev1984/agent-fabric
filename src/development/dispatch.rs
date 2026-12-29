@@ -24,6 +24,7 @@ pub(super) struct Entry {
     files: Vec<String>,
     stage_since: i64,
     manual_until: Option<i64>,
+    paused_since: Option<String>,
     pr: Option<u64>,
     budget: budget::Guard,
 }
@@ -61,6 +62,27 @@ impl Entry {
         } else {
             None
         };
+        let paused_since = if j.state == "paused" {
+            j.timeline.back().and_then(|frame| {
+                use chrono::{Datelike, Timelike};
+                let time = &frame.time;
+                // Match Studio's mandatory timezone and T separator. Chrono
+                // also accepts spaces and a leap second in any minute.
+                if !matches!(time.as_bytes().get(10), Some(b'T' | b't')) {
+                    return None;
+                }
+                let utc = DateTime::parse_from_rfc3339(time).ok()?.with_timezone(&Utc);
+                if utc.nanosecond() >= 1_000_000_000
+                    && (utc.hour() != 23 || utc.minute() != 59
+                        || utc.date_naive().succ_opt()?.day() != 1)
+                {
+                    return None;
+                }
+                Some(time.clone())
+            })
+        } else {
+            None
+        };
         Ok(Self {
             budget: budget::Guard::for_job(&j)?,
             id: j.id,
@@ -73,6 +95,7 @@ impl Entry {
             files: j.files,
             stage_since,
             manual_until,
+            paused_since,
             pr: j.pr,
             project: j.project,
             title: j
@@ -218,6 +241,11 @@ impl Entry {
         let mut v = json!({"id":self.id,"project":self.project,"measurements":measurements,
             "activity":activity::snapshot(&self.id),"state":self.state,"stage":self.stage,
             "rev":self.rev,"title":self.title});
+        // The pause start is kept only for a paused job with a parseable
+        // RFC3339 frame time; otherwise the field is absent from the API.
+        if let Some(since) = &self.paused_since {
+            v["paused_since"] = json!(since);
+        }
         if let Some((owner, reason, path)) = self.blocked(queue, now) {
             v["waiting_for"] = json!({"id":owner.id,"pr":owner.pr,"reason":reason,"path":path});
             // Only initial intake has an unambiguous start of waiting. Once
@@ -290,8 +318,40 @@ mod tests {
             files: vec![],
             stage_since: 0,
             manual_until: None,
+            paused_since: None,
             pr: None,
         }
+    }
+
+    #[test]
+    fn view_reports_pause_start_only_for_paused_with_valid_time() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE dev_usage(job TEXT);")?;
+        for (state, time, expect) in [
+            ("paused", Some("2026-12-30T10:00:00+03:00"), true),
+            ("paused", Some("2016-12-31t22:59:60-01:00"), true),
+            ("paused", Some("2026-01-01T12:34:60Z"), false),
+            ("paused", Some("2026-01-01T23:59:60Z"), false),
+            ("paused", Some("2026-02-30T00:00:00Z"), false),
+            ("paused", None, false),
+            ("running", Some("2026-12-30T10:00:00+03:00"), false),
+        ] {
+            let mut j: Job = serde_json::from_value(json!({
+                "id":"a","team":"t","state":state,"stage":"check","rev":2,
+                "resources":{"repository":"org/name","base":"main","paths":["src/"],"check":["/bin/true"]},
+                "tree":"","base":"","head":"","merged":"","feedback":"","tests":"","iteration":1,
+                "retries":0,"after":0,"messages":["request"],"requirements":[],"files":[],"history":[]
+            }))?;
+            if let Some(time) = time {
+                let mut frame = j.checkpoint().unwrap();
+                frame.time = time.into();
+                j.timeline.push_back(frame);
+            }
+            let view = Entry::new(&db, j)?.view(&db, &[], 1)?;
+            assert_eq!(view.get("paused_since").and_then(V::as_str), time.filter(|_| expect));
+            assert_eq!(view.get("paused_since").is_some(), expect);
+        }
+        Ok(())
     }
 
     #[test]
