@@ -13,7 +13,7 @@ import {
   elapsed,
   closed,
 } from '../dist/metrics.js';
-import { badge, renderTask, tasks, avgSamples, avgLabel, lacksBreakdown } from '../dist/analytics.js';
+import { badge, renderTask, tasks, avgSamples, avgLabel, lacksBreakdown, versionTable } from '../dist/analytics.js';
 
 const start = Date.UTC(2026, 0, 1);
 const iso = (ms: number) => new Date(start + ms).toISOString();
@@ -594,4 +594,70 @@ test('R47 one-sided gaps drop only the missing side and stay inside their interv
   ))[0];
   assert.deepEqual(one, { input: 400, inputN: 1, output: null, outputN: 0, total: 2 });
   assert.equal(avgLabel(one), 'Входные 400 · 1 из 2 · Выходные — · 0 из 2');
+});
+
+test('R48 version rows show return and first-try shares over the known sample', () => {
+  // Small counters keep the locale-formatted cells free of thousand separators.
+  const small = { ...sample, tokens: 120, input_tokens: 110, cached_tokens: 20, output_tokens: 10 };
+  const v = (id: string, version: string, returns: number, partial?: boolean) => ({
+    ...task,
+    id,
+    version,
+    returns,
+    partial: partial ?? false,
+    ops: [small],
+  });
+  const jobs = [
+    // v1 mixes known and incomplete history: two returns count once and the
+    // partial tasks stay in the total but out of both share denominators.
+    v('a', 'v1', 0, false),
+    v('b', 'v1', 2, false),
+    v('c', 'v1', 0, true),
+    v('d', 'v1', 1, true),
+    // v2 has no task with known history: both shares are dashes, sample 0 из 2.
+    v('e', 'v2', 0, true),
+    v('f', 'v2', 1, true),
+    // v3 is fully known with a real zero return share: 0%, not a dash.
+    v('g', 'v3', 0, false),
+  ];
+  const row = (...cells: string[]) =>
+    '<tr>' + cells.map((x) => '<td>' + x + '</td>').join('') + '</tr>';
+  const html = versionTable(jobs, 'version', false);
+  assert.ok(html.includes('<th>Сразу</th>'));
+  assert.ok(html.includes('<th>С возвратом</th>'));
+  assert.ok(html.includes('<th>Известно</th>'));
+  // The shares match the equal-period metrics over the same completed tasks.
+  const m = metrics(jobs.filter((j) => j.version === 'v1'));
+  assert.equal(m.first, 50);
+  assert.equal(m.returned, 50);
+  assert.equal(m.known, 2);
+  assert.equal(m.n, 4);
+  assert.ok(html.includes(row(
+    'v1', '4', '4', '50%', '50%', '2 из 4', '00:09', '00:09', '110', '10', 'Неполно', '480',
+  )));
+  // Incomplete history is not absence of returns: the fully incomplete row
+  // keeps the dashes and a zero known sample of the completed total.
+  assert.ok(html.includes(row(
+    'v2', '2', '2', '—', '—', '0 из 2', '00:09', '00:09', '—', '—', 'Неполно', '240',
+  )));
+  // A measured zero share renders 0%, not a dash.
+  assert.ok(html.includes(row(
+    'v3', '1', '1', '100%', '0%', '1 из 1', '00:09', '00:09', '110', '10', '120', '120',
+  )));
+  assert.ok(html.includes('<td>Итого</td><td>7</td><td>7</td>'));
+});
+
+test('R48 measurement-date version rows keep no completion metrics', () => {
+  const v = (id: string, version: string, partial?: boolean) => ({
+    ...task,
+    id,
+    version,
+    partial: partial ?? false,
+  });
+  const html = versionTable([v('a', 'v1'), v('b', 'v1', true)], 'version', true);
+  assert.ok(html.includes('<th>Вход</th>'));
+  assert.ok(html.includes('<th>Выход</th>'));
+  for (const absent of ['Сразу', 'С возвратом', 'Известно', 'Принято', 'Медиана', 'P90', 'Ток. / результат']) {
+    assert.ok(!html.includes(absent), absent + ' must be absent in measurement-date mode');
+  }
 });

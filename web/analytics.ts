@@ -244,45 +244,7 @@ function breakdown(jobs: Report[], area: Area) {
       ),
     );
   } else if (k === 'version' || k === 'type') {
-    const label = (r: Report) => (k === 'type' ? category(r) : (r.version ?? 'Без версии'));
-    const row = (name: string, rs: Report[]) => {
-      const m = metrics(rs);
-      return cols([
-        escapeHtml(name),
-        rs.length,
-        ...(!activity
-          ? [
-              m.ok,
-              percent(m.first),
-              time(m.median),
-              time(m.p90),
-              fmt(m.avgIn.value),
-              fmt(m.avgOut.value),
-              m.incomplete ? 'Неполно' : fmt(m.perOk),
-            ]
-          : [known(m.input), known(m.output)]),
-        known(m.total),
-        ...money(flat(rs)),
-      ]);
-    };
-    body = table(
-      [
-        k === 'type' ? 'Тип' : 'Конфигурация',
-        'Задачи',
-        ...(!activity
-          ? ['Принято', 'Сразу', 'Медиана', 'P90', 'Вход / зад.', 'Выход / зад.', 'Ток. / результат']
-          : ['Вход', 'Выход']),
-        'Токены',
-        ...moneyCol,
-      ],
-      [...new Set(jobs.map(label))].map((l) =>
-        row(
-          l,
-          jobs.filter((x) => label(x) === l),
-        ),
-      ),
-      row('Итого', jobs),
-    );
+    body = versionTable(jobs, k, activity);
   } else {
     const groups = groupSamples(ops, k);
     const row = (name: string, a: Sample[], total = false) => {
@@ -609,6 +571,57 @@ export function lacksBreakdown(jobs: Report[]) {
           o.output_tokens == null ||
           (o.tokens != null && o.input_tokens + o.output_tokens !== o.tokens)),
     ),
+  );
+}
+// R48: the version and type tabs show the return and first-try shares over one
+// known-history sample, reusing metrics.returned, metrics.first and
+// metrics.known like the equal-period comparison. Tasks with incomplete
+// history stay in the total but out of both denominators. Without known tasks
+// the shares render dashes and the sample is zero of the total; a real zero
+// share renders 0%. Measurement-date mode keeps no completion metrics.
+export function versionTable(jobs: Report[], kind: 'version' | 'type', byActivity = activity) {
+  const label = (r: Report) => (kind === 'type' ? category(r) : (r.version ?? 'Без версии'));
+  const moneyCol = cash ? ['По формуле'] : [];
+  const money = (a: Sample[]) => (cash ? [price(a)] : []);
+  const row = (name: string, rs: Report[]) => {
+    const m = metrics(rs);
+    return cols([
+      escapeHtml(name),
+      rs.length,
+      ...(!byActivity
+        ? [
+            m.ok,
+            percent(m.first),
+            percent(m.returned),
+            m.known + ' из ' + m.n,
+            time(m.median),
+            time(m.p90),
+            fmt(m.avgIn.value),
+            fmt(m.avgOut.value),
+            m.incomplete ? 'Неполно' : fmt(m.perOk),
+          ]
+        : [known(m.input), known(m.output)]),
+      known(m.total),
+      ...money(flat(rs)),
+    ]);
+  };
+  return table(
+    [
+      kind === 'type' ? 'Тип' : 'Конфигурация',
+      'Задачи',
+      ...(!byActivity
+        ? ['Принято', 'Сразу', 'С возвратом', 'Известно', 'Медиана', 'P90', 'Вход / зад.', 'Выход / зад.', 'Ток. / результат']
+        : ['Вход', 'Выход']),
+      'Токены',
+      ...moneyCol,
+    ],
+    [...new Set(jobs.map(label))].map((l) =>
+      row(
+        l,
+        jobs.filter((x) => label(x) === l),
+      ),
+    ),
+    row('Итого', jobs),
   );
 }
 function graph() {
