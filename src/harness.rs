@@ -89,6 +89,28 @@ fn registry() -> Result<Registry> {
     }
     Ok(r)
 }
+pub(crate) fn program(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn available(id: &str) -> bool {
+    registry().is_ok_and(|r| r.clients.get(id)
+        .is_some_and(|c| program(&c.bin)))
+}
+
 pub fn clients() -> Result<V> {
     let r = registry()?;
     let mut items = r

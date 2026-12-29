@@ -1067,6 +1067,28 @@ function conversation(t:Team,j?:Job,historical=false){
     el('projectField').hidden=picker.disabled;
     const target=projects?.find(p=>p.id===picker.value);
     const destination=target??defaultTarget;
+    const diagnosis=el('diagnosis'),doctor=btn('doctor');
+    el('preflight').hidden=!start;
+    const key=JSON.stringify([t.id,target?.id,start]);
+    if(diagnosis.dataset.key!==key){
+      diagnosis.dataset.key=key;
+      diagnosis.replaceChildren();
+      doctor.disabled=picker.required&&!target;
+    }
+    doctor.onclick=async()=>{
+      doctor.disabled=true;
+      diagnosis.textContent='Проверяю локальную конфигурацию…';
+      try{
+        const data=await request<{local_ok:boolean;checks:{name:string;ok:boolean;action:string;role?:string;observed_at?:string}[];unknown:string[]}>(
+          'factories/doctor',{team:t.id,project:target?.id});
+        if(diagnosis.dataset.key!==key)return;
+        diagnosis.replaceChildren(node('strong',data.local_ok?'Локальная конфигурация проверена':'Нужна настройка'),
+          ...data.checks.map(c=>node('div',[c.role,c.name,c.observed_at&&new Date(c.observed_at).toLocaleString(),c.ok?'готово':c.action].filter(Boolean).join(' · '))),
+          node('div','Не проверялись · '+data.unknown.join(', '),'muted'));
+      }catch{
+        if(diagnosis.dataset.key===key)diagnosis.textContent='Не удалось проверить настройки команды';
+      }finally{if(diagnosis.dataset.key===key)doctor.disabled=false}
+    };
     const active=start&&select('category').value==='fix';
     const checks=destination?.fix_checks??{};
     const previousCheck=fix.value;

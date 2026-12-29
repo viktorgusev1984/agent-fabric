@@ -234,7 +234,7 @@ fn listing(db: &Connection) -> Result<V> {
     }
     Ok(plans.into())
 }
-fn check_model(db: &Connection, d: &V) -> Result<()> {
+pub(crate) fn check_model(db: &Connection, d: &V) -> Result<()> {
     tools::check(&d["tools"])?;
     if native::enabled(d) {
         native::check(db, d)?;
