@@ -114,6 +114,7 @@ struct LiveUsage {
 }
 
 struct Call {
+    database: Option<PathBuf>,
     job: String,
     role: String,
     id: String,
@@ -160,7 +161,13 @@ pub(crate) fn turns_after(cursor: &str) -> Option<Vec<(String, Arc<str>)>> {
 
 #[cfg(test)]
 pub(crate) fn track<T>(job: &str, role: &str, run: impl FnOnce() -> T) -> T {
-    let _guard = begin(job, role, Stage::Develop, false);
+    let _guard = begin(job, role, Stage::Develop, false, None);
+    run()
+}
+
+#[cfg(test)]
+pub(crate) fn track_lead<T>(path: PathBuf, job: &str, run: impl FnOnce() -> T) -> T {
+    let _guard = begin(job, "lead", Stage::Develop, false, Some(path));
     run()
 }
 
@@ -174,11 +181,12 @@ impl Drop for Guard {
     }
 }
 
-pub(super) fn begin(job: &str, role: &str, stage: Stage, rework: bool) -> Guard {
+pub(super) fn begin(job: &str, role: &str, stage: Stage, rework: bool, database: Option<PathBuf>) -> Guard {
     let thread = current().id();
     CALLS.lock().unwrap().insert(
         thread,
         Call {
+            database,
             job: job.into(),
             role: role.into(),
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -188,6 +196,36 @@ pub(super) fn begin(job: &str, role: &str, stage: Stage, rework: bool) -> Guard 
         },
     );
     Guard(thread)
+}
+
+// A stop can be committed by another Studio/MCP process. Read only the
+// indexed state, outside the activity lock and without holding a transaction.
+pub(crate) fn stop_check() -> Result<impl FnMut() -> Result<()>> {
+    let source = CALLS.lock().unwrap().get(&current().id())
+        .and_then(|c| Some((c.database.clone()?, c.job.clone())));
+    let reader = source.map(|(path, job)| -> Result<_> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::from_millis(100))?;
+        Ok((db, job))
+    }).transpose()?;
+    let mut next = std::time::Instant::now();
+    Ok(move || {
+        let Some((db, job)) = &reader else { return Ok(()) };
+        let now = std::time::Instant::now();
+        if now >= next {
+            next = now + std::time::Duration::from_millis(300);
+            let stopped = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM dev_jobs WHERE id=? AND state='stopped')",
+                [job], |row| row.get::<_, bool>(0));
+            match stopped {
+                Ok(true) => bail!("Остановлено владельцем"),
+                Ok(false) => (),
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn report(phase: Phase) {
