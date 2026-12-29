@@ -37,6 +37,11 @@ impl Job {
         self.setbacks_total += 1;
     }
     pub(super) fn rework(&mut self, role: &str, reason: &str) {
+        self.return_with_evidence(role, reason, &[]);
+    }
+
+    fn return_with_evidence(&mut self, role: &str, reason: &str, failed: &[usize]) {
+        let stage = self.stage;
         self.adaptation.awaiting_lead = matches!(self.stage, Check | Test | Critic);
         self.profile.through = Some(self.profile.through.unwrap_or(self.stage).max(self.stage));
         self.workers.clear();
@@ -61,7 +66,18 @@ impl Job {
             self.history.last_mut().unwrap()["kind"] = json!("rework");
         }
         if let Some(key) = rejection {
-            self.history.last_mut().unwrap()["rejection"] = json!(key);
+            let event = self.history.last_mut().unwrap();
+            event["rejection"] = json!(key);
+            // Snapshot the rejected revision before a replan replaces the criteria.
+            // Neither later approvals nor the current job tree describe this event.
+            let criteria: Vec<_> = failed.iter().filter_map(|&index| {
+                self.requirements.get(index).map(|text| json!({"number":index+1,"text":text}))
+            }).collect();
+            event["finding"] = json!({
+                "stage":stage,"base":self.base,"tree":self.tree,
+                "evaluator":self.evaluator,"criteria":criteria,
+                "files":self.files
+            });
         }
         if repeated {
             self.state = "paused".into();
@@ -1264,6 +1280,7 @@ pub(super) fn step(
             let sources = std::sync::OnceLock::new();
             let desk = Desk::new(t, j, meter);
             let mut rejections = Vec::new();
+            let mut failed = std::collections::BTreeSet::new();
             let mut hints = vec![];
             let mut errors = Vec::new();
             std::thread::scope(|scope| -> Result<()> {
@@ -1352,6 +1369,8 @@ pub(super) fn step(
                             });
                             Ok(true)
                         } else {
+                            failed.extend(list(&v["verdicts"])?.iter().enumerate()
+                                .filter_map(|(i, verdict)| (verdict == false).then_some(i)));
                             hints.push(v["affected_parts"].clone());
                             rejections.push((idx, role.clone(), rejected_reason(&v)?));
                             Ok(false)
@@ -1374,7 +1393,7 @@ pub(super) fn step(
             if !rejections.is_empty() {
                 let (author, reason) = collective_rejection(rejections);
                 let retained = j.adaptation.retained(&hints);
-                j.rework(&author, &reason);
+                j.return_with_evidence(&author, &reason, &failed.into_iter().collect::<Vec<_>>());
                 if let Some(ids) = retained {
                     j.adaptation.current = ids.len();
                     j.adaptation.completed = ids;
@@ -1566,6 +1585,23 @@ mod tests {
             assert!(!message.contains("Исходное замечание проверки —"));
         }
     }
+    #[test]
+    fn findings_keep_original_criteria_and_candidate_after_replanning() -> Result<()> {
+        let mut job = sample_job();
+        job.tree = "original".into();
+        job.stage = Critic;
+        job.requirements = vec!["ok".into(), "limit ordinary jobs".into()];
+        job.return_with_evidence("critic", "limit missing", &[1]);
+        job.tree = "replacement".into();
+        job.requirements.clear();
+        let restored: Job = serde_json::from_value(json!(job))?;
+        let finding = &restored.history.last().unwrap()["finding"];
+        assert_eq!(finding["stage"], "critic");
+        assert_eq!(finding["tree"], "original");
+        assert_eq!(finding["criteria"], json!([{"number":2,"text":"limit ordinary jobs"}]));
+        Ok(())
+    }
+
     #[test]
     fn repeat_rejection_survives_replanning_and_restart() -> Result<()> {
         let mut job = sample_job();

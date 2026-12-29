@@ -1,6 +1,6 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask,sessionEstimate,turnDetail} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {ruleDetails,roleCounts,sessionCounts,TurnFeed,type TurnEvent,cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
+import {findingDetails,tune,ruleDetails,roleCounts,sessionCounts,TurnFeed,type TurnEvent,cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
 import {observed,pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
@@ -1000,7 +1000,19 @@ observationForm.onsubmit=async e=>{
   }catch(error){if(target===el('delivery').dataset.job)status.textContent=String(error)}
   finally{busy=false;await refresh()}
 };
+function tuneView(j?:Job){
+  const box=el('tune') as HTMLDetailsElement;
+  box.hidden=!j;
+  if(!j)return;
+  if(box.dataset.job!==j.id)box.open=false;
+  box.dataset.job=j.id;
+  const reports=tune(j);
+  el('tuneNotes').replaceChildren(...reports.map(text=>node('p',text)));
+  box.hidden=!reports.length||(!j.observations?.length&&!j.history.some(e=>e.kind==='rework'));
+}
+
 function conversation(t:Team,j?:Job,historical=false){
+  tuneView(historical?undefined:j);
   deliveryView(historical?undefined:j);
   const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
   el('candidate').hidden=historical||!j?.patch;
@@ -1019,6 +1031,12 @@ function conversation(t:Team,j?:Job,historical=false){
   feed.replaceChildren(...entries.map(e=>{
     const article=node('article','',e.role==='owner'?'owner':e.role==='system'||e.kind==='diagnostic'?'system':'');
     article.append(node('small',e.kind==='recommendation'?'Рекомендация · '+new Date(e.time).toLocaleTimeString('ru'):(names[e.role]??e.role.replace(/^developer#(\d+)$/,'Разработчик $1').replace(/^tester#(\d+)$/,'Тестировщик $1'))+' · '+new Date(e.time).toLocaleTimeString('ru')),node('p',e.text));
+    const trace=findingDetails(e);
+    if(trace.length){
+      const details=document.createElement('details');
+      details.append(node('summary','Что проверяли'),...trace.map(text=>node('p',text)));
+      article.append(details);
+    }
     return article;
   }));
   if(end)feed.scrollTop=feed.scrollHeight;
