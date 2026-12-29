@@ -139,11 +139,47 @@ fn tool_error(content: &V) -> &'static str {
 
 pub(super) struct Parser {
     session: Session,
+    usage: Option<TurnUsage>,
     ids: HashMap<String, (usize, Option<String>)>,
     root: PathBuf,
     next_turn: bool,
     answered: bool,
     live: Phase,
+}
+
+// Nessy can split one turn into thinking, text and tool messages. Only
+// one of them carries non-placeholder counters. Never count tool blocks.
+#[derive(Default)]
+struct TurnUsage {
+    turns: u64,
+    input: u64,
+    output: u64,
+    cached: Option<u64>,
+    total: u64,
+}
+
+impl TurnUsage {
+    fn add(mut self, turn: u64, usage: &V) -> Option<Self> {
+        let input = usage["input_tokens"].as_u64()?;
+        let output = usage["output_tokens"].as_u64()?;
+        if input == 0 || self.turns + 1 != turn {
+            return None;
+        }
+        let cached = usage["cache_read_input_tokens"]
+            .as_u64()
+            .filter(|&n| n <= input);
+        self.cached = if self.turns == 0 {
+            cached
+        } else {
+            self.cached.zip(cached).and_then(|(a, b)| a.checked_add(b))
+        };
+        self.input = self.input.checked_add(input)?;
+        self.output = self.output.checked_add(output)?;
+        let total = usage["total_tokens"].as_u64().unwrap_or(input.checked_add(output)?);
+        self.total = self.total.checked_add(total)?;
+        self.turns = turn;
+        Some(self)
+    }
 }
 
 // Only an observed session limit can grant a worker a limit consultation.
@@ -169,6 +205,7 @@ impl Parser {
     pub fn new(setup: &Setup, dir: &Path) -> Self {
         Self {
             root: dir.canonicalize().unwrap_or_else(|_| dir.to_owned()),
+            usage: Some(TurnUsage::default()),
             session: Session {
                 turns: 1,
                 tools: vec![],
@@ -180,6 +217,17 @@ impl Parser {
             next_turn: false,
             answered: false,
             live: Phase::Waiting,
+        }
+    }
+    pub(super) fn report_limit_usage(&self) {
+        let Some(u) = &self.usage else { return };
+        // A completed batch advances the counter before the next request.
+        let turns = self.session.turns - u64::from(self.next_turn);
+        if turns > 0 && u.turns == turns && self.session.retries == 0 {
+            report_usage(&json!({"type":"result","usage":{
+                "input_tokens":u.input, "output_tokens":u.output,
+                "cache_read_input_tokens":u.cached, "total_tokens":u.total
+            }}), 1);
         }
     }
     pub fn init(&self, e: &V) -> Result<()> {
@@ -248,6 +296,12 @@ impl Parser {
                         "{INVALID}"
                     );
                     self.next_turn = false;
+                }
+                let usage = &msg["usage"];
+                if ["input_tokens", "output_tokens", "total_tokens"]
+                    .iter().any(|k| usage[*k].as_u64().is_some_and(|n| n > 0))
+                {
+                    self.usage = self.usage.take().and_then(|u| u.add(self.session.turns, usage));
                 }
                 for b in list(&msg["content"])? {
                     match b["type"].as_str() {

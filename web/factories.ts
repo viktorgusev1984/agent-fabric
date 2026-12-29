@@ -585,7 +585,11 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   if(!j)return;
   const operations=node('div','');operations.id='operations';
   const requests=calls.filter(({op})=>op.name==='model');
-  if(requests.length)operations.append(node('p','Сеансов — '+requests.length+', успешных — '+requests.filter(({op})=>op.ok).length));
+  if(requests.length){
+    const measured=requests.filter(({op})=>op.input_tokens!=null&&op.output_tokens!=null).length;
+    operations.append(node('p','Сеансов — '+requests.length+', успешных — '+requests.filter(({op})=>op.ok).length+
+      (measured<requests.length?' · Вход и выход известны для '+measured+' из '+requests.length:'')));
+  }
   for(const {op,time,iteration} of calls.reverse()){
     const entry=node('details','');
     const name=op.session?'Сеанс Nessy':op.name==='model'?'Запрос модели':op.name==='diff'?'Проверка патча':op.name==='github'?'GitHub API':'Проверка проекта';
@@ -593,7 +597,8 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
     const incident=op.session?.incidents?.filter(e=>e.kind==='tool_error').at(-1);
     const issue=op.ok?(incident?' · '+incidentText(incident):''):' · Ошибка · '+result;
     const ms=(op.elapsed_us/1000).toLocaleString('ru',{maximumFractionDigits:2});
-    entry.append(node('summary',new Date(time).toLocaleTimeString('ru')+' · '+name+' · '+ms+' мс'+issue),
+    const gap=op.name==='model'&&(op.input_tokens==null||op.output_tokens==null)?' · Нет данных о токенах для расчёта':'';
+    entry.append(node('summary',new Date(time).toLocaleTimeString('ru')+' · '+name+' · '+ms+' мс'+issue+gap),
       node('p','Итерация '+iteration+' · '+result));
     if(op.name==='model'){
       for(const e of op.session?.incidents??[])entry.append(node('p',new Date(e.time).toLocaleTimeString('ru')+' · '+incidentText(e)));
