@@ -3407,3 +3407,54 @@ test('project memory separates voluntary agent notes from merge evidence and pas
   assert.match(prompt[0].content,/save_project_memory/);
   assert.deepEqual(JSON.parse(prompt[1].content).project_memory,[{source:'merge',text:lesson},{source:'agent',text:note}]);
 });
+
+test('intake reserves slots and conflicting writers wait while independent work starts',async t=>{
+  const {answers,request,until}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  const started=new Set<string>(),writers=new Set<string>();
+  const reply=async(data:any)=>{
+    const task=data.task.owner_messages[0];
+    if(data.specialist==='lead'){
+      started.add(task);
+      if(task==='hold'||task==='later'){
+        await gate;
+        return JSON.stringify({question:'Clarify'});
+      }
+      return JSON.stringify({criteria:['modify'],files:[task==='other'?'extra.ts':'index.ts']});
+    }
+    writers.add(task);
+    await gate;
+    return JSON.stringify({ready:true});
+  };
+  answers.push(...Array(12).fill(reply));
+  const start=(message:string)=>request('api/factories/start',{team:team.id,message});
+  const first=await start('first');
+  try{
+    for(let i=0;i<200&&!writers.has('first');i++)await delay(50);
+    assert.ok(writers.has('first'));
+    const second=await start('second');
+    await start('other');
+    const hold=await start('hold');
+    const later=await start('later');
+    for(let i=0;i<200&&(!writers.has('other')||!started.has('hold'));i++)await delay(50);
+    assert.deepEqual(writers,new Set(['first','other']));
+    assert.ok(started.has('hold')&&!started.has('later'));
+    const jobs=(await request('api/factories')).teams[0].jobs;
+    const wait=(id:string)=>jobs.find((j:any)=>j.id===id).waiting_for;
+    assert.equal(wait(later.id).reason,'capacity');
+    assert.equal(wait(second.id).id,first.id);
+    assert.equal(wait(second.id).path,'index.ts');
+    assert.equal(wait(second.id).reason,'resource');
+    // Free a slot with an owner action while the other calls are in flight.
+    const queued=await request('api/factories/'+second.id);
+    await request('api/factories/stop',{job:second.id,rev:queued.rev});
+    for(let i=0;i<200&&!started.has('later');i++)await delay(50);
+    assert.ok(started.has('later'));
+    release();
+    await until(hold.id,j=>j.state==='paused');
+    await until(later.id,j=>j.state==='paused');
+  }finally{release()}
+});
