@@ -101,7 +101,7 @@ pub(crate) fn run(config: &V, dir: &Path, prompt: &V, setup: &Setup) -> Result<S
     ]);
     cmd.args(setup.excluded());
     let format = if setup.writes() {
-        r#"Apply changes with your editing tools. To test a draft when allowed, return only {"run_tests":true}, even after edits. Otherwise after changing files, finish with a short summary in Russian. If you did not change any files, your entire final message must be one JSON object: {"ready":true} if every criterion is met, or the file request or ask_lead question allowed by the instruction. No prose or Markdown in that case."#
+        r#"Apply changes with your editing tools. To request a draft check when allowed, end your session with this exact final text on its own line, without a summary or tool call: {"draft":"check"}. Otherwise after changing files, finish with a short summary in Russian. If you did not change any files, your entire final message must be one JSON object: {"ready":true} if every criterion is met, or the file request or ask_lead question allowed by the instruction. No prose or Markdown in that case."#
     } else {
         "The instruction field defines a machine-readable response contract. After using tools, your ENTIRE final message must be one valid JSON object matching that contract. Start with { and end with }. No Markdown fences, no commentary outside JSON. Use JSON booleans and double-quoted keys. Put any Russian explanation only in a requested JSON string. Escape quotes and line breaks."
     };
