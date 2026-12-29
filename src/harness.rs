@@ -489,6 +489,8 @@ fn execute(
     limit: Duration,
     mut mode: Output<'_>,
 ) -> Result<String> {
+    let mut check_stop = development::activity::stop_check()?;
+    check_stop()?;
     input.rewind()?;
     let (mut output, writer) = if !matches!(mode, Output::Deadline) {
         // Independent cursors let the reader follow an anonymous file
@@ -532,7 +534,8 @@ fn execute(
                     "Ответ клиента превысил 2 МиБ"
                 );
             }
-            mode.poll(&mut output, elapsed, limit, status.is_some())
+            mode.poll(&mut output, elapsed, limit, status.is_some())?;
+            check_stop()
         })();
         if let Some(status) = status {
             // A local guard is not a transport failure eligible for a blind retry.
@@ -608,6 +611,41 @@ pub fn project(id: &str) -> Result<(String, bool, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn owner_stop_interrupts_only_the_active_job_and_prevents_relaunch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fabric.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch("CREATE TABLE dev_jobs(id TEXT PRIMARY KEY, state TEXT);
+            INSERT INTO dev_jobs VALUES ('a','running'), ('b','running');")?;
+        let run = |job: &str, script: &str| {
+            development::activity::track_lead(path.clone(), job, || {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.current_dir(dir.path()).args(["-c", script]);
+                execute(cmd, tempfile::tempfile()?, std::time::Instant::now(),
+                    Duration::from_secs(8), Output::Deadline)
+            })
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let client = scope.spawn(|| run("a", "touch started; sleep 20"));
+            let start = std::time::Instant::now();
+            while !dir.path().join("started").exists() {
+                ensure!(start.elapsed() < Duration::from_secs(3), "client did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            db.execute("UPDATE dev_jobs SET state='stopped' WHERE id='a'", [])?;
+            let error = client.join().unwrap().unwrap_err();
+            assert!(error.to_string().contains("Остановлено владельцем"));
+            assert!(start.elapsed() < Duration::from_secs(5));
+            Ok(())
+        })?;
+        assert!(run("a", "touch relaunched").is_err());
+        assert!(!dir.path().join("relaunched").exists());
+        assert_eq!(run("b", "printf ok")?, "ok");
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn client_exit_reports_only_category_and_status() -> Result<()> {

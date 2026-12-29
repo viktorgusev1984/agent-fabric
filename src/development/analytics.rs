@@ -117,7 +117,9 @@ impl<'a> Meter<'a> {
         // Keep the live counters visible until the final sample is committed.
         let draft = name == "check" && self.stage == Stage::Develop;
         let _activity = ((name == "model" || draft) && admission.is_ok())
-            .then(|| activity::begin(self.job, role, self.stage, self.rework));
+            .then(|| activity::begin(
+                self.job, role, self.stage, self.rework, Some(self.factory.root.join("fabric.db")),
+            ));
         if draft && _activity.is_some() {
             activity::report(activity::Phase::Testing);
         }
