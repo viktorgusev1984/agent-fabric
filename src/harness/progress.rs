@@ -728,6 +728,37 @@ mod session_tests {
     }
 
     #[test]
+    fn search_incidents_keep_safe_reasons_without_queries_or_client_text() -> Result<()> {
+        let setup = developer::Setup::standard("tester");
+        activity::track("test-search", "tester", || -> Result<()> {
+            let mut s = Stream::developer("m", &setup, Path::new("/work"));
+            let now = Duration::ZERO;
+            s.event(json!({"type":"system","subtype":"init","model":"m","tools":setup.tools}),now)?;
+            for (i, (content, reason)) in [
+                (json!([{"type":"text","text":"regex parse error: hidden"}]), "Некорректное регулярное выражение"),
+                (json!({"error":{"code":"ENOENT","message":"hidden"}}), "Путь поиска не найден"),
+                (json!("No matches found for hidden"), "Совпадений не найдено"),
+                (json!({"details":{"message":"hidden timeout"}}), "Истекло время выполнения инструмента"),
+                (V::Null, "Инструмент не передал описание ошибки"),
+            ].into_iter().enumerate() {
+                let id = i.to_string();
+                let path = if i == 0 { "/work/web" } else { "../hidden" };
+                s.event(json!({"type":"assistant","message":{"model":"m","content":[
+                    {"type":"tool_use","id":id,"name":"grep_search","input":{"path":path,"pattern":"hidden"}}
+                ]}}),now)?;
+                s.event(json!({"type":"user","message":{"content":[
+                    {"type":"tool_result","tool_use_id":id,"is_error":true,"content":content}
+                ]}}),now)?;
+                let session = json!(activity::session());
+                assert_eq!(session["incidents"][i]["reason"], reason);
+                assert_eq!(session["incidents"][i]["file"], if i == 0 {json!("web")} else {V::Null});
+                assert!(!session.to_string().contains("hidden"));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn native_rounds_do_not_count_deltas_or_duplicate_usage() -> Result<()> {
         let setup = developer::Setup::standard("developer");
         let init = json!({"type":"system","subtype":"init","model":"m","tools":setup.tools});

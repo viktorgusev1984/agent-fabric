@@ -423,7 +423,7 @@ fn assess_baseline(t: &Team, j: &mut Job, db:&Connection, meter: analytics::Mete
         "context":{"check_exit":if ok { 0 } else { 1 },"check_output":output}
     });
     let desk = Desk::new(t,j,meter);
-    let review = desk.run(BASELINE_ROLE, t.setup("tester"), data, None, |event| event.record(j, db), |data, setup| {
+    let review = desk.run(BASELINE_ROLE, t.setup("tester"), data, None, None, |event| event.record(j, db), |data, setup| {
         let rule = r#"Assess the actual baseline project check against the original defect described in owner_messages. Return {"reproduced":false,"related":null,"evidence":""}. Set related to true only for a failure directly demonstrating the reported defect, false for an unrelated failure, null for insufficient information. Successful checks, infrastructure failures and generic failure markers never prove reproduction. Set reproduced to true only for a failed check with a directly related, specific diagnostic. In that case evidence must be exactly one complete line copied verbatim from check_output, without its line ending, at most 500 ASCII characters. Two formats are supported. First, "FAIL add(2,3): expected 5, got -1". The subject must be an explicit test_name or a function call name() or name(1,-2), using ASCII identifiers beginning with a letter. Arguments and both values must be canonical decimal signed 64-bit integers without leading zeros or plus signs. Expected and observed values must differ. Second, for Rust libtest copy the exact "assertion failed: expression" line immediately after a named test panic at a Rust source location. The same test must appear in the failures list with a FAILED test result. Never construct or normalize evidence. Bare comparisons, standalone assertions, exceptions, counts, summaries, exit codes, environment errors, truncated lines and all other formats are insufficient. Do not propose or execute commands."#;
         if meter.native(&t.model) {
             developer::inspect(&t.model, setup, data, rule, None)
@@ -587,6 +587,8 @@ fn develop(
     meter: analytics::Meter,
 ) -> Result<()> {
     let shared_context = developer_context(j);
+    let native = meter.native(&t.model);
+    let strong_native = meter.native(j.lead_model(t));
     let a = &mut j.adaptation;
     if a.completed.is_empty() && a.current > 0 {
         // Sequential jobs saved by an earlier release completed a prefix.
@@ -607,7 +609,10 @@ fn develop(
         let role = a.role(i);
         let mut context = shared_context.clone();
         let sources = w.recovery_snapshot(files)?;
-        let oversized = serde_json::to_vec(&sources)?.len() > workspace::FILE_CONTEXT_BYTES;
+        // Native sessions receive paths, not the combined bodies. Each file
+        // still has its own size cap and passes the same outbound checks.
+        let uses_tools = if a.strong_parts.contains(&(i + 1)) { strong_native } else { native };
+        let oversized = !uses_tools && serde_json::to_vec(&sources)?.len() > workspace::FILE_CONTEXT_BYTES;
         if oversized && files.len() > 1 && j.improvement.is_none() {
             // Let the lead narrow the context without creating file-based jobs.
             if split {
@@ -642,7 +647,7 @@ fn develop(
                 .flat_map(|n| n.writes.iter().cloned())
                 .collect::<Vec<_>>();
             if !inputs.is_empty() {
-                context["read_only_dependencies"] = json!(w.read(&inputs)?);
+                context["read_only_dependencies"] = json!(if uses_tools { w.recovery_snapshot(&inputs)? } else { w.read(&inputs)? });
             }
         }
         let instruction = if split {
@@ -693,7 +698,7 @@ fn develop(
                 let desk = &desk;
                 scope.spawn(move || {
                     let mut draft = Vec::new();
-                    let reply = desk.run(&key, t.setup("developer"), payload, Some(project), |event| sender.send(Reply::Progress(event)).map_err(|_|anyhow!("Этап завершён")), |payload, setup| {
+                    let reply = desk.run(&key, t.setup("developer"), payload, Some(project), meter.native(&model).then_some(w), |event| sender.send(Reply::Progress(event)).map_err(|_|anyhow!("Этап завершён")), |payload, setup| {
                         if meter.native(&model) {
                             developer::write(&model, setup, payload, scope_rule, project, &mut draft)
                         } else {
@@ -747,7 +752,7 @@ fn develop(
                         let mut combined = j.files.clone();
                         combined.extend(available.iter().filter(|p| !j.files.contains(p)).cloned());
                         if available.len() != paths.len() {
-                            if combined.len() <= 24 && w.read(&combined).is_ok() {
+                            if combined.len() <= 24 && (meter.native(j.developer_model(t, i)) || w.read(&combined).is_ok()) {
                                 j.files = combined;
                             }
                             j.adaptation.context_limited = true;
@@ -1042,8 +1047,8 @@ pub(super) fn step(
             let (response, op) = meter.model("lead", || {
                 ask_role(
                     "lead",
-                    r#"Use lead_guidance if provided to correct the plan without changing the owner goal. Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. If task.fix_check is present, copy its criteria verbatim in order and omit reproduce. If these criteria do not cover the owner request, ask a question instead. Otherwise decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Default to a single developer for a complete change including its callers and tests. Neither file count nor past stalls are reasons to split. Each extra assignment starts another CLI. Each developer may edit only their assignment. Native developers can inspect other permitted sources with tools. Only for independent outcomes that can each be verified separately, explicitly group the files by outcome in "parts":[["a"],["b"]] with 2 to 4 non-empty groups covering the selection exactly. Keep each change together with its tests and documentation, including during rework. Never partition by path, size or position. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. Omit parts for a single developer. Only for a distinct additional risk, invite up to two independent read-only reviewers via "specialists":[{"title":"short Russian specialty","instructions":"specific review focus","setup":{...}}]. Choose their skills, tools and limits from catalog. Omit if the team covers the risk. If essential information is absent return {"question":"..."}."#,
-                    json!({"catalog":specialists::catalog(),"team":t.setups,"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":allowed,"previous_error":j.feedback}),
+                    r#"Use lead_guidance if provided to correct the plan without changing the owner goal. Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 24 files for native_developer, otherwise up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. If task.fix_check is present, copy its criteria verbatim in order and omit reproduce. If these criteria do not cover the owner request, ask a question instead. Otherwise decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Default to a single developer for a complete change including its callers and tests. Neither file count nor past stalls are reasons to split. Each extra assignment starts another CLI. Each developer may edit only their assignment. Native developers can inspect other permitted sources with tools. Only for independent outcomes that can each be verified separately, explicitly group the files by outcome in "parts":[["a"],["b"]] with 2 to 4 non-empty groups covering the selection exactly. Keep each change together with its tests and documentation, including during rework. Never partition by path, size or position. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. Omit parts for a single developer. Only for a distinct additional risk, invite up to two independent read-only reviewers via "specialists":[{"title":"short Russian specialty","instructions":"specific review focus","setup":{...}}]. Choose their skills, tools and limits from catalog. Omit if the team covers the risk. If essential information is absent return {"question":"..."}."#,
+                    json!({"catalog":specialists::catalog(),"team":t.setups,"native_developer":meter.native(&t.model),"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":allowed,"previous_error":j.feedback}),
                     project.directory.as_ref(),
                 )
             }, Ok);
@@ -1304,7 +1309,7 @@ pub(super) fn step(
                     let desk = &desk;
                     let snapshot = sources.get().and_then(|files| files.as_ref().ok());
                     scope.spawn(move || {
-                        let reply = desk.run(key, setup, data, snapshot, |event| sender.send(Reply::Progress(event)).map_err(|_|anyhow!("Этап завершён")), |data, setup| {
+                        let reply = desk.run(key, setup, data, snapshot, None, |event| sender.send(Reply::Progress(event)).map_err(|_|anyhow!("Этап завершён")), |data, setup| {
                             if meter.native(&model) {
                                 developer::inspect(&model, setup, data, &instruction, project.as_ref())
                             } else {

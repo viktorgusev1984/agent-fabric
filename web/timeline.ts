@@ -12,7 +12,7 @@ type LiveUsage = {
   id:string; stage:string; rework:boolean; time:string; turns:number;
   input_tokens:number; cached_tokens:number|null; output_tokens:number; tokens:number;
 };
-type Signal={phase:'waiting'|'answering'|'generating'|'retrying'|'tool';session?:Session;usage?:LiveUsage;last_file?:string;retry_limit?:number;updated?:string};
+type Signal={phase:'waiting'|'answering'|'generating'|'retrying'|'testing'|'tool';session?:Session;usage?:LiveUsage;last_file?:string;retry_limit?:number;updated?:string};
 export type Operation = {
   id?:string|null;seq?:number|null;
   partial_tokens?:boolean;
@@ -180,7 +180,7 @@ export function jobJournal(j:Job,activity?:Summary['activity']){
   for(const op of operations){
     if(op.name==='model')append(op.role,op.stage,op.iteration??0,op.session,
       op.ok?undefined:operationError(j,op),op.time);
-    else if(!op.ok)entries.push({role:op.role,iteration:op.iteration??0,time:op.time,kind:'diagnostic',
+    else if(!op.ok&&!(op.name==='check'&&op.stage==='develop'))entries.push({role:op.role,iteration:op.iteration??0,time:op.time,kind:'diagnostic',
       text:(labels[op.stage]??op.stage)+' · '+operationError(j,op)});
   }
   for(const [role,signal] of Object.entries(activity??{})){
@@ -207,7 +207,7 @@ export function liveAction(c:Card,j:Job,signal?:Signal){
       const actions:Record<string,string[]>={read_file:['Читает файл','Прочитал файл'],edit:['Правит файл','Изменил файл'],write_file:['Записывает файл','Записал файл'],grep_search:['Ищет в коде','Проверил код'],glob:['Ищет файлы','Завершил поиск'],list_directory:['Смотрит каталог','Проверил каталог'],todo_write:['Обновляет план','Обновил план']};
       return tool.ok===false?'Сбой · '+tool.name:actions[tool.name]?.[tool.ok?1:0]??tool.name;
     }
-    return {waiting:c.consultation?'Ждёт ответа модели':'Ждёт ответа',generating:'Анализирует',answering:'Формирует ответ',tool:'Вызов инструмента'}[signal.phase];
+    return {testing:'Проверяет черновик',waiting:c.consultation?'Ждёт ответа модели':'Ждёт ответа',generating:'Анализирует',answering:'Формирует ответ',tool:'Вызов инструмента'}[signal.phase];
   }
   if(c.key===baselineKey){
     const checked=j.timeline?.some(f=>f.operations?.some(o=>o.role===baselineKey&&o.name==='check'));

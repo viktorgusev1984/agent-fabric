@@ -80,6 +80,44 @@ impl Workspace<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn factory_ui_and_tests_can_be_assigned_together_under_the_local_filter() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let f = Factory::open(d.path().into())?;
+        let p: Policy = serde_json::from_value(json!({
+            "repository":"a/b","base":"main","paths":["web/","tests/"],
+            "check":["/usr/bin/true"],"exclude":["nessy","dp-auth","/Users/","/private/tmp/","tgpt/","deepseek"]
+        }))?;
+        let w = Workspace::open(&f, &p, "ui")?;
+        let names = [
+            "web/factories.ts",
+            "web/factories.html",
+            "web/timeline.ts",
+            "tests/timeline.test.ts",
+        ]
+        .map(String::from);
+        for name in &names {
+            let body = fs::read_to_string(name)?;
+            w.safe(&body).with_context(|| name.clone())?;
+            let blob = w.git(&["hash-object", "-w", "--stdin"], &body)?;
+            w.git(
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{},{name}", blob.trim()),
+                ],
+                "",
+            )?;
+        }
+        let project = w.lead_project(&V::Null)?;
+        assert!(names.iter().all(|n| project.inventory.contains_key(n)));
+        let snapshot = w.recovery_snapshot(&names)?;
+        assert_eq!(snapshot, w.session_sources()?);
+        assert!(w.safe("private dp-auth configuration").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn protected_source_is_never_sent_or_overwritten() -> Result<()> {
         let d = tempfile::tempdir()?;
         let f = Factory::open(d.path().into())?;

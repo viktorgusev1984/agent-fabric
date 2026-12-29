@@ -101,7 +101,7 @@ pub(crate) fn run(config: &V, dir: &Path, prompt: &V, setup: &Setup) -> Result<S
     ]);
     cmd.args(setup.excluded());
     let format = if setup.writes() {
-        r#"Apply changes with your editing tools. Only after changing files, finish with a short summary in Russian. If you did not change any files, your entire final message must be one JSON object: {"ready":true} if every criterion is met, or the file request or ask_lead question allowed by the instruction. No prose or Markdown in that case."#
+        r#"Apply changes with your editing tools. To test a draft when allowed, return only {"run_tests":true}, even after edits. Otherwise after changing files, finish with a short summary in Russian. If you did not change any files, your entire final message must be one JSON object: {"ready":true} if every criterion is met, or the file request or ask_lead question allowed by the instruction. No prose or Markdown in that case."#
     } else {
         "The instruction field defines a machine-readable response contract. After using tools, your ENTIRE final message must be one valid JSON object matching that contract. Start with { and end with }. No Markdown fences, no commentary outside JSON. Use JSON booleans and double-quoted keys. Put any Russian explanation only in a requested JSON string. Escape quotes and line breaks."
     };
@@ -115,25 +115,131 @@ pub(crate) fn run(config: &V, dir: &Path, prompt: &V, setup: &Setup) -> Result<S
     )
 }
 
-fn tool_error(content: &V) -> &'static str {
-    let message = content.as_str().unwrap_or_default()
-        .chars().take(512).collect::<String>().to_ascii_lowercase();
-    if message.starts_with("file not found") || message.contains("no file was found")
-        || message.contains("no such file or directory") || message.starts_with("file_not_found")
-    {
-        "Файл не найден в рабочей папке агента"
-    } else if message.contains("permission denied") || message.contains("access denied") {
+// Tool results may be a string, a block array or a structured error. Read
+// bounded diagnostic fields only. Never persist search terms or client text.
+fn tool_error(name: &str, result: &V) -> &'static str {
+    fn collect(value: &V, depth: u8, message: &mut String) {
+        if depth == 0 || message.len() >= 2048 {
+            return;
+        }
+        match value {
+            V::String(s) => {
+                message.push(' ');
+                message.extend(s.chars().take(512));
+            }
+            V::Array(items) => {
+                for item in items.iter().take(8) {
+                    collect(item, depth - 1, message);
+                }
+            }
+            V::Object(fields) => {
+                for key in [
+                    "code",
+                    "error_type",
+                    "error",
+                    "message",
+                    "reason",
+                    "text",
+                    "content",
+                    "details",
+                    "output",
+                    "stderr",
+                    "result",
+                ] {
+                    if let Some(field) = fields.get(key) {
+                        collect(field, depth - 1, message);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut message = String::new();
+    collect(result, 6, &mut message);
+    let message = message.to_ascii_lowercase().replace('_', " ");
+    let has = |phrases: &[&str]| phrases.iter().any(|phrase| message.contains(phrase));
+    let search = name == "grep_search";
+    if has(&["permission denied", "access denied", "eacces", "eperm"]) {
         "Отказано в доступе"
-    } else if message.contains("outside the workspace") || message.contains("outside the project") {
+    } else if has(&[
+        "outside the workspace",
+        "outside the project",
+        "outside workspace",
+    ]) {
         "Путь за пределами рабочей папки"
-    } else if message.contains("is a directory") {
+    } else if has(&["timeout", "timed out", "time limit exceeded"]) {
+        "Истекло время выполнения инструмента"
+    } else if search
+        && has(&[
+            "invalid regex",
+            "invalid regular expression",
+            "regex parse error",
+            "unclosed group",
+            "unclosed character class",
+            "invalid pattern",
+            "regex syntax",
+        ])
+    {
+        "Некорректное регулярное выражение"
+    } else if search
+        && has(&[
+            "no matches",
+            "no results",
+            "no matching",
+            "pattern not found",
+        ])
+    {
+        "Совпадений не найдено"
+    } else if search
+        && has(&[
+            "rg not found",
+            "ripgrep not found",
+            "spawn rg enoent",
+            "rg: command not found",
+        ])
+    {
+        "Не удалось запустить ripgrep"
+    } else if search
+        && has(&[
+            "missing pattern",
+            "pattern is required",
+            "empty pattern",
+            "pattern must",
+        ])
+    {
+        "Не задан или неверно указан шаблон поиска"
+    } else if has(&[
+        "file not found",
+        "no file was found",
+        "no such file or directory",
+        "enoent",
+        "path not found",
+        "directory not found",
+        "does not exist",
+    ]) {
+        if search {
+            "Путь поиска не найден"
+        } else {
+            "Файл не найден в рабочей папке агента"
+        }
+    } else if has(&["not a directory", "enotdir"]) {
+        "Ожидался путь к каталогу"
+    } else if has(&["is a directory", "eisdir"]) {
         "По этому пути находится каталог"
-    } else if message.contains("too large") {
+    } else if has(&["too large", "too many results", "output limit"]) {
         "Превышен допустимый размер"
-    } else if message.contains("invalid parameter") || message.contains("invalid argument") {
+    } else if has(&[
+        "invalid parameter",
+        "invalid argument",
+        "invalid input",
+        "validation error",
+        "required property",
+    ]) {
         "Неверные параметры вызова"
+    } else if message.trim().is_empty() {
+        "Инструмент не передал описание ошибки"
     } else {
-        "Не удалось определить причину по ответу Nessy"
+        "Не удалось распознать причину ошибки инструмента"
     }
 }
 
@@ -387,14 +493,15 @@ impl Parser {
                             ensure!(!id.is_empty() && !self.ids.contains_key(id), "{INVALID}");
                             ensure!(n < self.session.setup.max_tools as usize, SessionLimit::Tools);
                             ensure!(self.session.turns <= self.session.setup.max_turns as u64, SessionLimit::Turns);
-                            let file = if matches!(name, "read_file" | "edit" | "write_file") {
+                            let file = if matches!(name, "read_file" | "edit" | "write_file" | "grep_search") {
                                 b["input"]["file_path"].as_str().or_else(|| b["input"]["path"].as_str())
+                                    .or_else(|| b["input"]["dir_path"].as_str())
                                     .and_then(|path| activity::source_path(&self.root, path))
                             } else {
                                 None
                             };
                             self.last_file = file.clone();
-                            self.ids.insert(id.into(), (n, file.filter(|_| name == "read_file")));
+                            self.ids.insert(id.into(), (n, file.filter(|_| matches!(name, "read_file" | "grep_search"))));
                             self.session.tools.push(Tool {
                                 name: name.to_string(),
                                 ok: None,
@@ -419,8 +526,8 @@ impl Parser {
                         self.session.record(Incident::ToolError {
                             time: crate::now(),
                             turn: self.session.turns,
+                            reason: Some(tool_error(&name, b).into()),
                             tool: name,
-                            reason: Some(tool_error(&b["content"]).into()),
                             file: file.clone(),
                         });
                     }

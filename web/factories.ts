@@ -602,7 +602,7 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   }
   for(const {op,time,iteration} of calls.reverse()){
     const entry=node('details','');
-    const name=op.session?'Сеанс Nessy':op.name==='model'?'Запрос модели':op.name==='diff'?'Проверка патча':op.name==='github'?'GitHub API':'Проверка проекта';
+    const name=op.session?'Сеанс агента':op.name==='model'?'Запрос модели':op.name==='diff'?'Проверка патча':op.name==='github'?'GitHub API':op.name==='check'&&op.stage==='develop'?'Проверка черновика':'Проверка проекта';
     const result=op.ok?(op.name==='model'?'Ответ получен':'Пройдено'):operationError(j,op);
     const incident=op.session?.incidents?.filter(e=>e.kind==='tool_error').at(-1);
     const issue=op.ok?(incident?' · '+incidentText(incident):''):' · Ошибка · '+result;
