@@ -850,9 +850,14 @@ function overview(){
     const button=document.createElement('button');
     const jobs=t.jobs;
     const count=(state:string)=>jobs.filter(j=>j.state===state).length;
-    button.append(node('strong',t.title),node('small',t.repository),
-      node('span','В работе '+count('running')+' · На паузе '+count('paused')+' · Слито '+count('merged')),
-      node('small','Фоновые улучшения в работе · '+(t.improvements??[]).filter(j=>j.state==='running').length));
+    const stages=new Map<string,number>();
+    for(const j of jobs)if(j.state==='running')stages.set(j.stage,(stages.get(j.stage)??0)+1);
+    const load=[...stages].map(([stage,n])=>(labels[stage]??stage)+' · '+n).join(', ');
+    const parts=[node('strong',t.title),node('small',t.repository),
+      node('span','В работе '+count('running')+' · На паузе '+count('paused')+' · Слито '+count('merged'))];
+    if(load)parts.push(node('small',load));
+    parts.push(node('small','Фоновые улучшения в работе · '+(t.improvements??[]).filter(j=>j.state==='running').length));
+    button.append(...parts);
     button.onclick=()=>navigate(t.id);
     return button;
   });
