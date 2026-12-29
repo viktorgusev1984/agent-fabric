@@ -28,7 +28,7 @@ export type Frame = Batch & {
   seq:number;time:string;from:string|null;stage:string;state:string;iteration:number;
   kind:string;history_len:number;parts:number;pr:number|null;workers:Workers;
 };
-export type Summary = {waiting_for?:{id:string;pr:number|null;reason?:'capacity'|'ci'|'review'|'resource'|'acceptance';path?:string|null;seconds?:number};activity?:Record<string,Signal>;id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
+export type Summary = {waiting_for?:{id:string;pr:number|null;reason?:'capacity'|'ci'|'review'|'resource'|'acceptance';path?:string|null;seconds?:number};activity?:Record<string,Signal>;paused_since?:string;id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
 export type MergePolicy = {mode:'manual'|'local'} | {mode:'github';timeout_seconds:number;required:{name:string;app_id:number;paths:string[]}[]};
 export function deliveryTerms(policy?:MergePolicy){
   if(!policy||policy.mode==='manual')return 'L2 · После локальной проверки и ревью команда откроет PR. Открытие PR не меняет общую ветку: решение о слиянии принимает владелец в GitHub. Риск: без решения владельца изменения останутся в PR. Этим решением выкладка не разрешена.';
@@ -67,24 +67,103 @@ export type Job = Summary & Balance & {
 
 // Один пункт обзора «Все фабрики»: обычные задачи команды. Фоновые улучшения
 // обзор отдаёт отдельным списком и в выбор паузы не попадают.
-export type RecommendationTeam = {title:string;jobs:readonly Pick<Summary,'id'|'title'|'state'>[]};
+export type RecommendationTeam = {title:string;jobs:readonly Pick<Summary,'id'|'title'|'state'|'paused_since'>[]};
 export type PausedRecommendation = {jobId:string;teamTitle:string;jobTitle:string;reason:string};
 
-// Чистый выбор одной задачи на паузе для рекомендации владельцу. Берётся
-// первый paused в порядке команд и задач API; входные данные не меняются.
+// Чистый выбор одной задачи на паузе для рекомендации владельцу. Среди
+// обычных paused всех команд берётся самый ранний валидный момент
+// paused_since (RFC3339 с учётом часового пояса); при равенстве сохраняется
+// порядок команд и задач API. Задачи без даты или с некорректной датой не
+// вытесняют задачу с валидной датой, а при отсутствии валидных дат берётся
+// первый paused в прежнем порядке с прежним объяснением. Входные данные не
+// меняются.
+// Момент паузы без потери точности: целая секунда UTC (с учётом смещения) и
+// полная строка дробных цифр. Точность не ограничивается миллисекундами,
+// полная дробь в Number не преобразуется. Високосная секунда 60 (её допускают
+// RFC3339 и серверный chrono) помечается флагом leap и держится строго между
+// 59-й секундой и началом следующей минуты.
+type PauseMoment = {seconds:number;fraction:string;leap:boolean};
+
+// Строгая проверка RFC3339 для paused_since: полная дата, время с секундами
+// и часовой пояс обязательны, месяц и день проверяются по календарю (включая
+// високосные годы). Разделитель T и пояс Z принимаются в любом регистре, как
+// допускает RFC3339 и как сервер сохраняет исходную строку. Секунда 60
+// (високосная) тоже принимается, как и серверным chrono; для неё берётся
+// предыдущая целая секунда и ставится флаг leap, чтобы момент остался строго
+// между 59-й секундой и началом следующей минуты. Date.parse нормализует
+// невозможные даты (например, 2026-02-30) и принимает строки без времени или
+// пояса, поэтому момент строится из разобранных компонентов в UTC.
+const parsePauseMoment=(value:string):PauseMoment|undefined=>{
+  const m=/^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$/.exec(value);
+  if(!m)return undefined;
+  const year=Number(m[1]);
+  const month=Number(m[2]);
+  const day=Number(m[3]);
+  const days=[31,((year%4===0&&year%100!==0)||year%400===0)?29:28,31,30,31,30,31,31,30,31,30,31];
+  if(month<1||month>12||day<1||day>days[month-1])return undefined;
+  const hour=Number(m[4]);
+  const minute=Number(m[5]);
+  const second=Number(m[6]);
+  if(hour>23||minute>59||second>60)return undefined;
+  const leap=second===60;
+  const offsetText=m[8];
+  // Часы и минуты смещения проверяются отдельно: +01:60 не является
+  // валидным RFC3339 и не должен вытеснять корректную дату.
+  const offsetHours=Number(offsetText.slice(1,3));
+  const offsetMinutes=Number(offsetText.slice(4,6));
+  if(offsetHours>23||offsetMinutes>59)return undefined;
+  const offset=offsetText==='Z'||offsetText==='z'?0:(offsetText[0]==='-'?-1:1)*(offsetHours*60+offsetMinutes);
+  // Date.UTC трактует годы 0000–0099 как 1900–1999, поэтому полный год
+  // задаётся через setUTCFullYear, который не прибавляет 1900. Для
+  // високосной секунды берётся предыдущая целая секунда (23:59:59), чтобы
+  // флаг leap удерживал её между ней и началом следующей минуты.
+  const moment=new Date(0);
+  moment.setUTCFullYear(year,month-1,day);
+  moment.setUTCHours(hour,minute,leap?second-1:second,0);
+  const seconds=moment.getTime()/1000-offset*60;
+  if(leap){
+    const utc=new Date(seconds*1000);
+    if(utc.getUTCHours()!==23||utc.getUTCMinutes()!==59||new Date((seconds+1)*1000).getUTCDate()!==1)return undefined;
+  }
+  return {seconds,fraction:m[7]??'',leap};
+};
+
+// Сравнение моментов: сначала целые секунды, затем флаг високосной секунды
+// (секунда 60 идёт после всех долей 59-й секунды той же целой секунды), затем
+// дробные цифры лексикографически после дополнения справа нулями до
+// одинаковой длины. Отсутствующая дробь эквивалентна нулю, поэтому .1Z и
+// .100000Z равны.
+const comparePauseMoments=(a:PauseMoment,b:PauseMoment):number=>{
+  if(a.seconds!==b.seconds)return a.seconds<b.seconds?-1:1;
+  if(a.leap!==b.leap)return a.leap?1:-1;
+  const len=Math.max(a.fraction.length,b.fraction.length);
+  const left=a.fraction.padEnd(len,'0');
+  const right=b.fraction.padEnd(len,'0');
+  if(left===right)return 0;
+  return left<right?-1:1;
+};
 export function pausedRecommendation(teams:readonly RecommendationTeam[]):PausedRecommendation|undefined{
+  let selected:PausedRecommendation|undefined;
+  let selectedAt:PauseMoment|undefined; // валидный момент паузы; undefined у запасного выбора
   for(const team of teams){
     for(const job of team.jobs){
       if(job.state!=='paused')continue;
-      return {
-        jobId:job.id,
-        teamTitle:team.title,
-        jobTitle:job.title,
-        reason:'Задача на паузе. Проверьте причину и решите, как продолжить работу.'
-      };
+      const moment=job.paused_since?parsePauseMoment(job.paused_since):undefined;
+      // Отображение для человека использует миллисекунды; исходная строка
+      // paused_since попадает в reason без потери точности.
+      const reason=moment?
+        'Самое долгое из известных ожиданий · пауза с '+job.paused_since:
+        'Задача на паузе. Проверьте причину и решите, как продолжить работу.';
+      const candidate:PausedRecommendation={jobId:job.id,teamTitle:team.title,jobTitle:job.title,reason};
+      // Строго более ранняя валидная дата вытесняет текущий выбор; без неё
+      // первый paused в порядке API остаётся запасным вариантом.
+      if(!selected||(moment!==undefined&&(!selectedAt||comparePauseMoments(moment,selectedAt)<0))){
+        selected=candidate;
+        selectedAt=moment;
+      }
     }
   }
-  return undefined;
+  return selected;
 }
 export const labels:Record<string,string> = {
   assess:'Оценка улучшения',ready:'Локальный коммит',skipped:'Изменений не требуется',
