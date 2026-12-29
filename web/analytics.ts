@@ -55,7 +55,7 @@ const time = (ms: number | null) => {
     .join(':');
 };
 const known = (v: Count, divisor = 1) =>
-  v.size && v.size === v.missing
+  v.size && v.size === v.missing && !v.value
     ? '—'
     : (v.missing ? '≥ ' : '') + (divisor === 1 ? fmt(v.value) : decimal(v.value / divisor, 6));
 const role = (id: string) =>
@@ -309,6 +309,13 @@ export function badge(id: string, stage: number) {
   if (id === 'github' && ops.length && !cash) return 'API × ' + ops.length;
   if (ops.some(o => o.liveTurns)) {
     const { input, cache } = totals(ops);
+    if (input.missing || cache.missing) {
+      const current = ops.find(o => o.liveTurns);
+      if (current?.input_tokens && current.cached_tokens != null) {
+        const label = current.partial_tokens ? 'кэш учтённых ходов' : 'кэш сеанса';
+        return usageText(ops) + ' · ' + label + ' ' + percent(100 * current.cached_tokens / current.input_tokens);
+      }
+    }
     const share = input.missing || cache.missing || !input.value ? null : 100 * cache.value / input.value;
     return usageText(ops) + ' · кэш ' + percent(share);
   }

@@ -497,6 +497,18 @@ test('live generation takes precedence over a completed tool and a previous fail
   assert.equal(liveAction(card,j),card.status);
 });
 
+test('active cards keep the last tool and retry context while generation resumes',async()=>{
+  const {liveDetail,incidentText}=await import('../dist/timeline.js');
+  const retry={kind:'retry',turn:3,number:2,reason:'Ошибка соединения'};
+  const session={turns:3,retries:2,incidents:[retry],tools:[{name:'read_file',ok:true}]};
+  const signal={phase:'generating',session,last_file:'web/analytics.ts',retry_limit:3};
+  assert.equal(liveDetail(signal),'read_file web/analytics.ts ✓ · Повторы 2/3 · Ошибка соединения');
+  assert.equal(incidentText(retry),'Ход 3 · Повтор запроса №2 · Ошибка соединения');
+  session.turns++;
+  assert.equal(liveDetail(signal),'read_file web/analytics.ts ✓ · Повторы 2/3');
+  assert.equal(liveDetail(undefined),'');
+});
+
 test('retry and tool errors move from live to stored journal once, scoped to role, stage and replay',async()=>{
   const {jobJournal}=await import('../dist/timeline.js');
   const at=n=>new Date(1000*n).toISOString();

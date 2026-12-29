@@ -1,7 +1,7 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
 import {cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
-import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
+import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
 type Team={setups?:Record<string,Setup>;lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
@@ -414,20 +414,23 @@ motion.onchange=()=>connect();
 verticalLayout.onchange=()=>paint();
 
 function sessionCounts(s:NonNullable<Card['session']>){
-  return 'Ход '+s.turns+'/'+s.setup.max_turns+' · вызовы '+s.tools.length+'/'+s.setup.max_tools;
+  const turn=s.turns>s.setup.max_turns?'Лимит ходов '+s.setup.max_turns:'Ход '+s.turns+'/'+s.setup.max_turns;
+  return turn+' · вызовы '+s.tools.length+'/'+s.setup.max_tools;
 }
 function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   const signal=node('span','','signal');
   const counts=c.session?sessionCounts(c.session):'';
+  const detail=liveDetail(c.signal);
   signal.setAttribute('aria-hidden','true');
   if(phase(i)===2){
     const text=node('span',c.title);
     if(c.waitReason)text.append(node('span',c.waitReason,'waitReason'));
     if((c.state==='active'&&c.status!=='В работе')||c.status==='Ждёт руководителя')text.append(node('span',c.status,'liveAction'));
     if(counts)text.append(node('span',counts,'sessionCounts'));
+    if(detail)text.append(node('span',detail,'liveDetail'));
     if(c.consultation)text.append(node('span',c.consultation,'consultation'));
     button.replaceChildren(signal,text);
-    button.title=[c.title,c.waitReason??c.status,counts,c.consultation].filter(Boolean).join(' · ');
+    button.title=[c.title,c.waitReason??c.status,counts,detail,c.consultation].filter(Boolean).join(' · ');
     button.setAttribute('aria-label',button.title);
     return;
   }
@@ -444,9 +447,10 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   const state=node('small','');
   state.append(node('span',status,'reason'));
   button.replaceChildren(node('strong',title),node('span',sub,counts?'sub sessionCounts':'sub'),state);
+  if(detail)state.before(node('span',detail,'liveDetail'));
   if(c.consultation)state.before(node('span',c.consultation,'consultation'));
   if(i===1)button.prepend(signal);
-  button.title=[title,sub,status,c.consultation,c.session&&toolTrace(c.session)].filter(Boolean).join(' · ');
+  button.title=[title,sub,status,detail,c.consultation,c.session&&toolTrace(c.session)].filter(Boolean).join(' · ');
 }
 function draw(rows:Card[][],j?:Job){
   const flow=el('flow'),acceptance=el('acceptance');
@@ -505,7 +509,7 @@ function draw(rows:Card[][],j?:Job){
         contents(button,c,i,j);
         if(usage){
           (button.querySelector('small')??button).append(node('b',usage,'nodeUsage'));
-          button.setAttribute('aria-label',[c.title,c.invited?'Приглашён':'',c.waitReason??c.status,c.session&&sessionCounts(c.session),c.consultation,usage].filter(Boolean).join(' · '));
+          button.setAttribute('aria-label',[c.title,c.invited?'Приглашён':'',c.waitReason??c.status,c.session&&sessionCounts(c.session),liveDetail(c.signal),c.consultation,usage].filter(Boolean).join(' · '));
         }
       }
       button.onclick=()=>{
@@ -560,6 +564,8 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   }
   if(setup)box.append(node('p','Навыки · '+setup.skills.join(', ')),node('p','Инструменты · '+setup.tools.join(', ')),node('p','Лимиты · ходов '+setup.max_turns+' · вызовов '+setup.max_tools));
   if(c.signal?.session){
+    const detail=liveDetail(c.signal);
+    if(detail)box.append(node('p',detail));
     const u=c.signal.usage;
     if(u)box.append(node('p','Текущий сеанс · учтено ходов '+u.turns+
       ' · вход '+u.input_tokens.toLocaleString('ru')+' · из кэша '+(u.cached_tokens?.toLocaleString('ru')??'—')+

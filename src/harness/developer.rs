@@ -137,6 +137,36 @@ fn tool_error(content: &V) -> &'static str {
     }
 }
 
+// A retry may carry provider text, paths or credentials. Only emit fixed labels.
+pub(super) fn failure_reason(data: &V) -> Option<&'static str> {
+    let error = &data["error"];
+    for field in [&data["status"], &data["statusCode"], &error["status"], &data["code"],
+        &error["code"], &data["reason"], &data["subtype"], error, &error["message"], &data["message"]]
+    {
+        let value = if field.is_number() { field.to_string() } else {
+            field.as_str().unwrap_or_default().chars().take(512).collect::<String>().to_ascii_lowercase()
+        };
+        let reason = match value.as_str() {
+            "429" | "rate_limit" | "rate_limit_exceeded" => "Сервис ограничил частоту запросов",
+            "401" | "invalid_api_key" => "Сервис отклонил авторизацию",
+            "403" | "permission_denied" => "Сервис запретил доступ",
+            "408" | "504" | "timeout" | "etimedout" => "Истекло время ожидания ответа",
+            "500" | "502" | "503" | "overloaded_error" => "Ошибка сервиса модели",
+            "network_error" | "econnreset" | "econnrefused" | "enotfound" => "Ошибка соединения",
+            "context_length_exceeded" | "context_overflow" => "Превышен размер контекста",
+            "stream_error" | "stream_interrupted" => "Поток ответа прерван",
+            "empty_response" | "empty_content" => "Пустой ответ модели",
+            s if s.contains("rate limit") || s.contains("too many requests") => "Сервис ограничил частоту запросов",
+            s if s.contains("timed out") || s.contains("timeout") => "Истекло время ожидания ответа",
+            s if s.contains("econnreset") || s.contains("connection reset") || s.contains("fetch failed") => "Ошибка соединения",
+            s if s.contains("context length") => "Превышен размер контекста",
+            _ => continue,
+        };
+        return Some(reason);
+    }
+    None
+}
+
 pub(super) struct Parser {
     session: Session,
     usage: Option<TurnUsage>,
@@ -145,6 +175,8 @@ pub(super) struct Parser {
     next_turn: bool,
     answered: bool,
     live: Phase,
+    last_file: Option<String>,
+    last_delta: std::time::Instant,
 }
 
 // Nessy can split one turn into thinking, text and tool messages. Only
@@ -164,6 +196,14 @@ pub(crate) struct TurnUsage {
 }
 
 impl TurnUsage {
+    pub(crate) fn observed(&self) -> (overview::TokenBreakdown, u64) {
+        (overview::TokenBreakdown {
+            input_tokens: Some(self.input),
+            cached_tokens: self.cached,
+            output_tokens: Some(self.output),
+        }, self.total)
+    }
+
     fn add(mut self, turn: u64, usage: &V) -> Option<Self> {
         let input = usage["prompt_tokens"]
             .as_u64()
@@ -196,6 +236,7 @@ impl TurnUsage {
 pub(crate) enum SessionLimit {
     Tools,
     Turns,
+    Retries,
 }
 
 impl std::fmt::Display for SessionLimit {
@@ -203,6 +244,7 @@ impl std::fmt::Display for SessionLimit {
         f.write_str(match self {
             Self::Tools => "Исчерпан лимит вызовов инструментов",
             Self::Turns => "Исчерпан лимит ходов",
+            Self::Retries => "Достигнут лимит повторов запроса",
         })
     }
 }
@@ -225,7 +267,12 @@ impl Parser {
             next_turn: false,
             answered: false,
             live: Phase::Waiting,
+            last_file: None,
+            last_delta: std::time::Instant::now(),
         }
+    }
+    pub(super) fn turns_exhausted(&self) -> bool {
+        self.next_turn && self.session.turns > u64::from(self.session.setup.max_turns)
     }
     pub(super) fn report_limit_usage(&self) {
         let Some(u) = &self.usage else { return };
@@ -254,13 +301,15 @@ impl Parser {
         Ok(())
     }
     fn start(&self) {
-        let usage = self.usage.as_ref()
-            .filter(|u| u.turns > 0 && self.session.retries == 0);
-        activity::publish(self.live, Some(&self.session), usage);
+        let usage = self.usage.as_ref().filter(|u| u.turns > 0);
+        activity::publish(self.live, Some(&self.session), usage, self.last_file.as_deref());
     }
     fn phase(&mut self, phase: Phase) {
-        if self.live != phase {
+        // Long, uninterrupted responses still need an observable heartbeat.
+        // Never forward the delta itself or wake every viewer for each token.
+        if self.live != phase || self.last_delta.elapsed() >= Duration::from_secs(10) {
             self.live = phase;
+            self.last_delta = std::time::Instant::now();
             self.start();
         }
     }
@@ -280,9 +329,13 @@ impl Parser {
                     turn: self.session.turns,
                     number: self.session.retries,
                     delay_ms: info["delayMs"].as_u64(),
+                    reason: Some(failure_reason(info).unwrap_or("Клиент не передал распознанную причину").into()),
                 });
                 self.live = Phase::Retrying;
                 self.start();
+                if self.session.retries >= activity::RETRY_LIMIT && activity::can_consult() {
+                    bail!(SessionLimit::Retries);
+                }
             }
             Some("stream_event") => {
                 let event = &e["event"];
@@ -334,13 +387,14 @@ impl Parser {
                             ensure!(!id.is_empty() && !self.ids.contains_key(id), "{INVALID}");
                             ensure!(n < self.session.setup.max_tools as usize, SessionLimit::Tools);
                             ensure!(self.session.turns <= self.session.setup.max_turns as u64, SessionLimit::Turns);
-                            let file = if name == "read_file" {
+                            let file = if matches!(name, "read_file" | "edit" | "write_file") {
                                 b["input"]["file_path"].as_str().or_else(|| b["input"]["path"].as_str())
                                     .and_then(|path| activity::source_path(&self.root, path))
                             } else {
                                 None
                             };
-                            self.ids.insert(id.into(), (n, file));
+                            self.last_file = file.clone();
+                            self.ids.insert(id.into(), (n, file.filter(|_| name == "read_file")));
                             self.session.tools.push(Tool {
                                 name: name.to_string(),
                                 ok: None,
@@ -394,10 +448,12 @@ impl Parser {
                         bail!(SessionLimit::Tools);
                     }
                 }
-                ensure!(
-                    e["subtype"] == "success" && e["is_error"] == false,
-                    "Nessy завершил сеанс с ошибкой"
-                );
+                if e["subtype"] != "success" || e["is_error"] != false {
+                    if let Some(reason) = failure_reason(e) {
+                        bail!(ClientDiagnostic(reason.into()));
+                    }
+                    bail!("Nessy завершил сеанс с ошибкой");
+                }
                 ensure!(
                     e["permission_denials"]
                         .as_array()

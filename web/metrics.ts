@@ -58,6 +58,7 @@ export function projection(j: Job, replay: boolean, activity?: Summary['activity
       const { turns, ...usage } = u;
       ops.push({
         ...usage, role, name: 'model', liveTurns: turns,
+        partial_tokens: !!signal.session?.retries,
         seq: null, cost_micros: null, elapsed_us: 0, ok: true,
       });
     }
@@ -99,16 +100,18 @@ export function tokens(x: Sample) {
 export function totals(ops: Sample[]) {
   const m = ops.filter((x) => x.name === 'model'),
     fix = ops.filter((x) => x.rework);
+  const measured = (pick: (op: Sample) => number | null | undefined, items = m) => {
+    const result = count(items, pick);
+    result.missing += items.filter(o => o.partial_tokens && pick(o) != null).length;
+    return result;
+  };
   return {
     calls: m.length,
-    input: count(m, (x) => x.input_tokens),
-    cache: count(m, (x) => x.cached_tokens),
-    output: count(m, (x) => x.output_tokens),
-    total: count(m, tokens),
-    rework: count(
-      m.filter((x) => x.rework),
-      tokens,
-    ),
+    input: measured((x) => x.input_tokens),
+    cache: measured((x) => x.cached_tokens),
+    output: measured((x) => x.output_tokens),
+    total: measured(tokens),
+    rework: measured(tokens, m.filter((x) => x.rework)),
     ci: sum(
       ops.filter((x) => x.name === 'check'),
       (x) => x.elapsed_us,
@@ -193,10 +196,12 @@ export const defaults = units.map((u) => Number(u[2]));
 export function quantities(ops: Sample[]) {
   const m = ops.filter((o) => o.name === 'model'),
     s = totals(ops);
+  const uncached = count(m, (x) =>
+    x.input_tokens != null && x.cached_tokens != null ? x.input_tokens - x.cached_tokens : null,
+  );
+  uncached.missing += m.filter(x => x.partial_tokens && x.input_tokens != null && x.cached_tokens != null).length;
   return [
-    count(m, (x) =>
-      x.input_tokens != null && x.cached_tokens != null ? x.input_tokens - x.cached_tokens : null,
-    ),
+    uncached,
     s.cache,
     s.output,
     count(
@@ -227,7 +232,7 @@ function charge(ops: Sample[], rates: number[]) {
   const rate = (i: number) => BigInt(Math.round(rates[i] * 1_000_000));
   const [low, high] = rates[0] <= rates[1] ? [rate(0), rate(1)] : [rate(1), rate(0)];
   let raw = unsplit * low,
-    partial = false;
+    partial = !!(rates[0] || rates[1]) && ops.some(o => o.partial_tokens);
   q.forEach((v, i) => {
     if (!rates[i]) return;
     partial ||= !!v.missing;

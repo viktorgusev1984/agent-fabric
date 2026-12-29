@@ -23,6 +23,8 @@ pub(super) struct Operation {
     #[serde(flatten)]
     breakdown: overview::TokenBreakdown,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_tokens: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) session: Option<activity::Session>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -57,6 +59,9 @@ impl Operation {
 
 // Never persist arbitrary stderr, exception details, model responses or tool arguments.
 fn diagnostic(name: &str, error: &anyhow::Error) -> String {
+    if let Some(reason) = error.downcast_ref::<harness::ClientDiagnostic>() {
+        return reason.to_string();
+    }
     if let Some(limit) = error.downcast_ref::<harness::developer::SessionLimit>() {
         return limit.to_string();
     }
@@ -138,7 +143,7 @@ pub(super) fn measure<T>(
     let cpu_us = thread_cpu()
         .zip(cpu)
         .and_then(|(end, start)| end.checked_sub(start));
-    let breakdown = if name == "model" {
+    let mut breakdown = if name == "model" {
         overview::take_breakdown()
     } else {
         Default::default()
@@ -147,10 +152,22 @@ pub(super) fn measure<T>(
     if name == "model" {
         overview::measure(&mut stats, started, None);
     }
-    let (id, session) = (name == "model")
+    let (id, session, observed) = (name == "model")
         .then(activity::measurement)
         .flatten()
-        .unwrap_or_else(|| (uuid::Uuid::new_v4().simple().to_string(), None));
+        .unwrap_or_else(|| (uuid::Uuid::new_v4().simple().to_string(), None, None));
+    // Never combine a provider total with stream counters. On interruption
+    // only the measured prefix is known, including when a retry costs extra.
+    let mut tokens = stats["usage"]["tokens"].as_u64();
+    let mut partial_tokens = None;
+    if result.is_err() && tokens.is_none() && breakdown == Default::default()
+        && let Some(usage) = observed
+    {
+        let (measured, total) = usage.observed();
+        breakdown = measured;
+        tokens = Some(total);
+        partial_tokens = Some(true);
+    }
     let op = Operation {
         id: Some(id),
         time: Some(now()),
@@ -159,13 +176,14 @@ pub(super) fn measure<T>(
         iteration: None,
         cpu_us,
         breakdown,
+        partial_tokens,
         session,
         error: result.as_ref().err().map(|e| diagnostic(name, e)),
         memory: None,
         role: role.to_owned(),
         name: name.to_owned(),
         elapsed_us,
-        tokens: stats["usage"]["tokens"].as_u64(),
+        tokens,
         cost_micros: stats["usage"]["cost_micros"].as_u64(),
         ok: result.is_ok(),
     };
