@@ -147,15 +147,19 @@ pub(super) fn measure<T>(
     if name == "model" {
         overview::measure(&mut stats, started, None);
     }
+    let (id, session) = (name == "model")
+        .then(activity::measurement)
+        .flatten()
+        .unwrap_or_else(|| (uuid::Uuid::new_v4().simple().to_string(), None));
     let op = Operation {
-        id: Some(uuid::Uuid::new_v4().simple().to_string()),
+        id: Some(id),
         time: Some(now()),
         stage: None,
         rework: false,
         iteration: None,
         cpu_us,
         breakdown,
-        session: activity::session(),
+        session,
         error: result.as_ref().err().map(|e| diagnostic(name, e)),
         memory: None,
         role: role.to_owned(),

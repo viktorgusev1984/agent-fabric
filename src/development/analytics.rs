@@ -90,11 +90,10 @@ impl<'a> Meter<'a> {
         } else {
             Ok(None)
         };
+        // Keep the live counters visible until the final sample is committed.
+        let _activity = (name == "model" && admission.is_ok())
+            .then(|| activity::begin(self.job, role, self.stage, self.rework));
         let (reservation, (result, mut op)) = match admission {
-            Ok(id) if name == "model" => (
-                id,
-                activity::track(self.job, role, || timeline::measure(role, name, run)),
-            ),
             Ok(id) => (id, timeline::measure(role, name, run)),
             Err(error) => (None, timeline::measure(role, "budget", || Err(error))),
         };

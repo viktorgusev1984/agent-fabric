@@ -2505,6 +2505,7 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
 
 for(const pause of [false,true])test('native factory session limits '+(pause?'pause after two consultations':'keep drafts and apply advice or higher limits'),async t=>{
   const {profiles,settings}=native(t);
+  const gate=profiles.clients.work.bin+'.turn';
   const developer={tools:['read_file','edit'],skills:['implementation'],max_turns:2,max_tools:5};
   const tester={tools:['read_file'],skills:['testing'],max_turns:4,max_tools:1};
   const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'},setups:{developer,tester}};
@@ -2522,12 +2523,19 @@ assert.equal(option('--max-tool-calls'),limits.max_tools);
 assert.equal(option('--max-session-turns'),limits.max_turns);
 emit({type:'system',subtype:'init',model:'local',tools});
 const assistant=b=>emit({type:'assistant',message:{model:'local',content:[b],
-  usage:{input_tokens:40,cache_read_input_tokens:15,output_tokens:3}}});
+  usage:b.id==='1'?{prompt_tokens:40,prompt_cache_hit_tokens:15,completion_tokens:3}
+    :{input_tokens:40,cache_read_input_tokens:15,output_tokens:3}}});
 let turns=1;
 function call(name){
   const id=String(turns++);
+  emit({type:'assistant',message:{model:'local',content:[{type:'thinking'}],usage:{input_tokens:0,output_tokens:0}}});
   assistant({type:'tool_use',name,id,input:{file_path:'index.ts'}});
   emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:false,content:'ok'}]}});
+  if(!${pause}&&role==='developer'&&!assignment.lead_reply){
+    const deadline=Date.now()+15000;
+    while(!fs.existsSync(${JSON.stringify(gate)}+id)&&Date.now()<deadline)
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
+  }
 }
 call('read_file');
 const usage={input_tokens:100,cache_read_input_tokens:50,output_tokens:8};
@@ -2580,12 +2588,32 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   const {request,until,git}=await developmentFixture(t,undefined,[],undefined,settings.FABRIC_CLIENTS_FILE);
   const created=await request('api/factories/create',{message:'build a software team',client:'work'});
   const job=await request('api/factories/start',{team:created.id,message:'fix index.ts'});
+  let liveId:string|undefined;
+  if(!pause)for(const turn of [1,2]){
+    let usage;
+    for(let i=0;i<200;i++){
+      const {teams}=await request('api/factories');
+      usage=teams[0].jobs.find((j:any)=>j.id===job.id).activity.developer?.usage;
+      if(usage?.turns===turn)break;
+      await delay(50);
+    }
+    assert.equal(usage?.turns,turn);
+    assert.deepEqual([usage.input_tokens,usage.cached_tokens,usage.output_tokens,usage.tokens],
+      [40*turn,15*turn,3*turn,43*turn]);
+    assert.equal(usage.stage,'develop');
+    liveId??=usage.id;
+    assert.ok(liveId&&liveId===usage.id);
+    const report=await request('api/factories/'+job.id+'/usage');
+    assert.ok(!report.ops.some((o:any)=>o.role==='developer'));
+    writeFileSync(gate+turn,'ok');
+  }
   const done=await until(job.id,j=>j.state===(pause?'paused':'merged'));
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
   const dev=ops.filter((o:any)=>o.role==='developer');
   assert.deepEqual(dev.map(o=>o.session.setup.max_turns),[2,5]);
   assert.equal(dev[0].error,'Исчерпан лимит ходов');
   assert.equal(dev[0].cached_tokens,50);
+  if(!pause)assert.equal(dev[0].id,liveId);
   const reviews=ops.filter((o:any)=>o.role==='tester');
   assert.deepEqual(reviews.map(o=>o.session.setup.max_tools),[1,1,pause?1:3]);
   assert.equal(reviews[0].error,'Исчерпан лимит вызовов инструментов');

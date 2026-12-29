@@ -8,7 +8,11 @@ type Incident={time:string;turn:number}&(
   {kind:'retry';number:number;delay_ms?:number|null}|{kind:'tool_error';tool:string;file?:string;reason?:string}
 );
 type Session={setup:Setup;turns:number;tools:{name:string;ok:boolean|null}[];retries?:number;incidents?:Incident[]};
-type Signal={phase:'waiting'|'answering'|'generating'|'retrying'|'tool';session?:Session};
+type LiveUsage = {
+  id:string; stage:string; rework:boolean; time:string; turns:number;
+  input_tokens:number; cached_tokens:number|null; output_tokens:number; tokens:number;
+};
+type Signal={phase:'waiting'|'answering'|'generating'|'retrying'|'tool';session?:Session;usage?:LiveUsage};
 export type Operation = {
   id?:string|null;seq?:number|null;
   session?:Session;

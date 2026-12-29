@@ -1,5 +1,6 @@
 //! Transient CLI signals for the live diagram. No model content is retained.
 use super::*;
+use crate::harness::developer::TurnUsage;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::thread::{ThreadId, current};
@@ -84,50 +85,82 @@ pub(super) struct Signal {
     phase: Phase,
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<Session>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<LiveUsage>,
+}
+
+// Only the volatile activity feed carries these counters. The final operation
+// uses the same ID so concurrent reads of activity and usage cannot double bill.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct LiveUsage {
+    id: String,
+    stage: Stage,
+    rework: bool,
+    #[serde(flatten)]
+    counters: TurnUsage,
 }
 
 struct Call {
     job: String,
     role: String,
+    id: String,
+    stage: Stage,
+    rework: bool,
     signal: Option<Signal>,
 }
 
 // A measured CLI call and its stream parser run on the same blocking thread.
 static CALLS: LazyLock<Mutex<HashMap<ThreadId, Call>>> = LazyLock::new(Default::default);
 
+#[cfg(test)]
 pub(crate) fn track<T>(job: &str, role: &str, run: impl FnOnce() -> T) -> T {
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let removed = CALLS.lock().unwrap().remove(&current().id());
-            if removed.and_then(|c| c.signal).is_some() {
-                CHANGES.send_replace(());
-            }
-        }
-    }
-    CALLS.lock().unwrap().insert(
-        current().id(),
-        Call {
-            job: job.into(),
-            role: role.into(),
-            signal: None,
-        },
-    );
-    let _guard = Guard;
+    let _guard = begin(job, role, Stage::Develop, false);
     run()
 }
 
-pub(crate) fn report(phase: Phase) {
-    publish(phase, None)
+pub(super) struct Guard(ThreadId);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let removed = CALLS.lock().unwrap().remove(&self.0);
+        if removed.and_then(|c| c.signal).is_some() {
+            CHANGES.send_replace(());
+        }
+    }
 }
 
-pub(crate) fn publish(phase: Phase, session: Option<&Session>) {
-    let signal = Signal {
-        phase,
-        session: session.cloned(),
-    };
+pub(super) fn begin(job: &str, role: &str, stage: Stage, rework: bool) -> Guard {
+    let thread = current().id();
+    CALLS.lock().unwrap().insert(
+        thread,
+        Call {
+            job: job.into(),
+            role: role.into(),
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            stage,
+            rework,
+            signal: None,
+        },
+    );
+    Guard(thread)
+}
+
+pub(crate) fn report(phase: Phase) {
+    publish(phase, None, None)
+}
+
+pub(crate) fn publish(phase: Phase, session: Option<&Session>, usage: Option<&TurnUsage>) {
     let mut calls = CALLS.lock().unwrap();
     if let Some(call) = calls.get_mut(&current().id()) {
+        let signal = Signal {
+            phase,
+            session: session.cloned(),
+            usage: usage.map(|counters| LiveUsage {
+                id: call.id.clone(),
+                stage: call.stage,
+                rework: call.rework,
+                counters: counters.clone(),
+            }),
+        };
         if call.signal.as_ref() != Some(&signal) {
             call.signal = Some(signal);
             CHANGES.send_replace(());
@@ -135,15 +168,16 @@ pub(crate) fn publish(phase: Phase, session: Option<&Session>) {
     }
 }
 
+pub(super) fn measurement() -> Option<(String, Option<Session>)> {
+    let calls = CALLS.lock().unwrap();
+    let call = calls.get(&current().id())?;
+    let session = call.signal.as_ref().and_then(|s| s.session.clone());
+    Some((call.id.clone(), session))
+}
+
+#[cfg(test)]
 pub(crate) fn session() -> Option<Session> {
-    CALLS
-        .lock()
-        .unwrap()
-        .get(&current().id())?
-        .signal
-        .as_ref()?
-        .session
-        .clone()
+    measurement()?.1
 }
 
 pub(super) fn snapshot(job: &str) -> BTreeMap<String, Signal> {

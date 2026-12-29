@@ -307,6 +307,11 @@ export function badge(id: string, stage: number) {
   const ops = jobReport.ops.filter((o) => id === 'system' ? o.stage === 'check' :
     o.role === id && matchesAssignment(id, stage, o.stage));
   if (id === 'github' && ops.length && !cash) return 'API × ' + ops.length;
+  if (ops.some(o => o.liveTurns)) {
+    const { input, cache } = totals(ops);
+    const share = input.missing || cache.missing || !input.value ? null : 100 * cache.value / input.value;
+    return usageText(ops) + ' · кэш ' + percent(share);
+  }
   return usageText(ops);
 }
 export function checksTotal() {
@@ -371,7 +376,8 @@ function liveStats(r: Report, returned?: string, ms?: number | null) {
     (v.size ? known(v) : '—') + '</b></div>';
   const total = m.calls ? known(m.total) : '—';
   const note = cash && costNote(r.ops, rates);
-  const recorded = r.partial ? 'Неполная история' : 'Вызовов модели · ' + m.calls;
+  const recorded = (r.partial ? 'Неполная история' : 'Сеансов модели · ' + m.calls) +
+    (r.ops.some(o => o.liveTurns) ? ' · включая текущие ходы' : '');
   el('liveTotal').innerHTML = '<div class="liveHead"><h3>Учтено по задаче</h3><small>' + recorded +
     '</small></div><div class="amount"><strong>' + (cash ? usageText(r.ops) : total) + '</strong> ' +
     (cash ? total + ' ток.' : 'токенов') + '</div>' +
@@ -398,9 +404,9 @@ function taskStrip(r: Report, ms: number | null) {
     ) + coverage([r])
   );
 }
-export function renderTask(j: Job | undefined, id: string, replay = false) {
+export function renderTask(j: Job | undefined, id: string, replay = false, signals?: Summary['activity']) {
   loadSettings(id);
-  const r = j ? projection(j, replay) : undefined;
+  const r = j ? projection(j, replay, signals) : undefined;
   jobReport = r;
 
   el('liveStats').hidden = el('taskMetrics').hidden = !r;
