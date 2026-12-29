@@ -486,12 +486,34 @@ test('recorded dependencies create sequential work lanes and do not leak across 
 });
 
 test('owner sees project-specific authority and required checks before delivery',()=>{
-  assert.match(deliveryTerms(),/L2.*владелец/);
-  assert.equal(deliveryTerms({mode:'manual'}),deliveryTerms());
-  assert.match(deliveryTerms({mode:'local'}),/L3.*автоматически.*CI не задан/);
-  assert.match(deliveryTerms({mode:'github',timeout_seconds:300,required:[
+  const manual=deliveryTerms();
+  assert.equal(deliveryTerms({mode:'manual'}),manual);
+  for(const t of [manual,deliveryTerms({mode:'manual'})]){
+    assert.match(t,/L2.*владелец/);
+    assert.match(t,/После локальной проверки и ревью команда откроет PR/);
+    assert.match(t,/не меняет общую ветку/);
+    assert.match(t,/решение о слиянии принимает владелец в GitHub/);
+    assert.match(t,/Риск:/);
+    assert.match(t,/выкладка не разрешена/);
+  }
+  const local=deliveryTerms({mode:'local'});
+  assert.match(local,/L3.*автоматически.*CI не задан/);
+  const github=deliveryTerms({mode:'github',timeout_seconds:300,required:[
     {name:'build',app_id:42,paths:['web/']}
-  ]}),/L3.*build.*App 42.*web\/.*300/);
+  ]});
+  assert.match(github,/L3.*build.*App 42.*web\/.*300/);
+  // Риск GitHub условен: успешный CI не гарантирует слияние (защита ветки).
+  assert.match(github,/Риск: после успешных проверок сервер может автоматически слить PR/);
+  assert.doesNotMatch(github,/после успешных проверок слияние выполнится автоматически/);
+  for(const t of [local,github]){
+    assert.match(t,/L3/);
+    assert.match(t,/автоматически/);
+    assert.match(t,/После локальной проверки и ревью команда откроет PR/);
+    assert.match(t,/общая ветка изменится без дополнительного подтверждения владельца/);
+    assert.match(t,/Риск:/);
+    assert.match(t,/выкладка не разрешена/);
+  }
+  assert.match(github,/build.*App 42.*web\/.*300 с/);
 });
 
 test('R21 shows the budget before dispatch and distinguishes unknown from zero',()=>{
