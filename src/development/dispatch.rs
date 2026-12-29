@@ -254,6 +254,9 @@ impl Entry {
                 v["waiting_for"]["seconds"] = json!((now - self.stage_since / 1000).max(0));
             }
         }
+        if self.state == "merged" && let Some(last) = observation::latest(db, &self.id)? {
+            v["observation"] = last;
+        }
         Ok(v)
     }
 
