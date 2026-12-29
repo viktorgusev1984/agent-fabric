@@ -198,6 +198,9 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
     Ok(Json(data).into_response())
 }
 fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
+    if let ["api", "factories", "decision"] = path {
+        return development::specification::record(f,b);
+    }
     if let ["api", "factories", action] = path {
         return development::dispatch(f, action, b);
     }

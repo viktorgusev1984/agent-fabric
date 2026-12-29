@@ -30,6 +30,7 @@ mod projects;
 mod recovery_plan;
 mod regression;
 pub(crate) mod specialists;
+pub(crate) mod specification;
 mod task_graph;
 mod task_rework;
 mod task_scheduler;
@@ -672,6 +673,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
             return Err(conflict("Выберите основную фабрику проекта"));
         }
         let mut j = Job::pinned(f, &t, &p, project, message(b)?)?;
+        specification::reserve(&tx,b,&mut j)?;
         learning::pin(f, &tx, &mut j)?;
         project_memory::pin(f, &tx, &mut j)?;
         if let Some(category) = b["category"].as_str() {
@@ -990,7 +992,13 @@ pub fn tools() -> V {
             "start",
             "Start a separate job, even when other jobs in this project are open. Explain the selected project merge policy before starting. For bug fixes use category fix and a project fix_check ID agreed with the owner. Never substitute an independent check without consent. Publication opens a GitHub PR. Only local or github mode allows automatic merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
-            "project category fix_check",
+            "project category fix_check specification part rev",
+        ),
+        (
+            "prepare",
+            "Evaluate a local specification before dispatch. Use source and event as a stable key. Omit spec to read, include rev to update. No execution or publication.",
+            "source event",
+            "spec rev",
         ),
         (
             "doctor",
@@ -1035,7 +1043,9 @@ pub fn tools() -> V {
             .split_whitespace()
             .chain(optional.split_whitespace())
         {
-            if key == "roles" {
+            if key == "spec" {
+                props[key] = json!({"type":"object","required":["goal","scope"],"additionalProperties":true});
+            } else if key == "roles" {
                 props[key] = json!({"type":"object","additionalProperties":{"type":"string"}});
             } else {
                 props[key] = json!({"type":if key=="rev"{"integer"}else{"string"}});
@@ -1055,6 +1065,7 @@ pub fn dispatch(f: &Factory, action: &str, b: &V) -> Result<V> {
     server::validate(b, &spec["inputSchema"])?;
     match action {
         "list" => list_all(f),
+        "prepare" => specification::prepare(f,b),
         "doctor" => doctor::inspect(&f.root, b),
         "observe" => observation::record(f, b),
         "status" => status(f, text(&b["job"])?),

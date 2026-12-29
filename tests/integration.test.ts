@@ -257,6 +257,16 @@ test('draft fingerprint, latest trial, pinned revision and idempotent activation
   for (let n = 0; n < 2; n++)
     assert.equal((await request(path + '/publish', { approval: trial.approval })).revision, 1);
   assert.ok((await request(path)).active);
+  const {purpose,inputs,output}=JSON.parse(draft.response);
+  const event={source:'owner',event:'task'};
+  const spec={goal:purpose,criteria:['tickets'],scope:'local',contract:{inputs,output,client:'local',allowed_plans:[id]}};
+  const match=await request('api/factories/prepare',{...event,spec});
+  assert.equal(match.route,'reuse',JSON.stringify(match.candidates));
+  assert.equal(match.candidates[0].plan,id);
+  spec.contract.allowed_plans=[];
+  const denied=await request('api/factories/prepare',{...event,spec,rev:match.rev});
+  assert.equal(denied.route,'adapt');
+  assert.deepEqual(denied.candidates[0].diff,['scope']);
   const health=await request('api/factories/doctor',{agent:'urgent'});
   assert.equal(health.local_ok,true,JSON.stringify(health.checks));
   const args = { name: 'urgent', inputs: JSON.parse(read(sample('input'))) };
@@ -3541,4 +3551,32 @@ test('factory doctor checks one role without executing a job or disclosing priva
   assert.equal(calls.length,1);
   assert.equal(git('rev-parse','HEAD'),before);
   assert.deepEqual((await request('api/factories')).teams[0].jobs,[]);
+});
+
+test('prepared work blocks premature publication and issues each independent attempt once',async t=>{
+  const {request,answers,mcp}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const event={source:'local',event:'case-1'};
+  const spec={goal:'Addition',scope:'project',criteria:['sum'],architecture:'module',
+    contract:{inputs:[],output:'number',client:'local'},budget:2,critical:true,
+    parts:[{id:'sample',result:'simulation',criteria:['sum'],mocks:['input']},
+      {id:'real',result:'sum',criteria:['sum'],after:['sample']}]};
+  let v=mcp('factory_prepare',{...event,spec}).structuredContent;
+  const start=(part:string)=>({team:team.id,message:spec.goal,specification:v.id,part,rev:v.rev});
+  const run='api/factories/start';
+  await request(run,start('real'),400);
+  const owner='api/factories/decision';
+  for(const stage of ['goal','architecture','contract','parts'])
+    v=await request(owner,{id:v.id,rev:v.rev,stage,input:v.inputs[stage]});
+  await request(run,start('sample'),400);
+  v=await request(owner,{id:v.id,rev:v.rev,part:'sample',version:'v1',passed:true,receipt:'probe'});
+  assert.equal(v.delivery_verified,false);
+  const attempt=start('real');
+  const j=await request(run,attempt);
+  assert.match(j.messages[0],/Addition/);
+  await request(run,attempt,409);
+  const active=await request('api/factories/prepare',event);
+  assert.equal(active.current.job,j.id);
+  assert.deepEqual(active.available,[]);
 });
