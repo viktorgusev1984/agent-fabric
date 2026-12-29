@@ -60,7 +60,11 @@ export type Job = Summary & Balance & {
   target?:{repository:string;base:string;merge?:MergePolicy};
   usage?:import('./metrics.js').Report;
   improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];
-  adaptation?:Batch & {specialists?:{title:string;setup:Setup}[];strong_parts?:number[];current:number;parts:string[][];setbacks:number};
+  adaptation?:Batch & {
+    rule_origin?:{scope:string;revision:string;evaluation:number;sources:string[]};
+    learning_version?:number;
+    experience?:{learned:string[]};
+    specialists?:{title:string;setup:Setup}[];strong_parts?:number[];current:number;parts:string[][];setbacks:number};
   team:string;iteration:number;history:Log[];url:string|null;pr:number|null;merged:string;
   files:string[];workers?:Workers;timeline?:Frame[];role_keys?:string[];
 };
@@ -688,4 +692,20 @@ export function assignmentChains(cards:Card[],j?:Job){
   const snapshot=links.some(l=>l.from==='snapshot');
   if(snapshot&&!writers.length)lanes.unshift({title:'Исходные данные',cards:[]});
   return {lanes,links,snapshot};
+}
+
+
+export function ruleDetails(j?:Job){
+  const origin=j?.adaptation?.rule_origin;
+  if(!j||!origin)return;
+  const version=j.adaptation?.learning_version;
+  return {
+    version:version?'Версия '+version+' · оценка №'+origin.evaluation:'Снимок '+origin.revision,
+    scope:'Команда '+j.team.slice(0,8)+' · '+(j.project??j.target?.repository??'основной проект')+' · область '+origin.scope,
+    basis:version?'Согласованное правило действует до замены или отката.':'Подсказка из последних 20 слияний обновляется при новом слиянии.',
+    sources:origin.sources,
+    paths:j.adaptation?.experience?.learned??[],
+    status:'fabric factory-learning '+j.id+' status',
+    cancel:'fabric factory-learning '+j.id+(version?' rollback 0':' pause')+' --rev N'
+  };
 }
