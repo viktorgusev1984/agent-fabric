@@ -46,7 +46,9 @@ export function budgetBadges(b:Balance,now=Date.now()){
     b.reserved_micros?'В резерве · '+providerUnits(b.reserved_micros):''
   ].filter(Boolean);
 }
+type MemoryNote={job:string;seq:number;time:string;role:string;source:'agent'|'merge';text:string;pr:number|null};
 export type Job = Summary & Balance & {
+  project_memory?:{saved:MemoryNote[];inherited:MemoryNote[]};
   lead_model?:string;
   target?:{repository:string;base:string;merge?:MergePolicy};
   usage?:import('./metrics.js').Report;
@@ -74,13 +76,17 @@ export function atFrame(j:Job,f:Frame):Job {
   return {
     id:j.id,team:j.team,title:j.title,rev:f.seq,state:f.state,stage:f.stage,iteration:f.iteration,
     timeline:j.timeline?.filter(e=>e.seq<=f.seq),
+    project_memory:j.project_memory&&{
+      inherited:j.project_memory.inherited,
+      saved:j.project_memory.saved.filter(note=>note.seq<=f.seq)
+    },
     lead_model:j.lead_model,improvement:j.improvement,history,pr:f.pr,url:f.pr?j.url:null,workers:f.workers,role_keys:j.role_keys,
     messages:history.filter(e=>e.role==='owner'&&e.kind!=='recommendation').map(e=>e.text),head:'',merged:'',files:[],
     adaptation:{parts,current:f.completed?.length??0,completed:f.completed,running:f.running,failed:f.failed,depends_on:f.depends_on,setbacks:0}
   };
 }
 
-export type Card = {signal?:Signal;session?:Session;key:string;title:string;status:string;state:string;files:string[];invited:boolean;waitReason?:string;planned?:boolean};
+export type Card = {signal?:Signal;session?:Session;consultation?:string;key:string;title:string;status:string;state:string;files:string[];invited:boolean;waitReason?:string;planned?:boolean};
 export const baselineKey='tester#baseline';
 
 // Describe the assigned work, without exposing prompts or guessing model progress.
@@ -163,7 +169,7 @@ export function liveAction(c:Card,j:Job,signal?:Signal){
       const actions:Record<string,string[]>={read_file:['Читает файл','Прочитал файл'],edit:['Правит файл','Изменил файл'],write_file:['Записывает файл','Записал файл'],grep_search:['Ищет в коде','Проверил код'],glob:['Ищет файлы','Завершил поиск'],list_directory:['Смотрит каталог','Проверил каталог'],todo_write:['Обновляет план','Обновил план']};
       return tool.ok===false?'Сбой · '+tool.name:actions[tool.name]?.[tool.ok?1:0]??tool.name;
     }
-    return {waiting:'Ждёт ответа',generating:'Анализирует',answering:'Формирует ответ',tool:'Вызов инструмента'}[signal.phase];
+    return {waiting:c.consultation?'Ждёт ответа модели':'Ждёт ответа',generating:'Анализирует',answering:'Формирует ответ',tool:'Вызов инструмента'}[signal.phase];
   }
   if(c.key===baselineKey){
     const checked=j.timeline?.some(f=>f.operations?.some(o=>o.role===baselineKey&&o.name==='check'));
@@ -185,6 +191,29 @@ export function liveAction(c:Card,j:Job,signal?:Signal){
 // A numbered tester can participate in both recovery and acceptance.
 export function matchesAssignment(key:string,i:number,stage?:string){
   return !key.startsWith('tester#')||key===baselineKey||!stage||column(stage)===i;
+}
+
+// Workers only describe an open question. The history survives the reply
+// and is already limited to the selected checkpoint in replay.
+export function cardEvents(j:Job,key:string,stage:number){
+  return j.history.filter((e,i)=>{
+    if(e.role!==key&&e.recipient!==key&&!(key==='lead'&&e.kind==='consultation'))return false;
+    if(!key.startsWith('tester#')||key===baselineKey)return true;
+    const frame=j.timeline?.find(f=>f.history_len>i);
+    return matchesAssignment(key,stage,frame?.from??frame?.stage);
+  });
+}
+
+function consultationLabel(j:Job,key:string,stage:number){
+  const events=cardEvents(j,key,stage).filter(e=>e.kind==='consultation');
+  const questions=events.filter(e=>e.role!=='lead').length;
+  if(!questions)return;
+  const label=(key==='lead'?'Обращений · ':'К руководителю · ')+questions;
+  const last=events.at(-1)!;
+  if(last.role!=='lead')return label;
+  // Only the factory-generated increase prefix carries the exact old limits.
+  const change=last.text.match(/\. Повышаю лимит для этого назначения — ((?:вызовы|ходы) \d+ → \d+(?:, ходы \d+ → \d+)?)\./);
+  return label+' · '+(change?.[1]??(key==='lead'?'Ответ дан':'Ответ получен'));
 }
 
 export function latestAssignments(frames:Frame[]){
@@ -425,6 +454,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
   }
   const gate=['','','Ждёт правок','Ждёт общих проверок','Ждёт тестирования','Ждёт одобрения'];
   rows.forEach((row,i)=>row.forEach(c=>{
+    if(j)c.consultation=consultationLabel(j,c.key,i);
     if(c.state||!j)return;
     if(j.state!=='running')c.waitReason=label(j);
     else if(i>=2)c.waitReason=i===active?'В очереди на запуск':gate[i];

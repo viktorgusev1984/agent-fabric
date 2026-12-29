@@ -2441,7 +2441,11 @@ if(option('--max-tool-calls')==='0'){
   emit([{type:'result',subtype:'success',is_error:false,result:JSON.stringify(${JSON.stringify(team)}),stats:{tools:{totalCalls:0}}}]);
   process.exit(0);
 }
-const {assignment,tools,skills}=JSON.parse(input),role=assignment.specialist;
+const {assignment,tools,skills,instruction}=JSON.parse(input),role=assignment.specialist;
+assert.ok(args.includes('--safe-mode'));
+assert.ok(args.includes('save_memory'));
+assert.ok(instruction.includes('save_project_memory'));
+assert.deepEqual(assignment.project_memory,[]);
 const setup=role==='developer'?${JSON.stringify(developer)}:role==='guest#1'?${JSON.stringify(guest)}:null;
 if(setup){
   assert.deepEqual(tools,setup.tools);
@@ -2473,7 +2477,7 @@ if(writer&&!asking){
 }
 const result=asking?JSON.stringify({ask_lead:'Which file?'})
   :consulting?JSON.stringify({action:'advise',message:'Read index.ts'})
-  :lead?JSON.stringify(${JSON.stringify(plan)}):writer?'Fixed addition':JSON.stringify({verdicts:[true],reason:'checked'});
+  :lead?JSON.stringify(${JSON.stringify(plan)}):writer?JSON.stringify({summary:'Fixed addition',save_project_memory:'index.ts owns addition.'}):JSON.stringify({verdicts:[true],reason:'checked'});
 assistant({type:'text',text:result});
 emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_denials:[],result,
   usage:{input_tokens:100,cache_read_input_tokens:50,output_tokens:8}});
@@ -2483,6 +2487,8 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   assert.deepEqual(created.setups.developer,developer);
   const job=await request('api/factories/start',{team:created.id,message:'fix index.ts'});
   const done=await until(job.id,j=>j.state==='merged');
+  assert.ok(done.project_memory.saved.some(n=>n.role==='developer'&&n.source==='agent'&&n.text==='index.ts owns addition.'));
+  assert.ok(done.history.some(e=>e.role==='developer'&&e.text==='Fixed addition'));
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
   const [blocked,edit]=ops.filter((o:any)=>o.role==='developer');
   assert.equal(blocked.session.incidents[0].file,'missing.ts');
@@ -3167,4 +3173,36 @@ test('lead consultation recovers an invalid answer after owner advice without re
   assert.deepEqual(steps[5].context,steps[3].context);
   assert.deepEqual(done.messages,['fix index']);
   assert.equal(done.iteration,1);
+});
+
+test('project memory separates voluntary agent notes from merge evidence and passes both to the next task',async t=>{
+  const {answers,calls,request,until}=await developmentFixture(t);
+  const note='index.ts содержит исходное значение.';
+  const lesson='В index.ts значение fixed проходит проверку.';
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['fixed'],files:['index.ts']},
+    {ask_lead:'Which value?',save_project_memory:note},
+    {action:'advise',message:'Use fixed',save_project_memory:note},
+    {summary:'edit',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},
+    {verdicts:[true],reason:'tested'},
+    {verdicts:[true],reason:lesson},
+    {question:'Which change?'}
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const first=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const done=await until(first.id,j=>j.state==='merged');
+  const {saved,inherited}=done.project_memory;
+  assert.deepEqual(inherited,[]);
+  assert.deepEqual(saved.map(n=>[n.source,n.role,n.text]),[['merge','critic',lesson],['agent','developer',note]]);
+  assert.equal(saved[0].seq,done.rev);
+  assert.ok(saved[1].seq<saved[0].seq);
+  assert.ok(!JSON.stringify(done.timeline).includes(note));
+  assert.ok(!JSON.stringify(done.history).includes(note));
+  const next=await request('api/factories/start',{team:team.id,message:'next change'});
+  const paused=await until(next.id,j=>j.state==='paused');
+  assert.deepEqual(paused.project_memory,{inherited:saved,saved:[]});
+  const prompt=calls.at(-1).messages;
+  assert.match(prompt[0].content,/save_project_memory/);
+  assert.deepEqual(JSON.parse(prompt[1].content).project_memory,[{source:'merge',text:lesson},{source:'agent',text:note}]);
 });

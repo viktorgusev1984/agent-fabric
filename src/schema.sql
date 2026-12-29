@@ -102,6 +102,11 @@ CREATE TABLE IF NOT EXISTS dev_jobs(
   rev INTEGER NOT NULL,state TEXT NOT NULL,doc BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS dev_active ON dev_jobs(team) WHERE state NOT IN ('merged','stopped');
+CREATE TABLE IF NOT EXISTS dev_project_memory(
+  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, job TEXT NOT NULL REFERENCES dev_jobs(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, digest TEXT NOT NULL, doc BLOB NOT NULL, UNIQUE(job,source,digest)
+);
+CREATE INDEX IF NOT EXISTS dev_memory_scope ON dev_project_memory(scope,id);
 CREATE TABLE IF NOT EXISTS dev_improvements(
   id TEXT PRIMARY KEY,team TEXT NOT NULL REFERENCES dev_teams(id),
   source TEXT NOT NULL UNIQUE REFERENCES dev_jobs(id), created INTEGER NOT NULL,

@@ -537,16 +537,18 @@ fn review_return(
         "parts":j.adaptation.parts, "depends_on":j.adaptation.depends_on,
         "completed_parts":j.adaptation.completed.iter().map(|n| n+1).collect::<Vec<_>>(),
     });
-    let (result, op) = meter.measure("lead", "model", || {
+    let (result, op) = meter.model("lead", || {
         let rule = r#"Review the rejection against the criteria and current patch. Give concrete correction instructions and verification steps to the existing assignees. Keep the task together and preserve completed_parts (1-based). Do not change criteria, assignments or scope. Return only {"instructions":"..."} or, if essential information is missing, only {"question":"..."}. Write up to three short sentences in Russian, under 500 characters total. Do not repeat the feedback or include code."#;
         let mut data = json!({"specialist":"lead","brief":t.roles["lead"],"task":request,"context":context});
         let model = j.lead_model(t);
-        let reply = if meter.native(model) {
+        if let Some(notes) = j.memory_context() { data["project_memory"] = notes; }
+        if meter.native(model) {
             data["context"]["files"] = json!(w.recovery_snapshot(&j.files)?);
             developer::inspect(model, &t.setup("lead"), &data, rule, None)
         } else {
             developer::single(model, &t.setup("lead"), &data, rule, None)
-        }?;
+        }
+    }, |reply| {
         let question = reply.get("question").is_some();
         let field = if question { "question" } else { "instructions" };
         let message = text(&reply[field])?.trim();
@@ -1007,8 +1009,11 @@ pub(super) fn step(
     }
     let ask_role =
         |role: &str, instruction: &str, context: V, project: Option<&tempfile::TempDir>| {
-            let data =
+            let mut data =
                 json!({"specialist":role,"brief":t.roles[role],"task":request,"context":context});
+            if let Some(notes) = j.memory_context() {
+                data["project_memory"] = notes;
+            }
             let model = j.lead_model(t);
             if meter.native(model) {
                 developer::inspect(model, &t.setup(role), &data, instruction, project)
@@ -1034,14 +1039,14 @@ pub(super) fn step(
                 .iter()
                 .filter(|p| inventory.contains_key(*p))
                 .collect();
-            let (response, op) = meter.measure("lead", "model", || {
+            let (response, op) = meter.model("lead", || {
                 ask_role(
                     "lead",
                     r#"Use lead_guidance if provided to correct the plan without changing the owner goal. Break the complete owner request, including clarifications, into testable acceptance criteria. Only include observable software behavior requested in owner_messages. Exclude team instructions, delivery process and PR mechanics. Choose only the minimum relevant text files to inspect and edit (up to 110 KB total). Return {"criteria":["..."],"files":["relative/path"]}. For new files use an allowed path. If task.fix_check is present, copy its criteria verbatim in order and omit reproduce. If these criteria do not cover the owner request, ask a question instead. Otherwise decide whether the original task needs a baseline reproduction check before development. For reports of bugs, regressions or instability request it by adding the optional boolean field "reproduce":true. For new features normally omit this field. Decide from the meaning of the owner's request, not keywords. The trusted project check is fixed; never supply commands. Default to a single developer for a complete change including its callers and tests. Neither file count nor past stalls are reasons to split. Each extra assignment starts another CLI. Each developer may edit only their assignment. Native developers can inspect other permitted sources with tools. Only for independent outcomes that can each be verified separately, explicitly group the files by outcome in "parts":[["a"],["b"]] with 2 to 4 non-empty groups covering the selection exactly. Keep each change together with its tests and documentation, including during rework. Never partition by path, size or position. One tester reviews the complete patch by default, regardless of developer count. Only for independent risks requiring separate test reviews, add "parallel_tests":true with multiple parts. For ordered work also supply "depends_on":[[],[],[1,2]] with one list per part, using 1-based part numbers. Independent parts start together. Never introduce a cycle. When strong_available is true you may request a stronger developer via "strong_parts":[1] for difficult assignments, including part 1 for solo work. Omit parts for a single developer. Only for a distinct additional risk, invite up to two independent read-only reviewers via "specialists":[{"title":"short Russian specialty","instructions":"specific review focus","setup":{...}}]. Choose their skills, tools and limits from catalog. Omit if the team covers the risk. If essential information is absent return {"question":"..."}."#,
                     json!({"catalog":specialists::catalog(),"team":t.setups,"strong_available":j.strong.is_some(),"available_bytes":inventory,"previously_split_after_rework":learned,"allowed":allowed,"previous_error":j.feedback}),
                     project.directory.as_ref(),
                 )
-            });
+            }, Ok);
             j.pending_operations.push(op);
             let v = response?;
             if let Some(q) = v["question"].as_str() {

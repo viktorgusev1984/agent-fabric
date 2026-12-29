@@ -26,7 +26,9 @@ pub(super) struct Operation {
     pub(super) session: Option<activity::Session>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    role: String,
+    #[serde(skip)]
+    pub(super) memory: Option<String>,
+    pub(super) role: String,
     name: String,
     elapsed_us: u64,
     tokens: Option<u64>,
@@ -155,6 +157,7 @@ pub(super) fn measure<T>(
         breakdown,
         session: activity::session(),
         error: result.as_ref().err().map(|e| diagnostic(name, e)),
+        memory: None,
         role: role.to_owned(),
         name: name.to_owned(),
         elapsed_us,

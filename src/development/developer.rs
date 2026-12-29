@@ -153,27 +153,48 @@ pub(super) fn write(
     };
     let edits = collect(dir.path(), &files, &dependencies)?;
     outbound::check(&json!(answer))?;
+    let mut structured = provider::object(answer.trim());
+    let note = structured.as_mut().ok().and_then(project_memory::extract);
+    let attach = |mut result: V| {
+        if let Some(note) = note {
+            result["save_project_memory"] = json!(note);
+        }
+        Ok(result)
+    };
     if edits.is_empty() {
-        let request = provider::object(answer.trim())
+        let request = structured
             .context("Нет правок. Ожидался JSON с подтверждением готовности или запросом файлов")?;
         ensure!(
             request.get("files").is_some() || request.get("ask_lead").is_some() || request == json!({"ready":true}),
             "Нет правок или явного подтверждения готовности"
         );
-        return Ok(request);
+        return attach(request);
     }
     ensure!(
-        !provider::object(answer.trim()).is_ok_and(|v| v.get("ask_lead").is_some()),
+        !structured
+            .as_ref()
+            .is_ok_and(|v| v.get("ask_lead").is_some()),
         "Вопрос руководителю нужно задать отдельно от правок"
     );
-    if !draft.is_empty() && edits == *draft && provider::object(answer.trim()).is_ok_and(|v| v == json!({"ready":true})) {
-        return Ok(json!({"summary":"Проверены сохранённые правки.","edits":edits}));
+    if !draft.is_empty()
+        && edits == *draft
+        && structured
+            .as_ref()
+            .is_ok_and(|v| *v == json!({"ready":true}))
+    {
+        return attach(json!({"summary":"Проверены сохранённые правки.","edits":edits}));
     }
+    let summary = match &structured {
+        Ok(v) => v["summary"]
+            .as_str()
+            .context("Нужно краткое описание правки")?,
+        Err(_) => &answer,
+    };
     ensure!(
-        temporary_workers::valid_text(&answer),
+        temporary_workers::valid_text(summary),
         "Нужно краткое описание правки"
     );
-    Ok(json!({"summary":answer,"edits":edits}))
+    attach(json!({"summary":summary,"edits":edits}))
 }
 
 pub(super) fn inspect(

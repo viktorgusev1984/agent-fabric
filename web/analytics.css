@@ -424,7 +424,7 @@ dialog.analytics::backdrop {
   }
   #workspace .task-map {
     min-height: 320px;
-    padding-block: 62px 76px;
+    padding-block: calc(101px + 1.5em) 76px;
     font-size: clamp(13px, 1vw, 16px);
   }
   #workspace .phase > h3 {
@@ -475,7 +475,7 @@ dialog.analytics::backdrop {
   width: 17px;
 }
 
-#workspace #loop {
+#workspace #loop, #workspace .questionTag {
   display: block;
   transform: translate(-50%, -50%);
   border: 1px solid #d6e0f0;
@@ -485,14 +485,31 @@ dialog.analytics::backdrop {
   padding: .38em 1em;
   line-height: 1.3;
 }
+#workspace .questionTag:not(:disabled) {
+  color: #6042a2;
+  background: #f5f1ff;
+  border-color: #b7a3e6;
+  font-size: min(.98em, 14px);
+}
+#workspace .questionTag.pending:not(:disabled) {
+  color: var(--blue);
+  background: #eef4ff;
+  border-color: #88a6fa;
+}
+#workspace .task-map .questionTag.side {
+  writing-mode: vertical-rl;
+  padding: .6em .2em;
+  font-size: 11px;
+}
 #workspace #loop.used {
   border-color: #efbf8d;
   background: #fff6e8;
 }
-#workspace #loop:disabled {
+#workspace #loop:disabled, #workspace .questionTag:disabled {
   opacity: 1;
+  cursor: default;
 }
-#workspace #loop:not(:disabled):hover {
+#workspace #loop:not(:disabled):hover, #workspace .questionTag:not(:disabled):hover {
   text-decoration: underline;
 }
 

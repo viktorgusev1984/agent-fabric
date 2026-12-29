@@ -4,7 +4,7 @@ use super::learning_rules::Rules;
 use super::learning_scope::{FactoryId, Observation, Outcome, OwnerId, ProjectId, Scope};
 use super::*;
 
-fn identity(f: &Factory, j: &Job) -> Result<(OwnerId, Scope)> {
+pub(super) fn identity(f: &Factory, j: &Job) -> Result<(OwnerId, Scope)> {
     ensure!(
         j.improvement.is_none() && !j.policy.is_empty(),
         "Нужна рабочая задача с закреплённой политикой"
