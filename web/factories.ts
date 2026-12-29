@@ -1,6 +1,6 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask,sessionEstimate,turnDetail} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {roleCounts,sessionCounts,TurnFeed,type TurnEvent,cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
+import {ruleDetails,roleCounts,sessionCounts,TurnFeed,type TurnEvent,cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
 import {observed,pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
@@ -83,6 +83,22 @@ function staffing(t:Team,j?:Job){
   const badge=node('strong','Опыт команды · '+(e?.learned.length??0)+' файлов');
   badge.id='learned';
   box.replaceChildren(badge);
+  const rule=ruleDetails(j);
+  if(rule){
+    const pinned=node('div','');
+    pinned.append(node('strong','Подсказка руководителю при запуске · '+rule.version),
+      node('p',rule.scope),node('p',rule.paths.join(' · ')),
+      node('p',rule.basis+' Текущая задача сохраняет свой снимок.'));
+    if(!rule.sources.length)pinned.append(node('p','Источники не записаны.'));
+    for(const id of rule.sources){
+      const link=node('a','Исходная задача #'+id.slice(0,8)) as HTMLAnchorElement;
+      link.href='#'+id;
+      pinned.append(link,node('br',''));
+    }
+    pinned.append(node('p','Для отмены в новых задачах проверьте текущую версию и подставьте значение rev вместо N.'),
+      node('code',rule.status),node('br',''),node('code',rule.cancel));
+    box.prepend(pinned);
+  }
   if(!e?.reviewed){
     box.append(node('p','Опыт появится после анализа завершённых слияний.'));
     return;

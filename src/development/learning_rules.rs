@@ -112,6 +112,26 @@ impl<'a> Rules<'a> {
         Ok(events)
     }
 
+    pub(super) fn provenance(&self, mut version: usize) -> Result<(usize, Vec<u64>)> {
+        let events = self.history()?;
+        while version != 0 {
+            let Some(Event::Version { transition, .. }) = events.get(version - 1) else {
+                bail!("Нет версии правила");
+            };
+            match *transition {
+                Transition::Rollback { target } if target < version => version = target,
+                Transition::Activate { evaluation } if evaluation > 0 && evaluation < version => {
+                    let Some(Event::Evaluation { evidence, .. }) = events.get(evaluation - 1) else {
+                        bail!("Нет оценки правила");
+                    };
+                    return Ok((evaluation, evidence.contributors.clone()));
+                }
+                _ => bail!("Нарушена история правила"),
+            }
+        }
+        Ok((0, Vec::new()))
+    }
+
     pub(super) fn snapshot(&self) -> Result<Snapshot> {
         let (version, rule) = active(&self.history()?);
         Ok(Snapshot {
@@ -333,6 +353,10 @@ mod tests {
         assert_eq!(original.plan(&a, files)?, Plan::Solo);
         assert!(rules.activate(&owner, 5, 1).is_err());
         assert_eq!(rules.rollback(&owner, 5, 2)?, 6);
+        assert_eq!(rules.provenance(5)?, (0, vec![]));
+        assert_eq!(rules.provenance(6)?, rules.provenance(2)?);
+        assert_eq!(rules.provenance(6)?.0, 1);
+        assert!(!rules.provenance(6)?.1.is_empty());
         assert_eq!(rules.snapshot()?.plan(&a, files)?, Plan::Split);
         assert_eq!(reverted.plan(&a, files)?, Plan::Solo);
         let history = rules.history()?;

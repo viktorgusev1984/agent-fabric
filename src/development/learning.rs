@@ -3,6 +3,7 @@
 use super::learning_rules::Rules;
 use super::learning_scope::{FactoryId, Observation, Outcome, OwnerId, ProjectId, Scope};
 use super::*;
+use std::collections::BTreeSet;
 
 pub(super) fn identity(f: &Factory, j: &Job) -> Result<(OwnerId, Scope)> {
     ensure!(
@@ -16,13 +17,58 @@ pub(super) fn identity(f: &Factory, j: &Job) -> Result<(OwnerId, Scope)> {
     Ok((owner, scope))
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct Origin {
+    scope: String,
+    revision: String,
+    evaluation: usize,
+    sources: BTreeSet<String>,
+}
+
+fn number(id: &str) -> Result<u64> {
+    Ok(u64::from_str_radix(&hash(&json!(id))[..13], 16)?)
+}
+
 pub(super) fn pin(f: &Factory, db: &Connection, j: &mut Job) -> Result<()> {
     let (_, scope) = identity(f, j)?;
+    let scope_id = hash(&json!(scope));
     let rules = Rules::open(db, scope)?;
     let snapshot = rules.snapshot()?;
     if snapshot.version() != 0 || rules.is_paused()? {
         j.adaptation.learning_version = Some(snapshot.version());
         j.adaptation.experience.learned = snapshot.paths();
+        j.adaptation.experience.sources.clear();
+    }
+    let experience = &j.adaptation.experience;
+    if !experience.learned.is_empty() {
+        let mut sources: BTreeSet<_> = experience.sources.values().cloned().collect();
+        let mut evaluation = 0;
+        if snapshot.version() != 0 {
+            let (index, contributors) = rules.provenance(snapshot.version())?;
+            evaluation = index;
+            let ids: BTreeSet<_> = contributors.into_iter().collect();
+            let mut query =
+                db.prepare("SELECT id FROM dev_jobs WHERE team=? AND state='merged'")?;
+            let mut rows = query.query([&j.team])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                if ids.contains(&number(&id)?) {
+                    let old = job(db, &id)?;
+                    if old.project == j.project
+                        && old.policy == j.policy
+                        && old.improvement.is_none()
+                    {
+                        sources.insert(id);
+                    }
+                }
+            }
+        }
+        j.adaptation.rule_origin = Some(Origin {
+            scope: scope_id[..12].into(),
+            revision: hash(&json!([experience.learned, sources]))[..12].into(),
+            evaluation,
+            sources,
+        });
     }
     Ok(())
 }
@@ -51,7 +97,7 @@ fn observations(db: &Connection, j: &Job, scope: &Scope) -> Result<Vec<Observati
         {
             continue;
         }
-        let number = u64::from_str_radix(&hash(&json!(old.id))[..13], 16)?;
+        let number = number(&old.id)?;
         rows.push(Observation {
             scope: Some(scope.clone()),
             job: number,
