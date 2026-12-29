@@ -13,7 +13,7 @@ import {
   elapsed,
   closed,
 } from '../dist/metrics.js';
-import { badge, renderTask, tasks, avgSamples, avgLabel, lacksBreakdown, versionTable } from '../dist/analytics.js';
+import { badge, renderTask, tasks, avgSamples, avgLabel, lacksBreakdown, versionTable, openStats, initAnalytics } from '../dist/analytics.js';
 
 const start = Date.UTC(2026, 0, 1);
 const iso = (ms: number) => new Date(start + ms).toISOString();
@@ -694,5 +694,168 @@ test('R48 measurement-date version rows keep no completion metrics', () => {
   assert.ok(html.includes('<th>Выход</th>'));
   for (const absent of ['Сразу', 'С возвратом', 'Известно', 'Принято', 'Медиана', 'P90', 'Ток. / результат']) {
     assert.ok(!html.includes(absent), absent + ' must be absent in measurement-date mode');
+  }
+});
+
+test('R49 the period cost chart keeps the known minimum column and separates the mixed cases', async () => {
+  const global = globalThis as {
+    document?: unknown;
+    fetch?: unknown;
+    localStorage?: unknown;
+    ResizeObserver?: unknown;
+    Element?: unknown;
+  };
+  const realDocument = global.document;
+  const realFetch = global.fetch;
+  const realNow = Date.now;
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const realObserver = global.ResizeObserver;
+  const realElement = global.Element;
+  const node = () => ({
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    hidden: false,
+    disabled: false,
+    clientWidth: 340,
+    showModal: () => {},
+    onclick: null,
+    onchange: null,
+    onkeydown: null,
+    options: [] as { value: string; hidden: boolean; disabled: boolean }[],
+    selectedOptions: [] as { value: string; hidden: boolean; disabled: boolean }[],
+  });
+  const nodes = new Map<string, ReturnType<typeof node>>();
+  const listeners = new Map<string, (e: unknown) => void>();
+  const getElementById = (id: string) => {
+    if (!nodes.has(id)) nodes.set(id, node());
+    return nodes.get(id)!;
+  };
+  const set = (id: string) => getElementById(id);
+  const job = (id: string, offset: number, opOver: object) => ({
+    id,
+    state: 'merged',
+    stage: 'merged',
+    title: 'Новая функция',
+    rev: 1,
+    started: iso(offset),
+    last: iso(offset),
+    category: 'feature',
+    version: null,
+    partial: false,
+    returns: 0,
+    retries: 0,
+    iterations: 1,
+    ops: [{ ...sample, ...opOver }],
+  });
+  // Five intervals: exact 2,00 ₽, known minimum ≥ 20,00 ₽, unknown cost,
+  // measured zero and a 0,50–2,00 ₽ range from the unknown cache share.
+  const jobs = [
+    job('a0', 0, { input_tokens: 10000, cached_tokens: 0, output_tokens: 0, tokens: 10000 }),
+    job('a1', day, { input_tokens: 100000, cached_tokens: 0, output_tokens: null, tokens: null }),
+    job('a2', 2 * day, { input_tokens: null, cached_tokens: null, output_tokens: null, tokens: null }),
+    job('a3', 3 * day, { input_tokens: 0, cached_tokens: 0, output_tokens: 0, tokens: 0 }),
+    job('a4', 4 * day, { input_tokens: 10000, cached_tokens: null, output_tokens: 0, tokens: null }),
+  ];
+  const before = JSON.stringify(jobs);
+  class ElementMock {}
+  try {
+    global.document = {
+      getElementById,
+      addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn),
+    };
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: { getItem: () => JSON.stringify({ show: true, rates: defaults }) },
+    });
+    global.fetch = async () => ({ ok: true, json: async () => ({ team: 'R49-cost', jobs }) });
+    global.ResizeObserver = class { observe() {} };
+    global.Element = ElementMock;
+    Date.now = () => start + 6 * day;
+    set('measure').value = 'price';
+    set('measure').options = [
+      { value: 'price', hidden: false, disabled: false },
+      { value: 'total', hidden: false, disabled: false },
+      { value: 'avg', hidden: false, disabled: false },
+    ];
+    set('measure').selectedOptions = [set('measure').options[0]];
+    set('basis').value = 'date';
+    set('kind').value = 'both';
+    set('period').value = '0';
+    set('sort').value = 'time';
+    initAnalytics(() => {});
+    openStats({ id: 'R49-cost', title: 'Фабрика', jobs }, () => {});
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    const html = nodes.get('plot')!.innerHTML;
+    const foot = nodes.get('trendFoot')!.textContent;
+    const dayLabel = (i: number) =>
+      new Date(start + i * day).toLocaleDateString('ru-RU', {
+        day: '2-digit',
+        month: '2-digit',
+        year: '2-digit',
+        timeZone: 'UTC',
+      });
+    // The accessible label and the tooltip mark the lower bound with ≥ and
+    // show exact amounts without it, distinguishing every mixed case.
+    const labels = ['2,00 ₽', '≥ 20,00 ₽', '—', '0,00 ₽', '0,50–2,00 ₽'];
+    labels.forEach((label, i) => {
+      assert.ok(
+        html.includes('aria-label="' + dayLabel(i) + ' · ' + label + '"'),
+        'bin ' + i + ' accessible label: ' + label,
+      );
+      assert.ok(html.includes('<title>' + dayLabel(i) + ' · ' + label + '</title>'), 'bin ' + i + ' tooltip');
+    });
+    // Column heights: the ≥ 20,00 ₽ bar is the tallest and stands above 2,00 ₽.
+    const groups = new Map(
+      [...html.matchAll(
+        /<g data-bin="(\d+)"[^>]*aria-label="([^"]*)"[^>]*><title>[^<]*<\/title><rect x="[^"]*" y="([\d.]+)" width="[^"]*" height="([\d.]+)"/g,
+      )].map((m) => [m[1], { label: m[2], y: Number(m[3]), height: Number(m[4]) }]),
+    );
+    assert.equal(groups.size, 7);
+    assert.ok(groups.get('1')!.y < groups.get('0')!.y, '≥ 20,00 ₽ column is above 2,00 ₽');
+    assert.ok(groups.get('1')!.height > groups.get('0')!.height);
+    // The scale reaches 20 ₽ instead of capping at the exact 2,00 ₽.
+    assert.ok(html.includes('>20</text>'), 'scale accounts for 20 ₽');
+    // Unknown and measured zero both keep no column, but their labels differ.
+    assert.equal(groups.get('2')!.height, 0);
+    assert.equal(groups.get('3')!.height, 0);
+    // The footnote explains the minimum and keeps the range reason next to it.
+    assert.ok(foot.includes('≥ — известный минимум расходов.'), 'minimum explanation');
+    assert.ok(foot.includes('Доля входных токенов из кэша неизвестна'), 'range reason kept');
+    assert.ok(foot.includes('По известным измерениям.'), 'partial note');
+    // Both bounds of the range stay drawn and the legend keeps both series.
+    assert.ok(html.includes('0,50–2,00 ₽'));
+    assert.ok(nodes.get('chartLegend')!.innerHTML.includes('Минимум · ₽'));
+    assert.ok(nodes.get('chartLegend')!.innerHTML.includes('До максимума · ₽'));
+    // Selecting the interval still opens its breakdown; rendering never
+    // changes the source measurements.
+    const click = new ElementMock() as unknown as {
+      closest: (s: string) => { dataset: Record<string, string> };
+    };
+    click.closest = () => ({ dataset: { bin: '0' } });
+    listeners.get('click')!({ target: click });
+    const dialog = nodes.get('interval')!.innerHTML;
+    assert.ok(dialog.includes(dayLabel(0)), 'interval heading');
+    assert.ok(dialog.includes('data-job="a0"'), 'interval breakdown');
+    // Selecting the ≥ 20,00 ₽ interval opens its breakdown as well.
+    click.closest = () => ({ dataset: { bin: '1' } });
+    listeners.get('click')!({ target: click });
+    const dialog1 = nodes.get('interval')!.innerHTML;
+    assert.ok(dialog1.includes(dayLabel(1)), 'interval heading 1');
+    assert.ok(dialog1.includes('data-job="a1"'), 'interval breakdown 1');
+    assert.equal(JSON.stringify(jobs), before, 'measurements unchanged');
+  } finally {
+    Date.now = realNow;
+    if (realDocument === undefined) delete global.document;
+    else global.document = realDocument;
+    if (realFetch === undefined) Reflect.deleteProperty(globalThis, 'fetch');
+    else global.fetch = realFetch;
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+    if (realObserver === undefined) Reflect.deleteProperty(globalThis, 'ResizeObserver');
+    else global.ResizeObserver = realObserver;
+    if (realElement === undefined) Reflect.deleteProperty(globalThis, 'Element');
+    else global.Element = realElement;
   }
 });
