@@ -498,8 +498,12 @@ test('owner sees project-specific authority and required checks before delivery'
   }
   const local=deliveryTerms({mode:'local'});
   assert.match(local,/L3.*автоматически.*CI не задан/);
+  assert.match(local,/Обязательный удалённый CI не задан/);
   const github=deliveryTerms({mode:'github',timeout_seconds:300,required:[
-    {name:'build',app_id:42,paths:['web/']}
+    {name:'build',app_id:42,paths:['web/']},
+    {name:'lint',app_id:7,paths:['src/']},
+    {name:'integration',app_id:99,paths:['tests/','src/']},
+    {name:'nightly',app_id:3,paths:[]}
   ]});
   assert.match(github,/L3.*build.*App 42.*web\/.*300/);
   // Риск GitHub условен: успешный CI не гарантирует слияние (защита ветки).
@@ -513,7 +517,14 @@ test('owner sees project-specific authority and required checks before delivery'
     assert.match(t,/Риск:/);
     assert.match(t,/выкладка не разрешена/);
   }
-  assert.match(github,/build.*App 42.*web\/.*300 с/);
+  // Все обязательные проверки со своими приложениями, путями и сроком ожидания.
+  const checks:[string,number,string[]][]=[
+    ['build',42,['web/']],['lint',7,['src/']],['integration',99,['tests/','src/']],['nightly',3,[]]
+  ];
+  for(const [name,app,paths] of checks){
+    assert.ok(github.includes(name+' (App '+app+')'+(paths.length?' для '+paths.join(', '):'')),name);
+  }
+  assert.match(github,/· до 300 с/);
 });
 
 test('R21 shows the budget before dispatch and distinguishes unknown from zero',()=>{
