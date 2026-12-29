@@ -2570,7 +2570,8 @@ assert.equal(current,writer&&check?(check.passed?'fixed':'broken'):lead||writer?
 if(consulting)assert.equal(assignment.context.last_tool_error.file,'missing.ts');
 if(writer&&!asking){
   assert.equal(assignment.lead_reply.message,'Read index.ts');
-  assert.ok(instruction.includes('run_tests'));
+  assert.ok(instruction.includes('{"draft":"check"}'));
+  assert.ok(!instruction.includes('run_tests'));
   assert.equal(assignment.test_runs_remaining,check?(check.passed?0:1):2);
   if(check){
     assert.deepEqual(assignment.draft_files,['index.ts']);
@@ -2582,7 +2583,7 @@ if(writer&&!asking){
 }
 const result=asking?JSON.stringify({ask_lead:'Which file?'})
   :consulting?JSON.stringify({action:'advise',message:'Read index.ts'})
-  :writer&&!check?.passed?JSON.stringify({run_tests:true})
+  :writer&&!check?.passed?JSON.stringify({draft:'check'})
   :lead?JSON.stringify(${JSON.stringify(plan)}):writer?JSON.stringify({summary:'Fixed addition',save_project_memory:'index.ts owns addition.'}):JSON.stringify({verdicts:[true],reason:'checked'});
 assistant({type:'text',text:result});
 emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_denials:[],result,
