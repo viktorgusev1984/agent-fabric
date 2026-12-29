@@ -149,25 +149,32 @@ pub(super) struct Parser {
 
 // Nessy can split one turn into thinking, text and tool messages. Only
 // one of them carries non-placeholder counters. Never count tool blocks.
-#[derive(Default)]
-struct TurnUsage {
+#[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct TurnUsage {
     turns: u64,
+    #[serde(rename = "input_tokens")]
     input: u64,
+    #[serde(rename = "output_tokens")]
     output: u64,
+    #[serde(rename = "cached_tokens")]
     cached: Option<u64>,
+    #[serde(rename = "tokens")]
     total: u64,
+    time: String,
 }
 
 impl TurnUsage {
     fn add(mut self, turn: u64, usage: &V) -> Option<Self> {
-        let input = usage["input_tokens"].as_u64()?;
-        let output = usage["output_tokens"].as_u64()?;
+        let input = usage["prompt_tokens"]
+            .as_u64()
+            .or_else(|| usage["input_tokens"].as_u64())?;
+        let output = usage["completion_tokens"]
+            .as_u64()
+            .or_else(|| usage["output_tokens"].as_u64())?;
         if input == 0 || self.turns + 1 != turn {
             return None;
         }
-        let cached = usage["cache_read_input_tokens"]
-            .as_u64()
-            .filter(|&n| n <= input);
+        let cached = overview::cache_hits(usage, true).filter(|&n| n <= input);
         self.cached = if self.turns == 0 {
             cached
         } else {
@@ -178,6 +185,7 @@ impl TurnUsage {
         let total = usage["total_tokens"].as_u64().unwrap_or(input.checked_add(output)?);
         self.total = self.total.checked_add(total)?;
         self.turns = turn;
+        self.time = crate::now();
         Some(self)
     }
 }
@@ -246,7 +254,9 @@ impl Parser {
         Ok(())
     }
     fn start(&self) {
-        activity::publish(self.live, Some(&self.session));
+        let usage = self.usage.as_ref()
+            .filter(|u| u.turns > 0 && self.session.retries == 0);
+        activity::publish(self.live, Some(&self.session), usage);
     }
     fn phase(&mut self, phase: Phase) {
         if self.live != phase {
@@ -298,10 +308,12 @@ impl Parser {
                     self.next_turn = false;
                 }
                 let usage = &msg["usage"];
-                if ["input_tokens", "output_tokens", "total_tokens"]
+                if ["input_tokens", "output_tokens", "total_tokens", "prompt_tokens", "completion_tokens"]
                     .iter().any(|k| usage[*k].as_u64().is_some_and(|n| n > 0))
                 {
                     self.usage = self.usage.take().and_then(|u| u.add(self.session.turns, usage));
+                    // The preceding delta may already have set this phase.
+                    self.start();
                 }
                 for b in list(&msg["content"])? {
                     match b["type"].as_str() {

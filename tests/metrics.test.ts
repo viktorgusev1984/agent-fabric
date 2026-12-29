@@ -291,6 +291,29 @@ test('R45 duration is the boundary difference, not the sum of parallel operation
   assert.equal(elapsed(busy, start + 20000), 20000);
 });
 
+test('Live overlays each active session once, without changing replay or saved measurements', () => {
+  const usage = { ...sample, id:'a', stage:'develop', turns:1, rework:true };
+  const signals = {
+    developer: { phase:'waiting', usage },
+    'developer#2': { phase:'tool', usage:{...usage,id:'b',cached_tokens:null} },
+  };
+  const job = { ...task, state:'running', rev:3, iteration:1, history:[], timeline:[],
+    usage:{...task,ops:[],partial:false} };
+  const live = projection(job,false,signals);
+  assert.equal(live.ops.length,2);
+  assert.equal(totals(live.ops).rework.value,24000);
+  assert.equal(totals(live.ops).cache.missing,1);
+  assert.equal(estimate(live.ops,defaults).partial,true);
+  assert.equal(projection(job,false,signals).ops.length,2);
+  assert.equal(job.usage.ops.length,0);
+  assert.equal(projection(job,true,signals).ops.length,0);
+  assert.equal(projection({...job,state:'paused'},false,signals).ops.length,0);
+  const saved = {...sample,id:'a',role:'developer',tokens:13000,output_tokens:2000};
+  const racing = projection({...job,usage:{...job.usage,ops:[saved]}},false,signals);
+  assert.deepEqual(racing.ops.map(o=>[o.role,o.tokens]),[['developer',13000],['developer#2',12000]]);
+  assert.equal(racing.ops[0].liveTurns,undefined);
+});
+
 test('Live keeps the developer subtotal after a tool limit without usage and explains coverage', () => {
   const global = globalThis as { document?: unknown };
   const document = global.document;
@@ -320,6 +343,18 @@ test('Live keeps the developer subtotal after a tool limit without usage and exp
     assert.equal(badge('developer',1), '1,05–2,70 ₽');
     render([op]);
     assert.equal(badge('developer',1), '2,40 ₽');
+    const active = { ...task, state:'running', rev:1, iteration:1, history:[], timeline:[],
+      usage:{...task,ops:[{...op,id:'old'}],partial:false} };
+    for (const turns of [1,2,2]) {
+      const usage = {id:'new',stage:'develop',rework:false,turns,time:iso(turns),
+        input_tokens:11000*turns,cached_tokens:2000*turns,output_tokens:1000*turns,tokens:12000*turns};
+      renderTask(active,'limit-cost',false,{developer:{phase:'waiting',usage}});
+      const cost = turns===1?'4,80 ₽':'7,20 ₽';
+      assert.equal(badge('developer',1), cost+' · кэш 18,2%');
+      assert.ok(getElementById('liveTotal').innerHTML.includes(cost));
+      assert.ok(getElementById('livePlot').innerHTML.includes(cost));
+      assert.ok(getElementById('liveTotal').innerHTML.includes(((1+turns)*2000).toLocaleString('ru-RU')));
+    }
   } finally {
     global.document = document;
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage);

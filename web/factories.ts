@@ -560,6 +560,10 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   }
   if(setup)box.append(node('p','Навыки · '+setup.skills.join(', ')),node('p','Инструменты · '+setup.tools.join(', ')),node('p','Лимиты · ходов '+setup.max_turns+' · вызовов '+setup.max_tools));
   if(c.signal?.session){
+    const u=c.signal.usage;
+    if(u)box.append(node('p','Текущий сеанс · учтено ходов '+u.turns+
+      ' · вход '+u.input_tokens.toLocaleString('ru')+' · из кэша '+(u.cached_tokens?.toLocaleString('ru')??'—')+
+      ' · выход '+u.output_tokens.toLocaleString('ru')));
     box.append(node('p',toolTrace(c.signal.session)));
     for(const e of c.signal.session.incidents??[])box.append(node('p',new Date(e.time).toLocaleTimeString('ru')+' · '+incidentText(e)));
   }
@@ -667,16 +671,16 @@ function paint(animate:boolean|Frame=false){
   el('mapTask').title=el('mapTask').textContent;
   staffing(t,j);
   renderMemory(j,rows);
-  renderTask(j,t.id,replay);
+  const live=mode==='current'&&j?.state==='running'&&!refreshError;
+  const current=live?(t.jobs.find(x=>x.id===j.id)??t.improvements?.find(x=>x.id===j.id)):undefined;
+  const activity=current?.rev===j?.rev?current?.activity:undefined;
+  renderTask(j,t.id,replay,activity);
   if(replay)conversation(t,j,true);
   const used=j?.history.some(e=>e.kind==='experience');
   el('applied').hidden=!used;
   el('learning').hidden=replay;
   el('briefs').parentElement!.hidden=replay;
   el('briefs').replaceChildren(...Object.entries(t.roles).map(([id,brief])=>node('p',(names[id]??id)+' — '+brief)));
-  const live=mode==='current'&&j?.state==='running'&&!refreshError;
-  const current=live?(t.jobs.find(x=>x.id===j.id)??t.improvements?.find(x=>x.id===j.id)):undefined;
-  const activity=current?.rev===j?.rev?current?.activity:undefined;
   if(j)rows.forEach((row,i)=>row.forEach(card=>{
     if(live&&card.state==='active'){
       card.signal=activity?.[card.key];
