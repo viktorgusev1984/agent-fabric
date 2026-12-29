@@ -11,6 +11,7 @@ mod context_guard;
 mod cycle;
 mod delivery;
 mod developer;
+mod evaluator;
 pub(crate) mod dispatch;
 pub(crate) mod learning;
 mod learning_eval;
@@ -47,6 +48,8 @@ struct Policy {
     base: String,
     paths: Vec<String>,
     check: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    check_inputs: Vec<String>,
     #[serde(default)]
     git_auth: bool,
     #[serde(default)]
@@ -86,6 +89,10 @@ fn validate_policy(p: &Policy) -> Result<()> {
     if let Some(budget) = p.budget {
         budget.validate()?;
     }
+    ensure!(
+        p.check_inputs.len() <= 32 && p.check_inputs.iter().all(|path| Path::new(path).is_absolute()),
+        "Для зависимостей проверки нужны абсолютные пути, не более 32"
+    );
     for (id, suite) in &p.fix_checks {
         suite.validate(id)?;
     }
@@ -164,6 +171,8 @@ struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resources: Option<Policy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    evaluator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     strong: Option<V>,
     #[serde(default)]
     updated_base: bool,
@@ -213,9 +222,8 @@ impl Job {
         let scope = projects::scope(&t.id, project.as_deref(), &digest);
         let strong = orchestration::strong_profile()?;
         let mut profile = analytics::Profile::new(t, p)?;
-        if let Some(client) = &strong {
-            profile.version = Some(hash(&json!([profile.version, client]))[..12].to_owned());
-        }
+        let evaluator = evaluator::fingerprint(t, p, strong.as_ref())?;
+        profile.version = Some(hash(&json!([profile.version, evaluator]))[..12].to_owned());
         Ok(Self {
             memory: None,
             profile,
@@ -233,6 +241,7 @@ impl Job {
             policy: digest,
             project,
             resources: Some(p.clone()),
+            evaluator: Some(evaluator),
             strong,
             updated_base: false,
             rev: 0,
@@ -1058,6 +1067,7 @@ mod tests {
             merge: None,
             protected: vec![],
             max_iterations: None,
+            check_inputs: vec![],
             fix_checks: BTreeMap::new(),
             budget: None,
             exclude: vec!["src/private/".into(), "src/local.rs".into()],
@@ -1123,6 +1133,7 @@ mod tests {
             merge: None,
             protected: vec![],
             max_iterations: None,
+            check_inputs: vec![],
             fix_checks: BTreeMap::new(),
             budget: None,
             exclude: vec![],
@@ -1208,6 +1219,7 @@ mod tests {
             merge: None,
             protected: vec![],
             max_iterations: None,
+            check_inputs: vec![],
             fix_checks: BTreeMap::new(),
             budget: None,
             exclude: vec![],

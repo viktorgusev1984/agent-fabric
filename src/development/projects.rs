@@ -235,6 +235,7 @@ fn authorize(
             && j.resources.as_ref().is_none_or(|saved| saved == &p),
         "Назначение или права проекта изменились"
     );
+    evaluator::verify(t, &p, j)?;
     Ok(p)
 }
 

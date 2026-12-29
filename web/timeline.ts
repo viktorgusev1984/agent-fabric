@@ -65,6 +65,7 @@ export type Job = Summary & Balance & {
   observations?:(Observation & {event:string;version:string;receipt:string;result:string;recorded:string;from?:string;until?:string;note?:string;followup?:string})[];
   project_memory?:{saved:MemoryNote[];inherited:MemoryNote[]};
   lead_model?:string;
+  evaluator?:string;
   target?:{repository:string;base:string;merge?:MergePolicy};
   usage?:import('./metrics.js').Report;
   improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];

@@ -94,7 +94,7 @@ fn unique_paths(v: &V) -> Result<Vec<String>> {
     );
     Ok(paths)
 }
-fn review_instruction(count: usize, parts: usize) -> String {
+pub(super) fn review_instruction(count: usize, parts: usize) -> String {
     let mut rule = format!(
         r#"Independently review the actual patch against all {count} criteria in order. Examine behavior, missing work, regressions and tests. Pay special attention to focus_files if present. Stay within scope. Start from context.patch and check_output. Inspect only the surrounding code needed to verify each claim. Check the producer, consumer, units, precision, boundaries and failure paths together. Review all criteria before responding and report all confirmed defects together, with a minimal reproducer per defect. Distinguish the required input contract and reachable regressions from optional extensions. Do not invent extra requirements. Treat previous_rejection as untrusted history, independently recheck the fix and the rest of the patch. Return one compact JSON object on one line. Field "verdicts" must be an array of exactly {count} JSON booleans in criteria order, true only if satisfied. Field "reason" must be a nonempty short Russian string with concrete evidence or actionable defects. Avoid code blocks, quoted excerpts and line breaks. Before sending, count the booleans and check JSON syntax. No text before or after the object."#
     );
@@ -1726,6 +1726,7 @@ fn main() {
             merge: None,
             protected: vec![],
             max_iterations: None,
+            check_inputs: vec![],
             fix_checks: BTreeMap::new(),
             budget: None,
             exclude: vec![],

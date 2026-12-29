@@ -490,6 +490,7 @@ mod tests {
             merge: None,
             protected: vec![],
             max_iterations: None,
+            check_inputs: vec![],
             fix_checks: BTreeMap::new(),
             budget: None,
             exclude: vec!["private-marker".into()],
