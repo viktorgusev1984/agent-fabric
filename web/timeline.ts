@@ -57,6 +57,7 @@ type MemoryNote={job:string;seq:number;time:string;role:string;source:'agent'|'m
 export type Job = Summary & Balance & {
   project_memory?:{saved:MemoryNote[];inherited:MemoryNote[]};
   lead_model?:string;
+  evaluator?:string;
   target?:{repository:string;base:string;merge?:MergePolicy};
   usage?:import('./metrics.js').Report;
   improvement?:{source:string;auto_merge:boolean};head:string;patch?:string;messages:string[];

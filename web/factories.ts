@@ -912,6 +912,7 @@ btn('navigation').onclick=()=>{
 };
 function showBadges(j?:Job){
   const values=j?['Итерация '+j.iteration,...budgetBadges(j),(j.merged||j.head)?.slice(0,8)]:[];
+  if(j?.evaluator)values.push("Проверка · "+j.evaluator.slice(0,12));
   if(j?.improvement)values.push(j.improvement.auto_merge?j.target?.merge?.mode==='manual'?'Слияние владельцем':'Автослияние в GitHub включено':'Только локальный коммит');
   el('badges').replaceChildren(...values.filter(Boolean).map(s=>node('span',s)));
 }

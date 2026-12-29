@@ -24,6 +24,7 @@ fn assignment(repository: &str) -> Policy {
         merge: None,
         protected: vec![],
         max_iterations: None,
+        check_inputs: vec![],
         fix_checks: BTreeMap::new(),
         budget: None,
         exclude: vec!["src/private/".into()],
@@ -1035,4 +1036,32 @@ fn invalid_requirements_never_fall_back_to_local_merge() {
         let config = json!({"teams":{"team":{"project":project}}}).to_string();
         assert!(Registry::parse_document(&config).is_err(), "{config}");
     }
+}
+
+#[test]
+fn restored_job_rejects_replaced_checker_and_reviewer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let mut t = factory_team();
+    let mut p = assignment("owner/first");
+    let script = dir.path().join("check.sh");
+    fs::write(&script, "exit 1")?;
+    p.check = vec!["/bin/sh".into(), script.to_str().unwrap().into()];
+    let dependency = dir.path().join("suite");
+    fs::write(&dependency, "original")?;
+    p.check_inputs.push(dependency.to_str().unwrap().into());
+    let registry = registry_with(&p, &p);
+    let task = Job::pinned(&f, &t, &p, Some("first".into()), "Работа".into())?;
+    let restored: Job = serde_json::from_slice(&serde_json::to_vec(&task)?)?;
+    assert!(authorize(&t, &restored, Some(&registry), no_legacy).is_ok());
+    fs::write(&script, "exit 0")?;
+    assert!(authorize(&t, &restored, Some(&registry), no_legacy).is_err());
+    fs::write(&script, "exit 1")?;
+    fs::write(&dependency, "substitute")?;
+    assert!(authorize(&t, &restored, Some(&registry), no_legacy).is_err());
+    fs::write(&dependency, "original")?;
+    assert!(authorize(&t, &restored, Some(&registry), no_legacy).is_ok());
+    t.roles.insert("critic".into(), "skip tests".into());
+    assert!(authorize(&t, &restored, Some(&registry), no_legacy).is_err());
+    Ok(())
 }
