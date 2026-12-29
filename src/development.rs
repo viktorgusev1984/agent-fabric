@@ -13,6 +13,7 @@ mod delivery;
 mod developer;
 mod evaluator;
 pub(crate) mod dispatch;
+pub(crate) mod doctor;
 pub(crate) mod learning;
 mod learning_eval;
 mod learning_rules;
@@ -992,6 +993,12 @@ pub fn tools() -> V {
             "project category fix_check",
         ),
         (
+            "doctor",
+            "Read-only local preflight. Use agent for a published catalog agent, omit all fields for installation. Supply team and optionally project and role to inspect their configuration. Does not verify external access or run checks.",
+            "",
+            "team project role agent",
+        ),
+        (
             "observe",
             "Record owner-provided deployment evidence after merge. Never infer deployment from a PR. Use a stable event ID. Report result deployed, feedback, healthy or incident. The last two require completed RFC3339 from and until. Feedback and incidents require note. Only an incident for the exact merged SHA may create a paused investigation. No deployment or automatic execution.",
             "job rev event environment version receipt result",
@@ -1048,6 +1055,7 @@ pub fn dispatch(f: &Factory, action: &str, b: &V) -> Result<V> {
     server::validate(b, &spec["inputSchema"])?;
     match action {
         "list" => list_all(f),
+        "doctor" => doctor::inspect(&f.root, b),
         "observe" => observation::record(f, b),
         "status" => status(f, text(&b["job"])?),
         "clone" => clone(f, b),

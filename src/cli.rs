@@ -45,6 +45,17 @@ impl RunOptions {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Проверить локальную установку, команду или роль без запуска и записи
+    Doctor {
+        #[arg(long, visible_alias="factory")]
+        team: Option<String>,
+        #[arg(long, conflicts_with="team")]
+        agent: Option<String>,
+        #[arg(long, requires="team")]
+        project: Option<String>,
+        #[arg(long, requires="team")]
+        role: Option<String>,
+    },
     /// Сравнить черновик с активной версией без публикации и доставки
     Experiment {
         candidate: String,
@@ -412,6 +423,14 @@ fn open_factory(home: PathBuf) -> Result<Factory> {
 pub fn run() -> Result<i32> {
     use Command::*;
     let cli = Cli::parse();
+    // Factory::open initializes a database, even for an empty home.
+    if let Doctor { team, agent, project, role } = &cli.command {
+        let mut args = json!({"team":team,"agent":agent,"project":project,"role":role});
+        args.as_object_mut().unwrap().retain(|_, value| !value.is_null());
+        let report = development::doctor::inspect(&cli.home, &args)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(if report["local_ok"] == true { 0 } else { 1 });
+    }
     let f = open_factory(cli.home)?;
     let version = || engine::active(&f.db()?);
     let catalog = |action: &str, id: &str, b: V| catalog::handle(&f, action, id, &b);
@@ -424,6 +443,7 @@ pub fn run() -> Result<i32> {
         Ok(r)
     };
     let result = match cli.command {
+        Doctor { .. } => unreachable!(),
         Experiment {
             candidate,
             suite,

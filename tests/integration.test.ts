@@ -257,6 +257,8 @@ test('draft fingerprint, latest trial, pinned revision and idempotent activation
   for (let n = 0; n < 2; n++)
     assert.equal((await request(path + '/publish', { approval: trial.approval })).revision, 1);
   assert.ok((await request(path)).active);
+  const health=await request('api/factories/doctor',{agent:'urgent'});
+  assert.equal(health.local_ok,true,JSON.stringify(health.checks));
   const args = { name: 'urgent', inputs: JSON.parse(read(sample('input'))) };
   await request('api/agents/invoke', args, 422);
   await request('api/agents/invoke', { ...args, expected: 'obsolete' }, 409);
@@ -3512,4 +3514,30 @@ test('intake reserves slots and conflicting writers wait while independent work 
     await until(hold.id,j=>j.state==='paused');
     await until(later.id,j=>j.state==='paused');
   }finally{release()}
+});
+
+test('factory doctor checks one role without executing a job or disclosing private paths',async t=>{
+  const {request,answers,calls,mcp,policy,git}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const args={team:team.id,role:'tester'};
+  const before=git('rev-parse','HEAD');
+  const report=await request('api/factories/doctor',args);
+  assert.equal(report.local_ok,true,JSON.stringify(report.checks));
+  assert.deepEqual(Object.keys(report.roles),['tester']);
+  assert.ok(report.unknown.length);
+  const copy=mcp('factory_doctor',args).structuredContent;
+  assert.ok(Date.parse(copy.at));
+  assert.deepEqual({...copy,at:report.at},report);
+  assert.equal((await request('api/factories/doctor',{agent:'absent'})).local_ok,false);
+  const config=JSON.parse(readFileSync(policy,'utf8'));
+  config.check=['/private/missing/private-check-name'];
+  writeFileSync(policy,JSON.stringify(config));
+  const invalid=await request('api/factories/doctor',args);
+  assert.equal(invalid.local_ok,false);
+  assert.ok(invalid.checks.some((c:any)=>!c.ok&&c.action));
+  assert.doesNotMatch(JSON.stringify(invalid),/private-check-name/);
+  assert.equal(calls.length,1);
+  assert.equal(git('rev-parse','HEAD'),before);
+  assert.deepEqual((await request('api/factories')).teams[0].jobs,[]);
 });
