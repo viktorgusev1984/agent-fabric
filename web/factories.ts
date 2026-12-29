@@ -886,7 +886,22 @@ function overview(){
       items.push(group);
     }
   }
-  panel.replaceChildren(...items,...cards);
+  // Компактные группы активных обычных задач по командам — быстрый переход к запущенным задачам.
+  const runningGroups:HTMLElement[]=[];
+  for(const t of teams){
+    const active=t.jobs.filter(j=>j.state==='running');
+    if(!active.length)continue;
+    const group=node('div','','pausedGroup');
+    group.append(node('strong',t.title));
+    for(const j of active){
+      const task=node('button','');
+      task.append(node('strong',j.title),node('small',label(j)));
+      task.onclick=()=>navigate(j.id);
+      group.append(task);
+    }
+    runningGroups.push(group);
+  }
+  panel.replaceChildren(...items,...cards,...runningGroups);
 }
 btn('allTeams').onclick=()=>showPanel(el('overview').hidden?'overview':'diagram');
 btn('statistics').onclick=()=>showPanel(el('statsPanel').hidden?'statsPanel':'diagram');

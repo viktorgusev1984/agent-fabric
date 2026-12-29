@@ -380,6 +380,16 @@ test('Live keeps the developer subtotal after a tool limit without usage and exp
       const cost = turns===1?'4,80 ₽':'7,20 ₽';
       assert.match(turnDetail(usage),new RegExp('Ход '+turns+' · '+(turns===1?'2,40':'4,80')+' ₽'));
       assert.match(turnDetail({...usage,cached_tokens:null}),/из кэша —/);
+      const parts = turns===1
+        ? 'Вход без кэша 1,80 ₽ · Вход из кэша 0,10 ₽ · Выход 0,50 ₽'
+        : 'Вход без кэша 3,60 ₽ · Вход из кэша 0,20 ₽ · Выход 1,00 ₽';
+      assert.ok(turnDetail(usage).endsWith(parts), 'три стоимости по текущим ставкам после прежнего текста');
+      assert.ok(turnDetail(usage).includes('Ход '+turns+' · '+(turns===1?'2,40':'4,80')+' ₽'), 'общая сумма сохранена');
+      const unknown = turnDetail({...usage,cached_tokens:null});
+      assert.equal(unknown, 'Ход '+turns+' · '+(turns===1?'1,05–2,70 ₽':'2,10–5,40 ₽')+
+        ' · вход '+(11000*turns).toLocaleString('ru-RU')+' · из кэша — · выход '+
+        (1000*turns).toLocaleString('ru-RU'), 'неизвестный кэш: прежний диапазон и «из кэша —»');
+      assert.ok(!/Вход без кэша|Вход из кэша|Выход /.test(unknown), 'без разбивки при неизвестном кэше');
       assert.equal(badge('developer',1), cost+' · кэш роли 18,2%');
       assert.ok(getElementById('liveTotal').innerHTML.includes(cost));
       assert.ok(getElementById('livePlot').innerHTML.includes(cost));
@@ -393,6 +403,31 @@ test('Live keeps the developer subtotal after a tool limit without usage and exp
     }
     render([{...op,ok:false,partial_tokens:true}]);
     assert.equal(badge('developer',1), '≥ 2,40 ₽');
+    const base = {id:'new',stage:'develop',rework:false,turns:1,time:iso(1),
+      input_tokens:11000,cached_tokens:2000,output_tokens:1000,tokens:12000};
+    assert.equal(turnDetail({...base,cached_tokens:0}),
+      'Ход 1 · 2,70 ₽ · вход '+(11000).toLocaleString('ru-RU')+' · из кэша 0 · выход '+
+      (1000).toLocaleString('ru-RU')+' · Вход без кэша 2,20 ₽ · Вход из кэша 0,00 ₽ · Выход 0,50 ₽',
+      'нулевой кэш известен, стоимость части 0,00 ₽');
+    assert.equal(turnDetail({...base,input_tokens:0,cached_tokens:0,output_tokens:0,tokens:0}),
+      'Ход 1 · 0,00 ₽ · вход 0 · из кэша 0 · выход 0 · Вход без кэша 0,00 ₽ · Вход из кэша 0,00 ₽ · Выход 0,00 ₽',
+      'нулевые токены дают 0,00 ₽ во всех частях');
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable:true, value:{ getItem:()=>JSON.stringify({show:true,rates:[0,50,500,...defaults.slice(3)]}) },
+    });
+    renderTask(active,'zero-rate',false,{developer:{phase:'waiting',usage:base}});
+    assert.equal(turnDetail(base),
+      'Ход 1 · 0,60 ₽ · вход '+(11000).toLocaleString('ru-RU')+' · из кэша '+(2000).toLocaleString('ru-RU')+
+      ' · выход '+(1000).toLocaleString('ru-RU')+' · Вход без кэша 0,00 ₽ · Вход из кэша 0,10 ₽ · Выход 0,50 ₽',
+      'нулевая ставка части показывается как 0,00 ₽');
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable:true, value:{ getItem:()=>JSON.stringify({show:false,rates:defaults}) },
+    });
+    renderTask(active,'no-cash',false,{developer:{phase:'waiting',usage:base}});
+    assert.equal(turnDetail(base),
+      'Ход 1 · вход '+(11000).toLocaleString('ru-RU')+' · из кэша '+(2000).toLocaleString('ru-RU')+
+      ' · выход '+(1000).toLocaleString('ru-RU'),
+      'без денежной оценки нет суммы и разбивки');
   } finally {
     global.document = document;
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
