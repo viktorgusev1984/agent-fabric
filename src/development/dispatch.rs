@@ -3,6 +3,10 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
+pub(super) const WORKERS: usize = 4;
+const CI_LIMIT: usize = 2;
+const REVIEW_LIMIT: usize = 2;
+
 #[derive(Default, Clone)]
 pub(crate) struct Index(Arc<Mutex<HashMap<String, Entry>>>);
 
@@ -17,7 +21,8 @@ pub(super) struct Entry {
     title: String,
     project: Option<String>,
     destination: String,
-    check_since: i64,
+    files: Vec<String>,
+    stage_since: i64,
     manual_until: Option<i64>,
     paused_since: Option<String>,
     pr: Option<u64>,
@@ -32,11 +37,11 @@ impl Entry {
             let t = team(db, &j.team)?;
             projects::project_key(&t.repository, &t.base)
         };
-        let check_since = j
+        let stage_since = j
             .timeline
             .iter()
             .rev()
-            .take_while(|frame| frame.stage == Stage::Check)
+            .take_while(|frame| frame.stage == j.stage)
             .last()
             .and_then(|frame| DateTime::parse_from_rfc3339(&frame.time).ok())
             .map_or(0, |time| time.timestamp_millis());
@@ -87,7 +92,8 @@ impl Entry {
             state: j.state,
             after: j.after,
             destination,
-            check_since,
+            files: j.files,
+            stage_since,
             manual_until,
             paused_since,
             pr: j.pr,
@@ -106,8 +112,109 @@ impl Entry {
         self.state == "running"
     }
 
-    pub fn waiting_for<'a>(&self, queue: &'a [Self], now: i64) -> Option<&'a Self> {
-        if self.stage != Stage::Check || !self.running() || self.budget.expired() {
+    fn fresh(&self) -> bool {
+        self.stage == Stage::Plan && self.rev == 1
+    }
+
+    fn admission<'a>(&self, queue: &'a [Self]) -> Option<(&'a Self, &'static str)> {
+        let active = queue.iter().filter(|e| e.running() && !e.fresh());
+        let mut ci = active
+            .clone()
+            .filter(|e| matches!(e.stage, Stage::Check | Stage::Merge));
+        if let Some(owner) = ci.nth(CI_LIMIT - 1) {
+            return Some((owner, "ci"));
+        }
+        let mut review = active
+            .clone()
+            .filter(|e| matches!(e.stage, Stage::Test | Stage::Critic | Stage::Publish));
+        if let Some(owner) = review.nth(REVIEW_LIMIT - 1) {
+            return Some((owner, "review"));
+        }
+        // Reserve slots for earlier submissions even before a worker checkpoints
+        // their first plan. Resumes and retries never compete for admission.
+        let earlier = queue
+            .iter()
+            .take_while(|e| e.id != self.id)
+            .filter(|e| e.running() && e.fresh());
+        active
+            .chain(earlier)
+            .nth(WORKERS - 1)
+            .map(|e| (e, "capacity"))
+    }
+
+    fn conflict<'a>(&self, queue: &'a [Self], now: i64) -> Option<(&'a Self, &str)> {
+        let delivery = queue.iter().filter(|e| {
+            (e.running() && (Stage::Check..=Stage::Merge).contains(&e.stage))
+                || e.manual_until.is_some_and(|until| now < until)
+        });
+        let earlier = queue
+            .iter()
+            .take_while(|e| e.id != self.id)
+            .filter(|e| e.running() && e.stage == Stage::Develop);
+        for owner in delivery
+            .chain(earlier)
+            .filter(|e| e.destination == self.destination)
+        {
+            for path in &self.files {
+                let key = task_graph::path_key(path);
+                if owner.files.iter().any(|other| {
+                    let other = task_graph::path_key(other);
+                    key.starts_with(&other) || other.starts_with(&key)
+                }) {
+                    return Some((owner, path));
+                }
+            }
+        }
+        None
+    }
+
+    // Queue snapshots alone cannot exclude a worker that is already writing,
+    // a resumed earlier job or a background improvement in another process.
+    pub fn claim_writes(&self, f: &Factory) -> Result<Option<Vec<Claim>>> {
+        let mut locks = Vec::new();
+        if self.stage == Stage::Develop && !self.budget.expired() {
+            let mut paths = BTreeMap::new();
+            for path in &self.files {
+                let key = task_graph::path_key(path);
+                for ancestor in key
+                    .ancestors()
+                    .skip(1)
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    paths.entry(ancestor.to_owned()).or_insert(true);
+                }
+                paths.insert(key, false);
+            }
+            for (path, shared) in paths {
+                let name = format!("write/{}/{}", self.destination, path.display());
+                let Some(lock) = claim_resource(f, &name, shared)? else {
+                    return Ok(None);
+                };
+                locks.push(lock);
+            }
+        }
+        Ok(Some(locks))
+    }
+
+    fn blocked<'a>(
+        &self,
+        queue: &'a [Self],
+        now: i64,
+    ) -> Option<(&'a Self, &'static str, Option<&str>)> {
+        if !self.running() || self.budget.expired() {
+            return None;
+        }
+        if self.fresh() {
+            return self
+                .admission(queue)
+                .map(|(owner, reason)| (owner, reason, None));
+        }
+        if self.stage == Stage::Develop {
+            return self
+                .conflict(queue, now)
+                .map(|(owner, path)| (owner, "resource", Some(path)));
+        }
+        if self.stage != Stage::Check {
             return None;
         }
         // Later stages own the branch until delivery or rework. At Check use
@@ -119,8 +226,12 @@ impl Entry {
                 (e.running() && (Stage::Check..=Stage::Merge).contains(&e.stage))
                     || e.manual_until.is_some_and(|until| now < until)
             })
-            .min_by_key(|e| (std::cmp::Reverse(e.stage), e.check_since))?;
-        (owner.id != self.id).then_some(owner)
+            .min_by_key(|e| (std::cmp::Reverse(e.stage), e.stage_since))?;
+        (owner.id != self.id).then_some((owner, "acceptance", None))
+    }
+
+    pub fn waiting_for<'a>(&self, queue: &'a [Self], now: i64) -> Option<&'a Self> {
+        self.blocked(queue, now).map(|wait| wait.0)
     }
 
     pub fn view(&self, db: &Connection, queue: &[Self], now: i64) -> Result<V> {
@@ -135,13 +246,18 @@ impl Entry {
         if let Some(since) = &self.paused_since {
             v["paused_since"] = json!(since);
         }
-        if let Some(owner) = self.waiting_for(queue, now) {
-            v["waiting_for"] = json!({"id":owner.id,"pr":owner.pr});
+        if let Some((owner, reason, path)) = self.blocked(queue, now) {
+            v["waiting_for"] = json!({"id":owner.id,"pr":owner.pr,"reason":reason,"path":path});
+            // Only initial intake has an unambiguous start of waiting. Once
+            // admitted, time on a stage can include active model work.
+            if self.fresh() && self.stage_since > 0 {
+                v["waiting_for"]["seconds"] = json!((now - self.stage_since / 1000).max(0));
+            }
         }
         Ok(v)
     }
 
-    pub fn claim_check(&self, f: &Factory, db: &Connection) -> Result<Option<fs::File>> {
+    pub fn claim_check(&self, f: &Factory, db: &Connection) -> Result<Option<Claim>> {
         let Some(lock) = claim_job(f, &format!("acceptance/{}", self.destination))? else {
             return Ok(None);
         };
@@ -196,7 +312,8 @@ mod tests {
             project: None,
             budget: Default::default(),
             destination: projects::project_key("Owner/Repo.git", "main"),
-            check_since: 0,
+            files: vec![],
+            stage_since: 0,
             manual_until: None,
             paused_since: None,
             pr: None,
@@ -245,7 +362,7 @@ mod tests {
         assert!(first.waiting_for(&queue, 1).is_none());
         assert_eq!(second.waiting_for(&queue, 1).unwrap().id, "first");
         assert!(other.waiting_for(&queue, 1).is_none());
-        queue[0].check_since = 100;
+        queue[0].stage_since = 100;
         assert!(second.waiting_for(&queue, 1).is_none());
         assert_eq!(first.waiting_for(&queue, 1).unwrap().id, "second");
         for stage in [Stage::Test, Stage::Critic, Stage::Publish, Stage::Merge] {
@@ -264,5 +381,64 @@ mod tests {
         assert!(first.waiting_for(&queue, 90).is_none());
         queue[1] = entry("second", Stage::Develop);
         assert!(first.waiting_for(&queue, 1).is_none());
+    }
+
+    #[test]
+    fn only_initial_plans_queue_for_capacity() {
+        let mut jobs: Vec<_> = (0..6)
+            .map(|id| entry(&id.to_string(), Stage::Plan))
+            .collect();
+        for (i, job) in jobs.iter().enumerate() {
+            assert_eq!(job.blocked(&jobs, 0).is_none(), i < WORKERS);
+        }
+        jobs[0].state = "paused".into();
+        assert!(jobs[4].blocked(&jobs, 0).is_none());
+        assert_eq!(jobs[5].blocked(&jobs, 0).unwrap().1, "capacity");
+        for (stage, reason) in [(Stage::Check, "ci"), (Stage::Critic, "review")] {
+            jobs[1].stage = stage;
+            jobs[2].stage = stage;
+            assert_eq!(jobs[3].blocked(&jobs, 0).unwrap().1, reason);
+            let mut answer = jobs[3].clone();
+            answer.rev = 2;
+            assert!(answer.blocked(&jobs, 0).is_none());
+            assert!(jobs[1].blocked(&jobs, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn writers_in_different_teams_respect_path_boundaries() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let f = Factory::open(home.path().into())?;
+        let mut first = entry("first", Stage::Develop);
+        first.files = vec!["src/Module".into()];
+        let mut second = entry("second", Stage::Develop);
+        second.team = "another".into();
+        second.files = vec!["src/module/a".into()];
+        let mut queue = [first.clone(), second.clone()];
+        let (owner, reason, path) = second.blocked(&queue, 0).unwrap();
+        assert_eq!(
+            (owner.id.as_str(), reason, path),
+            ("first", "resource", Some("src/module/a"))
+        );
+        let locks = first.claim_writes(&f)?.unwrap();
+        assert!(second.claim_writes(&f)?.is_none());
+        let mut other = second.clone();
+        other.files = vec!["src/modules".into()];
+        assert!(other.claim_writes(&f)?.is_some());
+        assert!(other.waiting_for(&queue, 0).is_none());
+        other.files = first.files.clone();
+        other.destination = projects::project_key("owner/repo", "dev");
+        assert!(other.claim_writes(&f)?.is_some());
+        assert!(other.waiting_for(&queue, 0).is_none());
+        // Retain a duplicate as a child would between fork and exec.
+        let _copies = locks.iter().map(|lock| lock.0.try_clone()).collect::<std::io::Result<Vec<_>>>()?;
+        drop(locks);
+        let _nested = second.claim_writes(&f)?.unwrap();
+        assert!(first.claim_writes(&f)?.is_none());
+        queue[0].stage = Stage::Test;
+        assert!(second.waiting_for(&queue, 0).is_some());
+        queue[0].state = "paused".into();
+        assert!(second.waiting_for(&queue, 0).is_none());
+        Ok(())
     }
 }

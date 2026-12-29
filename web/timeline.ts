@@ -28,7 +28,7 @@ export type Frame = Batch & {
   seq:number;time:string;from:string|null;stage:string;state:string;iteration:number;
   kind:string;history_len:number;parts:number;pr:number|null;workers:Workers;
 };
-export type Summary = {waiting_for?:{id:string;pr:number|null};activity?:Record<string,Signal>;paused_since?:string;id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
+export type Summary = {waiting_for?:{id:string;pr:number|null;reason?:'capacity'|'ci'|'review'|'resource'|'acceptance';path?:string|null;seconds?:number};activity?:Record<string,Signal>;paused_since?:string;id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
 export type MergePolicy = {mode:'manual'|'local'} | {mode:'github';timeout_seconds:number;required:{name:string;app_id:number;paths:string[]}[]};
 export function deliveryTerms(policy?:MergePolicy){
   if(!policy||policy.mode==='manual')return 'L2 · После локальной проверки и ревью команда откроет PR. Открытие PR не меняет общую ветку: решение о слиянии принимает владелец в GitHub. Риск: без решения владельца изменения останутся в PR. Этим решением выкладка не разрешена.';
@@ -170,7 +170,16 @@ export const labels:Record<string,string> = {
   merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',
   check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'
 };
+function admissionLabel(reason:string,seconds?:number){
+  const age=seconds===undefined?'':seconds<60?' '+seconds+' с':' '+Math.floor(seconds/60)+' мин';
+  return 'В очереди'+age+' · '+reason;
+}
 export const label = (j:Pick<Summary,'state'|'stage'|'waiting_for'>)=>
+  j.state==='running'&&j.waiting_for?.reason==='resource'?
+    'Ждёт освобождения '+j.waiting_for.path+' · задача #'+j.waiting_for.id.slice(0,6):
+  j.state==='running'&&j.waiting_for?.reason==='capacity'?admissionLabel('лимит активных задач',j.waiting_for.seconds):
+  j.state==='running'&&j.waiting_for?.reason==='ci'?admissionLabel('заняты проверки CI',j.waiting_for.seconds):
+  j.state==='running'&&j.waiting_for?.reason==='review'?admissionLabel('заняты проверяющие',j.waiting_for.seconds):
   j.state==='running'&&j.stage==='check'&&j.waiting_for?
     (j.waiting_for.pr?'Ожидает слияния PR #'+j.waiting_for.pr:'В очереди за задачей #'+j.waiting_for.id.slice(0,6)):
   j.state==='merged'?'Слито · Исход в среде неизвестен':labels[j.state]??labels[j.stage]??j.stage;
