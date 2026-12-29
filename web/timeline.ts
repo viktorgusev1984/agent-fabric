@@ -31,9 +31,10 @@ export type Frame = Batch & {
 export type Summary = {activity?:Record<string,Signal>;id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
 export type MergePolicy = {mode:'manual'|'local'} | {mode:'github';timeout_seconds:number;required:{name:string;app_id:number;paths:string[]}[]};
 export function deliveryTerms(policy?:MergePolicy){
-  if(!policy||policy.mode==='manual')return 'L2 · После локальной проверки и ревью команда откроет PR. Решение о слиянии принимает владелец в GitHub.';
+  if(!policy||policy.mode==='manual')return 'L2 · После локальной проверки и ревью команда откроет PR. Открытие PR не меняет общую ветку: решение о слиянии принимает владелец в GitHub. Риск: без решения владельца изменения останутся в PR. Этим решением выкладка не разрешена.';
   const ci=policy.mode==='github'?policy.required.map(c=>c.name+' (App '+c.app_id+')'+(c.paths.length?' для '+c.paths.join(', '):'')).join(', ')+' · до '+policy.timeout_seconds+' с':'Обязательный удалённый CI не задан.';
-  return 'L3 · После локальной проверки и ревью команда откроет PR. Сервер может автоматически слить его в общую ветку. '+ci;
+  const risk=policy.mode==='github'?'Риск: после успешных проверок сервер может автоматически слить PR.':'Риск: без удалённого CI локальная проверка может пропустить ошибки интеграции.';
+  return 'L3 · После локальной проверки и ревью команда откроет PR. Сервер может автоматически слить его в общую ветку: при слиянии общая ветка изменится без дополнительного подтверждения владельца. '+ci+' '+risk+' Этим решением выкладка не разрешена.';
 }
 export type Budget={seconds?:number;model?:{total_micros:number;reserve_micros:number}};
 const providerUnits=(micros:number)=>(micros/1_000_000).toLocaleString('ru-RU',{maximumFractionDigits:6})+' ед.';
