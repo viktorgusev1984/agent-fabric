@@ -1,7 +1,7 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask,sessionEstimate,turnDetail} from './analytics.js';
 import {projection,type Report} from './metrics.js';
-import {roleCounts,sessionCounts,TurnFeed,type TurnEvent,cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
-import {pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
+import {ruleDetails,roleCounts,sessionCounts,TurnFeed,type TurnEvent,cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
+import {observed,pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
 type Team={setups?:Record<string,Setup>;lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
@@ -83,6 +83,22 @@ function staffing(t:Team,j?:Job){
   const badge=node('strong','Опыт команды · '+(e?.learned.length??0)+' файлов');
   badge.id='learned';
   box.replaceChildren(badge);
+  const rule=ruleDetails(j);
+  if(rule){
+    const pinned=node('div','');
+    pinned.append(node('strong','Подсказка руководителю при запуске · '+rule.version),
+      node('p',rule.scope),node('p',rule.paths.join(' · ')),
+      node('p',rule.basis+' Текущая задача сохраняет свой снимок.'));
+    if(!rule.sources.length)pinned.append(node('p','Источники не записаны.'));
+    for(const id of rule.sources){
+      const link=node('a','Исходная задача #'+id.slice(0,8)) as HTMLAnchorElement;
+      link.href='#'+id;
+      pinned.append(link,node('br',''));
+    }
+    pinned.append(node('p','Для отмены в новых задачах проверьте текущую версию и подставьте значение rev вместо N.'),
+      node('code',rule.status),node('br',''),node('code',rule.cancel));
+    box.prepend(pinned);
+  }
   if(!e?.reviewed){
     box.append(node('p','Опыт появится после анализа завершённых слияний.'));
     return;
@@ -916,7 +932,76 @@ function showBadges(j?:Job){
   if(j?.improvement)values.push(j.improvement.auto_merge?j.target?.merge?.mode==='manual'?'Слияние владельцем':'Автослияние в GitHub включено':'Только локальный коммит');
   el('badges').replaceChildren(...values.filter(Boolean).map(s=>node('span',s)));
 }
+const observationForm=el('observe') as HTMLFormElement;
+function observationFields(){
+  const result=select('observedResult').value;
+  const period=el('observedWindow') as HTMLFieldSetElement;
+  period.disabled=period.hidden=!['healthy','incident'].includes(result);
+  input('observedNote').required=['incident','feedback'].includes(result);
+}
+select('observedResult').onchange=observationFields;
+function deliveryView(j?:Job){
+  const source=el('reportSource') as HTMLAnchorElement;
+  source.hidden=!j?.reported_from;
+  if(j?.reported_from){
+    source.textContent='Исходная поставка #'+j.reported_from.slice(0,6);
+    source.href='#'+j.reported_from;
+  }
+  const box=el('delivery') as HTMLDetailsElement;
+  box.hidden=!j||j.state!=='merged'||!j.merged||!j.pr||!!j.improvement;
+  if(box.dataset.job!==j?.id){
+    box.dataset.job=j?.id??'';
+    box.open=false;
+    observationForm.reset();
+    observationFields();
+    el('observedStatus').textContent='';
+  }
+  if(!j||box.hidden||box.dataset.version===j.id+'/'+j.rev)return;
+  box.dataset.version=j.id+'/'+j.rev;
+  const mode=j.target?.merge?.mode;
+  const decision=mode==='manual'?'ручное слияние':mode==='github'?'допуск по CI':mode==='local'?'локальный допуск':'условия не записаны';
+  const rows=[node('strong','Задача #'+j.id.slice(0,6)+' · '+decision+' · PR #'+j.pr),
+    node('small','Квитанция GitHub · '+j.merged),node('strong',observed(j.observation))];
+  for(const record of j.observations??[]){
+    const line=node('div','');
+    const report=({feedback:'Отзыв',incident:'Инцидент',healthy:'Работа подтверждена',deployed:'Выкладка'} as Record<string,string>)[record.result];
+    const title=record.outcome==='review'?report+' · '+observed(record):observed(record);
+    line.append(node('strong',title),node('div',record.event+' · '+record.receipt+' · '+record.version),
+      node('small','Записано '+new Date(record.recorded).toLocaleString('ru')));
+    if(record.from&&record.until)line.append(node('div',record.from+' — '+record.until));
+    if(record.note)line.append(node('div',record.note));
+    if(record.followup){
+      const link=node('a','Открыть задачу #'+record.followup.slice(0,6),'link') as HTMLAnchorElement;
+      link.href='#'+record.followup;
+      line.append(link);
+    }
+    rows.push(line);
+  }
+  el('evidence').replaceChildren(...rows);
+}
+observationForm.onsubmit=async e=>{
+  e.preventDefault();
+  if(!job||busy||mode==='replay'||job.state!=='merged'||job.id!==el('delivery').dataset.job)return;
+  const target=job.id,values=new FormData(observationForm);
+  if(!values.get('note'))values.delete('note');
+  for(const key of ['from','until'])if(values.has(key))values.set(key,new Date(String(values.get(key))).toISOString());
+  const body:Record<string,string>={};
+  values.forEach((v,k)=>body[k]=String(v));
+  busy=true;++epoch;
+  const status=el('observedStatus');
+  status.textContent='Записываю…';
+  try{
+    await request('factories/observe',{...body,job:target,rev:job.rev});
+    if(target===el('delivery').dataset.job){
+      observationForm.reset();
+      observationFields();
+      status.textContent='Событие сохранено';
+    }
+  }catch(error){if(target===el('delivery').dataset.job)status.textContent=String(error)}
+  finally{busy=false;await refresh()}
+};
 function conversation(t:Team,j?:Job,historical=false){
+  deliveryView(historical?undefined:j);
   const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
   el('candidate').hidden=historical||!j?.patch;
   el('candidate').querySelector('pre')!.textContent=j?.patch??'';

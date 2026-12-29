@@ -792,6 +792,17 @@ test('queued acceptance shows the blocking job or pull request only while waitin
   assert.equal(label({...entry,waiting_for:undefined}),'Запуск проверок');
 });
 
+test('observations apply only to merged tasks and preserve unknown outcomes',()=>{
+  const job={state:'merged',stage:'done'};
+  assert.equal(label(job),'Слито · Исход в среде неизвестен');
+  for(const [outcome,text] of [['deployed','Выложено, наблюдений нет'],['review','Нужен разбор'],
+    ['incident','Подтверждён инцидент'],['healthy','Работа подтверждена']] as const){
+    const observation={environment:'stage',outcome};
+    assert.equal(label({...job,observation}),'Слито · stage · '+text);
+    assert.equal(label({state:'running',stage:'test',observation}),'Тестирование');
+  }
+});
+
 test('queue identifies capacity and the file owner without hiding pauses',()=>{
   const base={stage:'plan',state:'running'};
   const owner={id:'abcdef1234',pr:null};

@@ -5,6 +5,8 @@ use super::*;
 #[serde(default)]
 pub(super) struct Experience {
     pub(super) learned: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) sources: BTreeMap<String, String>,
     samples: usize,
     saved: usize,
     reviewed: usize,
@@ -52,6 +54,8 @@ pub(super) struct Adaptation {
     pub(super) experience: Experience,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) learning_version: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rule_origin: Option<learning::Origin>,
     pub(super) switches: usize,
     pub(super) context_limited: bool,
     // Only a change of strategy after solo difficulties is evidence for learning.
@@ -200,6 +204,7 @@ fn refresh(f: &Factory, seen: &mut Option<i64>) -> Result<()> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Outcome {
+    id: String,
     files: Vec<String>,
     adaptation: Adaptation,
 }
@@ -211,6 +216,7 @@ fn evaluate(docs: &[Vec<u8>]) -> Experience {
     let mut decisions = BTreeMap::new();
     for doc in docs {
         let Ok(Outcome {
+            id,
             files,
             adaptation: a,
         }) = serde_json::from_slice(doc)
@@ -237,7 +243,12 @@ fn evaluate(docs: &[Vec<u8>]) -> Experience {
         result.samples += 1;
         result.saved += files.len() - largest;
         for file in files {
-            decisions.entry(file).or_insert(true);
+            if let std::collections::btree_map::Entry::Vacant(slot) = decisions.entry(file.clone()) {
+                slot.insert(true);
+                if !id.is_empty() {
+                    result.sources.insert(file, id.clone());
+                }
+            }
         }
     }
     result.learned = decisions
@@ -260,7 +271,7 @@ mod tests {
         for team in ["a", "b"] {
             db.execute("INSERT INTO dev_teams VALUES(?,?)", params![team, b"{}"])?;
         }
-        let mut merged = json!({"messages":["private"],"files":["a","b"],"adaptation":{"parts":[["a"],["b"]],"current":2,"setbacks":2}});
+        let mut merged = json!({"id":"source","messages":["private"],"files":["a","b"],"adaptation":{"parts":[["a"],["b"]],"current":2,"setbacks":2}});
         assert!(evaluate(&[serde_json::to_vec(&merged)?]).learned.is_empty());
         merged["adaptation"]["delegated_after_stall"] = true.into();
         let insert = |id: &str, team: &str, state: &str, doc: &V| {
@@ -277,6 +288,11 @@ mod tests {
         let learned = Experience::load(&f, "a");
         assert_eq!(learned.learned, ["a", "b"]);
         assert_eq!(learned.saved, 1);
+        assert_eq!(learned.sources["a"], "source");
+        let solo = serde_json::to_vec(&json!({"id":"later","files":["a","z"]}))?;
+        let newer = evaluate(&[solo, serde_json::to_vec(&merged)?]);
+        assert!(!newer.sources.contains_key("a"));
+        assert_eq!(newer.sources["b"], "source");
         assert!(!serde_json::to_string(&learned)?.contains("private"));
         assert_eq!(Experience::load(&f, "b"), Experience::default());
         assert_eq!(
