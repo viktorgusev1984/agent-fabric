@@ -852,7 +852,7 @@ function overview(){
     const count=(state:string)=>jobs.filter(j=>j.state===state).length;
     const stages=new Map<string,number>();
     for(const j of jobs)if(j.state==='running')stages.set(j.stage,(stages.get(j.stage)??0)+1);
-    const load=[...stages].map(([stage,n])=>(labels[stage]??stage)+' · '+n).join(', ');
+    const load=[...stages].map(([stage,n])=>(Object.hasOwn(labels,stage)?labels[stage]:stage)+' · '+n).join(', ');
     const parts=[node('strong',t.title),node('small',t.repository),
       node('span','В работе '+count('running')+' · На паузе '+count('paused')+' · Слито '+count('merged'))];
     if(load)parts.push(node('small',load));

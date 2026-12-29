@@ -511,6 +511,11 @@ test('R46 tasks rows mark incomplete history and keep unmeasured cells distinct 
     { id: 'zero', state: 'merged', partial: false, ops: [withOp({ tokens: 0, input_tokens: 0, cached_tokens: 0, output_tokens: 0 })] },
     // Full report with an unknown cache share for a single call.
     { id: 'cach', state: 'merged', partial: false, ops: [withOp({ tokens: 700, input_tokens: 700, cached_tokens: null, output_tokens: 0 })] },
+    // Full report whose cache is only partly measured across two calls.
+    { id: 'half', state: 'merged', partial: false, ops: [
+      withOp({ tokens: 500, input_tokens: 400, cached_tokens: 300, output_tokens: 100 }),
+      withOp({ tokens: 100, input_tokens: 100, cached_tokens: null, output_tokens: 0 }),
+    ] },
   ].map((j) => ({
     id: 'a', state: 'merged', rev: 1, started: iso(0), last: iso(9000), category: 'feature',
     version: null, partial: false, ops: [], returns: 0, retries: 0, iterations: 1, ...j,
@@ -521,16 +526,17 @@ test('R46 tasks rows mark incomplete history and keep unmeasured cells distinct 
   const row = (...v: string[]) => '<tr>' + v.map((x) => '<td>' + x + '</td>').join('') + '</tr>';
   const tableHtml = (timeCol: string, rows: string[]) =>
     '<div class="scroll"><table><thead>' +
-    '<tr>' + ['Задача', 'Тип', 'Состояние', timeCol, 'Вход', 'Выход', 'Токены', 'Доработка']
+    '<tr>' + ['Задача', 'Тип', 'Состояние', timeCol, 'Вход', 'В т. ч. кэш', 'Выход', 'Токены', 'Доработка']
       .map((x) => '<th>' + x + '</th>').join('') + '</tr>' +
     '</thead><tbody>' + rows.join('') + '</tbody></table></div>';
   const closedRows = [
-    row(link('stop', 'Новая функция'), 'Новая функция', 'Остановлено' + mark, '00:09', '110', '10', '120', '0'),
-    row(link('imp', 'Фоновое улучшение'), 'Фоновое улучшение', 'Локальный коммит' + mark, '00:09', '200', '100', '300', '0'),
-    row(link('part', 'Новая функция'), 'Новая функция', 'Слито' + mark, '00:09', '400', '100', '500', '500'),
-    row(link('empty', 'Новая функция'), 'Новая функция', 'Остановлено' + mark, '00:09', '—', '—', '—', '—'),
-    row(link('zero', 'Новая функция'), 'Новая функция', 'Слито', '00:09', '0', '0', '0', '0'),
-    row(link('cach', 'Новая функция'), 'Новая функция', 'Слито', '00:09', '700', '0', '700', '0'),
+    row(link('stop', 'Новая функция'), 'Новая функция', 'Остановлено' + mark, '00:09', '110', '20', '10', '120', '0'),
+    row(link('imp', 'Фоновое улучшение'), 'Фоновое улучшение', 'Локальный коммит' + mark, '00:09', '200', '0', '100', '300', '0'),
+    row(link('part', 'Новая функция'), 'Новая функция', 'Слито' + mark, '00:09', '400', '100', '100', '500', '500'),
+    row(link('empty', 'Новая функция'), 'Новая функция', 'Остановлено' + mark, '00:09', '—', '—', '—', '—', '—'),
+    row(link('zero', 'Новая функция'), 'Новая функция', 'Слито', '00:09', '0', '0', '0', '0', '0'),
+    row(link('cach', 'Новая функция'), 'Новая функция', 'Слито', '00:09', '700', '—', '0', '700', '0'),
+    row(link('half', 'Новая функция'), 'Новая функция', 'Слито', '00:09', '500', '≥ 300', '100', '600', '0'),
   ];
   try {
     // The interval list shows every row; the factory table slices to its limit.
@@ -539,15 +545,23 @@ test('R46 tasks rows mark incomplete history and keep unmeasured cells distinct 
     // By operation date the same rows carry operation time instead of duration.
     const live = tasks(jobs, jobs.length, true);
     assert.ok(live.includes('<th>Время операций</th>'));
+    assert.ok(live.includes('<th>В т. ч. кэш</th>'));
+    assert.ok(live.includes(row(
+      link('stop', 'Новая функция'), 'Новая функция', 'Остановлено' + mark,
+      '00:08', '110', '20', '10', '120', '0',
+    )));
     assert.ok(live.includes(row(
       link('empty', 'Новая функция'), 'Новая функция', 'Остановлено' + mark,
-      '—', '—', '—', '—', '—',
+      '—', '—', '—', '—', '—', '—',
     )));
     assert.ok(live.includes(row(
-      link('zero', 'Новая функция'), 'Новая функция', 'Слито', '00:08', '0', '0', '0', '0',
+      link('zero', 'Новая функция'), 'Новая функция', 'Слито', '00:08', '0', '0', '0', '0', '0',
     )));
     assert.ok(live.includes(row(
-      link('cach', 'Новая функция'), 'Новая функция', 'Слито', '00:08', '700', '0', '700', '0',
+      link('cach', 'Новая функция'), 'Новая функция', 'Слито', '00:08', '700', '—', '0', '700', '0',
+    )));
+    assert.ok(live.includes(row(
+      link('half', 'Новая функция'), 'Новая функция', 'Слито', '00:16', '500', '≥ 300', '100', '600', '0',
     )));
   } finally {
     if (realDocument === undefined) delete global.document;
