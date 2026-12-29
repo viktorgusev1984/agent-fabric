@@ -13,7 +13,7 @@ import {
   elapsed,
   closed,
 } from '../dist/metrics.js';
-import { renderTask, tasks, avgSamples, avgLabel, lacksBreakdown } from '../dist/analytics.js';
+import { badge, renderTask, tasks, avgSamples, avgLabel, lacksBreakdown } from '../dist/analytics.js';
 
 const start = Date.UTC(2026, 0, 1);
 const iso = (ms: number) => new Date(start + ms).toISOString();
@@ -289,6 +289,42 @@ test('R45 duration is the boundary difference, not the sum of parallel operation
   assert.equal(totals(busy.ops).time, 24000000); // 3 × 8 s of overlapping work
   assert.equal(elapsed(busy), 9000);
   assert.equal(elapsed(busy, start + 20000), 20000);
+});
+
+test('Live keeps the developer subtotal after a tool limit without usage and explains coverage', () => {
+  const global = globalThis as { document?: unknown };
+  const document = global.document;
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const nodes = new Map<string, {innerHTML:string;value:string}>();
+  const getElementById = (id:string) => {
+    if (!nodes.has(id)) nodes.set(id, { innerHTML:'',value:'role' });
+    return nodes.get(id)!;
+  };
+  try {
+    global.document = {getElementById};
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable:true, value:{ getItem:()=>JSON.stringify({show:true,rates:defaults}) },
+    });
+    const op = {...sample,role:'developer',stage:'develop'};
+    const limit = {...op,ok:false,tokens:null,input_tokens:null,output_tokens:null,cached_tokens:null};
+    const render = (ops:object[]) => renderTask({
+      ...task, rev:1, iteration:1, history:[], timeline:[], usage:{...task,ops,partial:false},
+    }, 'limit-cost');
+    render([limit, op, op]);
+    assert.equal(badge('developer',1), '≥ 4,80 ₽');
+    assert.match(getElementById('liveTotal').innerHTML, /Нет данных о токенах в 1 из 3 сеансов/);
+    assert.match(getElementById('liveBars').innerHTML, /width:100%/);
+    render([limit]);
+    assert.equal(badge('developer',1), '—');
+    render([{...op,cached_tokens:null}]);
+    assert.equal(badge('developer',1), '1,05–2,70 ₽');
+    render([op]);
+    assert.equal(badge('developer',1), '2,40 ₽');
+  } finally {
+    global.document = document;
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
 });
 
 test('R45 renderTask draws one shared duration above the chart and in the summary', () => {

@@ -7,6 +7,13 @@ const FAIL: &str = "Неполный поток клиента или вызов
 // separately from the answer and never retain the full transcript in memory.
 const MAX_WIRE: u64 = 32 * 1024 * 1024;
 
+fn measured_result(e: &V) -> bool {
+    e["type"] == "result"
+        && ["input_tokens", "output_tokens", "total_tokens"]
+            .iter()
+            .any(|k| e["usage"][*k].as_u64().is_some_and(|n| n > 0))
+}
+
 fn check_idle(last: Option<Duration>, now: Duration, idle: Duration) -> Result<()> {
     if now.saturating_sub(last.unwrap_or_default()) >= idle {
         let reason = if last.is_some() {
@@ -174,11 +181,37 @@ impl<'a> Stream<'a> {
             start += end + usize::from(end < tail.len());
             if !line.iter().all(u8::is_ascii_whitespace) {
                 let event = serde_json::from_slice(line).ok().context(FAIL)?;
-                self.event(event, now)?;
+                let measured = measured_result(&event);
+                if let Err(error) = self.event(event, now) {
+                    if error.is::<developer::SessionLimit>() && !measured {
+                        self.report_limit_usage(&self.partial[start..]);
+                    }
+                    return Err(error);
+                }
             }
         }
         self.partial.drain(..start);
         Ok(())
+    }
+
+    // The local guard can reject a tool request before parsing the CLI's
+    // final result in the same read. Use only its counters. Do not execute
+    // another turn, accept an answer, or wait for more output at the cap.
+    fn report_limit_usage(&self, tail: &[u8]) {
+        let terminal = tail
+            .split(|&b| b == b'\n')
+            .rfind(|line| !line.iter().all(u8::is_ascii_whitespace))
+            .and_then(|line| serde_json::from_slice::<V>(line).ok())
+            .filter(|e| {
+                measured_result(e)
+                    && e["parent_tool_use_id"].is_null()
+                    && e.get("model").is_none_or(|m| m == self.model)
+            });
+        if let Some(result) = terminal {
+            report_usage(&result, 1);
+        } else if let Some(parser) = &self.native {
+            parser.report_limit_usage();
+        }
     }
 
     fn event(&mut self, e: V, now: Duration) -> Result<()> {
@@ -211,11 +244,7 @@ impl<'a> Stream<'a> {
             // A rejected terminal frame can still report billable work. Nessy
             // also emits zero placeholders on errors without provider usage.
             let accepted = parser.event(&e, self.model).inspect_err(|_| {
-                if e["type"] == "result"
-                    && ["input_tokens", "output_tokens", "total_tokens"]
-                        .iter()
-                        .any(|k| e["usage"][*k].as_u64().is_some_and(|n| n > 0))
-                {
+                if measured_result(&e) {
                     report_usage(&e, 1);
                 }
             })?;
@@ -566,6 +595,52 @@ mod session_tests {
         ] {
             let error = at_limit()?.event(event,now).unwrap_err();
             assert_eq!(error.downcast_ref::<SessionLimit>().copied(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tool_limit_prefers_buffered_result_or_one_measurement_per_turn() -> Result<()> {
+        let mut setup = developer::Setup::standard("tester");
+        setup.max_tools = 1;
+        let measured = json!({"input_tokens":100,"output_tokens":5,"cache_read_input_tokens":60});
+        let zero = json!({"input_tokens":0,"output_tokens":0});
+        let result = json!({"input_tokens":280,"output_tokens":14,"cache_read_input_tokens":140});
+        for (first, last, terminal, expected) in [
+            (&measured, &measured, Some(&result), (Some(280), Some(14), Some(140))),
+            (&measured, &measured, Some(&zero), (Some(200), Some(10), Some(120))),
+            (&measured, &measured, None, (Some(200), Some(10), Some(120))),
+            (&measured, &json!({"input_tokens":40,"output_tokens":2}), None, (Some(140), Some(7), None)),
+            (&zero, &measured, None, (None, None, None)),
+            (&measured, &zero, None, (None, None, None)),
+        ] {
+            overview::usage();
+            let mut s = Stream::developer("m", &setup, Path::new("/work"));
+            let mut file = tempfile::NamedTempFile::new()?;
+            let mut reader = file.reopen()?;
+            let call = |id: &str, usage: &V| json!({"type":"assistant","message":{"model":"m",
+                "content":[{"type":"tool_use","id":id,"name":"read_file"}],"usage":usage}});
+            for frame in [
+                json!({"type":"system","subtype":"init","model":"m","tools":setup.tools}),
+                json!({"type":"assistant","message":{"model":"m","content":[{"type":"thinking"}],"usage":zero}}),
+                call("r", first),
+                json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","is_error":false}]}}),
+            ] {
+                writeln!(file, "{frame}")?;
+            }
+            s.poll(&mut reader, Duration::ZERO, false)?;
+            writeln!(file, "{}", call("overflow", last))?;
+            if let Some(usage) = terminal {
+                writeln!(file, "{}", json!({"type":"result","is_error":true,"usage":usage}))?;
+            }
+            let err = s.poll(&mut reader, Duration::ZERO, true).unwrap_err();
+            assert_eq!(err.downcast_ref(), Some(&developer::SessionLimit::Tools));
+            assert!(s.finish().is_err());
+            let stats = overview::take_breakdown();
+            assert_eq!((stats.input_tokens, stats.output_tokens, stats.cached_tokens), expected);
+            let mut report = json!({"model_calls":1});
+            overview::measure(&mut report, std::time::Instant::now(), None);
+            assert_eq!(report["usage"]["tokens"].as_u64(), expected.0.zip(expected.1).map(|(i,o)| i+o));
         }
         Ok(())
     }

@@ -113,9 +113,22 @@ const rubles = (n: number) =>
 const amountText = (low: number, high?: number) =>
   (high == null ? rubles(low) : high === low ? '≈ ' + rubles(low) : rubles(low) + '–' + rubles(high)) + ' ₽';
 const costText = (cost: ReturnType<typeof estimate>) =>
-  cost.partial && cost.maxKopecks == null ? 'Неполно' : amountText(cost.kopecks, cost.maxKopecks);
+  cost.partial && cost.maxKopecks == null
+    ? cost.kopecks > 0 ? '≥ ' + amountText(cost.kopecks) : '—'
+    : amountText(cost.kopecks, cost.maxKopecks);
 const price = (a: Sample[], r = rates) => costText(estimate(a, r));
 const rangeNote = 'Доля входных токенов из кэша неизвестна. Границы рассчитаны по обеим ставкам за вход.';
+function costNote(ops: Sample[], r: number[]) {
+  const cost = estimate(ops, r);
+  if (!cost.partial) return '';
+  if (cost.maxKopecks != null) return rangeNote;
+  const missing = ops.filter(o => o.name === 'model' &&
+    ((o.input_tokens == null && (r[0] || r[1])) || (o.output_tokens == null && r[2])));
+  const reason = missing.length
+    ? 'Нет данных о токенах в ' + missing.length + ' из ' + totals(ops).calls + ' сеансов.'
+    : 'Для части платных ресурсов нет измерений.';
+  return reason + (cost.kopecks > 0 ? ' Показана нижняя граница стоимости.' : ' Стоимость неизвестна.');
+}
 const metric = (name: string, value: string, info: string) =>
   '<div class="metric"><small>' +
   name +
@@ -343,7 +356,7 @@ function liveBars(r: Report) {
   const groups = [...groupSamples(r.ops, select('liveGroup').value)];
   const rows = groups.map(([name, ops]) => {
     const cost = cash ? estimate(ops, rates) : undefined;
-    const value = cost ? (cost.maxKopecks ?? (cost.partial ? 0 : cost.kopecks)) : totals(ops).total.value;
+    const value = cost ? (cost.maxKopecks ?? cost.kopecks) : totals(ops).total.value;
     const solid = cost && value ? 100 * cost.kopecks / value : 100;
     return { name, value, solid, text: cost ? costText(cost) : usageText(ops) };
   });
@@ -395,12 +408,12 @@ function liveStats(r: Report, returned?: string, ms?: number | null) {
   const part = (title: string, v: Count) => '<div><span>' + title + '</span><b>' +
     (v.size ? known(v) : '—') + '</b></div>';
   const total = m.calls ? known(m.total) : '—';
-  const range = cash && estimate(r.ops, rates).maxKopecks != null;
+  const note = cash && costNote(r.ops, rates);
   const recorded = r.partial ? 'Неполная история' : 'Вызовов модели · ' + m.calls;
   el('liveTotal').innerHTML = '<div class="liveHead"><h3>Учтено по задаче</h3><small>' + recorded +
     '</small></div><div class="amount"><strong>' + (cash ? usageText(r.ops) : total) + '</strong> ' +
     (cash ? total + ' ток.' : 'токенов') + '</div>' +
-    (range ? '<small class="rangeNote">' + rangeNote + '</small>' : '') +
+    (note ? '<small class="rangeNote">' + note + '</small>' : '') +
     part('Вход', m.input) + part('Из них из кэша', m.cache) + part('Выход', m.output) +
     part('Доработка · возвратов ' + r.returns, m.rework);
   liveBars(r);
@@ -1026,13 +1039,14 @@ function formula() {
         .filter(Boolean)
         .join(' + ');
     const a = !el('statsPanel').hidden ? flat(visible) : (jobReport?.ops ?? []);
+    const note = form.checkValidity() ? costNote(a, rr) : '';
     form.querySelector('output')!.textContent = form.checkValidity()
       ? (desc || 'Все ставки нулевые') +
         ' = ' +
         price(a, rr) +
         ' · ' +
         (!el('statsPanel').hidden ? 'за выбранный период' : 'по задаче') +
-        (estimate(a, rr).maxKopecks == null ? '' : '. ' + rangeNote)
+        (note ? '. ' + note : '')
       : 'Проверьте значения коэффициентов';
   };
   form.querySelector<HTMLButtonElement>('.bare')!.onclick = () => {
