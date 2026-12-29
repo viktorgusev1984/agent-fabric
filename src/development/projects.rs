@@ -389,7 +389,7 @@ pub(super) fn check_tree(j: &Job, w: &Workspace) -> Result<()> {
 }
 
 // Привязка фабрики и блокировка публикации используют один ключ.
-fn project_key(repository: &str, base: &str) -> String {
+pub(super) fn project_key(repository: &str, base: &str) -> String {
     let repository = repository.to_ascii_lowercase();
     let repository = repository.strip_suffix(".git").unwrap_or(&repository);
     hash(&json!(["github.com", repository, base]))
@@ -460,6 +460,22 @@ pub(super) fn refresh_base(j: &mut Job, w: &Workspace, actual: &str) -> Result<(
         "Обновление базы требует проверенного коммита"
     );
     check_tree(j, w)?;
+    replay_tree(j, w, actual)
+}
+
+// At Check there is no reviewed commit yet. Bind the staged candidate to
+// its exact saved tree and use the same protected-path and conflict rules.
+pub(super) fn prepare_check(j: &mut Job, w: &Workspace, actual: &str) -> Result<()> {
+    ensure!(
+        j.stage == Stage::Check && valid_oid(&j.base) && valid_oid(&j.tree)
+            && w.git(&["write-tree"], "")?.trim() == j.tree,
+        "Индекс не соответствует подготовленному дереву"
+    );
+    check_tree(j, w)?;
+    replay_tree(j, w, actual)
+}
+
+fn replay_tree(j: &mut Job, w: &Workspace, actual: &str) -> Result<()> {
     ensure!(valid_oid(actual), "Не получен точный коммит новой базы");
     if actual == j.base {
         return Ok(());
@@ -572,7 +588,7 @@ pub(super) fn refresh_base(j: &mut Job, w: &Workspace, actual: &str) -> Result<(
                 "--aggressive",
                 &j.base,
                 actual,
-                &j.head,
+                &j.tree,
             ],
             "",
         )?;
@@ -611,8 +627,12 @@ pub(super) fn refresh_base(j: &mut Job, w: &Workspace, actual: &str) -> Result<(
     j.adaptation.rejected_tree.clear();
     if let Some(tree) = candidate {
         j.tree = tree;
+        if j.stage == Stage::Check {
+            j.log("github", "До начала проверок патч перенесён на актуальную базовую ветку.");
+        } else {
+            j.log("github", "Базовая ветка обновилась. Изменения перенесены на новую базу и будут проверены заново.");
+        }
         j.stage = Stage::Check;
-        j.log("github", "Базовая ветка обновилась. Изменения перенесены на новую базу и будут проверены заново.");
     } else if can_replay || already_applied {
         j.tree = base_tree;
         j.stage = Stage::Develop;

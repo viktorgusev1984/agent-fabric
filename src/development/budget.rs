@@ -117,9 +117,8 @@ impl Guard {
                 json!(((end - Utc::now().timestamp_millis()).max(0) + 999) / 1000);
         }
         if let Some(price) = self.model {
-            let tx = db.unchecked_transaction()?;
-            let balance = price.balance(&tx, id)?;
-            tx.commit()?;
+            let _snapshot = db.is_autocommit().then(|| db.unchecked_transaction()).transpose()?;
+            let balance = price.balance(db, id)?;
             v["reserved_micros"] = json!(balance.reserved);
             v["remaining_micros"] = if balance.unknown {
                 V::Null

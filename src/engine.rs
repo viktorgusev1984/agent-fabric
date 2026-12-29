@@ -5,6 +5,7 @@ use rusqlite::{Transaction, TransactionBehavior};
 #[derive(Clone)]
 pub struct Factory {
     pub root: PathBuf,
+    pub(crate) jobs: development::dispatch::Index,
 }
 pub fn active(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT version FROM current", [], |r| r.get(0))?)
@@ -124,7 +125,7 @@ fn documents(db: &Connection, sql: &str) -> Result<Vec<V>> {
 impl Factory {
     pub fn open(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root)?;
-        let f = Self { root };
+        let f = Self { root, jobs: Default::default() };
         let db = f.db()?;
         db.execute_batch(include_str!("schema.sql"))?;
         let tx = transaction(&db)?;

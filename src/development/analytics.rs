@@ -89,6 +89,24 @@ impl<'a> Meter<'a> {
         name: &str,
         run: impl FnOnce() -> Result<T>,
     ) -> (Result<T>, Operation) {
+        self.measure_result(role, name, run, |_| true)
+    }
+
+    pub(super) fn check(
+        &self,
+        role: &str,
+        run: impl FnOnce() -> Result<workspace::CheckReport>,
+    ) -> (Result<workspace::CheckReport>, Operation) {
+        self.measure_result(role, "check", run, |report| report.ok)
+    }
+
+    fn measure_result<T>(
+        &self,
+        role: &str,
+        name: &str,
+        run: impl FnOnce() -> Result<T>,
+        passed: impl FnOnce(&T) -> bool,
+    ) -> (Result<T>, Operation) {
         let admission = if name == "model" {
             self.guard.reserve(self.factory, self.job)
         } else if name != "github" && self.guard.expired() {
@@ -107,6 +125,9 @@ impl<'a> Meter<'a> {
             Ok(id) => (id, timeline::measure(role, name, run)),
             Err(error) => (None, timeline::measure(role, "budget", || Err(error))),
         };
+        if result.as_ref().is_ok_and(|value| !passed(value)) {
+            op.failed_check(self.stage);
+        }
         op.stage = Some(self.stage);
         op.iteration = Some(self.iteration);
         op.rework = self.rework;
@@ -140,9 +161,9 @@ impl<'a> Meter<'a> {
     }
 }
 
-fn report(db: &Connection, j: &Job) -> Result<V> {
+pub(super) fn report(db: &Connection, j: &Job) -> Result<V> {
     let mut ops = vec![];
-    let mut saved = HashSet::new();
+    let mut saved = BTreeMap::new();
     let mut stmt =
         db.prepare_cached("SELECT id,seq,doc FROM dev_usage WHERE job=? ORDER BY rowid")?;
     let mut rows = stmt.query([&j.id])?;
@@ -150,13 +171,19 @@ fn report(db: &Connection, j: &Job) -> Result<V> {
         let id: String = row.get(0)?;
         let mut op: V = serde_json::from_slice(&row.get::<_, Vec<u8>>(2)?)?;
         op["seq"] = json!(row.get::<_, Option<u64>>(1)?);
-        saved.insert(id);
+        saved.insert(id, ops.len());
         ops.push(op);
     }
     let mut partial = j.profile.started.is_none() || j.profile.incomplete;
     for frame in &j.timeline {
         for op in &frame.operations {
-            if op.id.as_ref().is_some_and(|id| saved.contains(id)) {
+            if let Some(&index) = op.id.as_ref().and_then(|id| saved.get(id)) {
+                // Older meters recorded successful invocation before inspecting
+                // the exit status. Only a linked checkpoint can correct it.
+                let saved_op = &mut ops[index];
+                if saved_op["name"] == "check" && saved_op["seq"] == frame.seq {
+                    saved_op["ok"] = json!(op.ok);
+                }
                 continue;
             }
             partial = true;
@@ -204,17 +231,57 @@ pub(crate) fn read(f: &Factory, id: &str, single: bool) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sample_job() -> Result<Job> {
+        Ok(serde_json::from_value(json!({
+            "id":"a","team":"t","state":"running","stage":"plan","tree":"","base":"",
+            "head":"","merged":"","feedback":"","tests":"","rev":0,"iteration":0,"retries":0,
+            "after":0,"messages":["private request"],"requirements":[],"files":[],"history":[],"pr":null,
+            "profile":{"started":now()}
+        }))?)
+    }
+
+    #[test]
+    fn failed_check_is_failed_before_checkpoint_and_in_legacy_reports() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let f = Factory::open(dir.path().into())?;
+        let db = f.db()?;
+        db.execute("INSERT INTO dev_teams(id,doc) VALUES('t',?)", [b"{}".as_slice()])?;
+        let mut j = sample_job()?;
+        j.stage = Stage::Check;
+        j.save(&db)?;
+        let meter = Meter::new(&f, "a", Stage::Check, None, 1);
+        for passed in [false, true] {
+            let (result, op) = meter.check("check#project", || Ok(workspace::CheckReport {
+                ok: passed, summary: "private".into(), complete: true,
+            }));
+            assert_eq!(result?.ok, passed);
+            assert_eq!(op.ok, passed);
+            let detached = report(&db, &j)?;
+            let row = detached["ops"].as_array().unwrap().last().unwrap();
+            assert_eq!(row["ok"], passed);
+            assert_eq!(row["error"].is_string(), !passed);
+            assert!(row["seq"].is_null());
+            j.pending_operations.push(op);
+            j.save(&db)?;
+        }
+        // Simulate an older process which wrote ok=true even for exit code 1.
+        let mut legacy = j.timeline[1].operations[0].analytics_value();
+        legacy["ok"] = json!(true);
+        db.execute("UPDATE dev_usage SET doc=? WHERE seq=2", [serde_json::to_vec(&legacy)?])?;
+        let report = read(&f, "a", true)?;
+        assert_eq!(report["ops"][0]["ok"], false);
+        assert_eq!(report["ops"][1]["ok"], true);
+        assert_eq!(report["ops"].as_array().unwrap().len(), 2);
+        assert!(!report.to_string().contains("private"));
+        Ok(())
+    }
+
     #[test]
     fn report_survives_replay_eviction_restart_and_revision_conflicts() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let f = Factory::open(dir.path().into())?;
         let db = f.db()?;
-        let mut j: Job = serde_json::from_value(json!({
-            "id":"a","team":"t","state":"running","stage":"plan","tree":"","base":"",
-            "head":"","merged":"","feedback":"","tests":"","rev":0,"iteration":0,"retries":0,
-            "after":0,"messages":["private request"],"requirements":[],"files":[],"history":[],"pr":null,
-            "profile":{"started":now()}
-        }))?;
+        let mut j = sample_job()?;
         db.execute(
             "INSERT INTO dev_teams(id,doc) VALUES('t',?)",
             [b"{}".as_slice()],

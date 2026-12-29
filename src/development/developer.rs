@@ -293,31 +293,108 @@ pub(super) fn inspect(
         "Read-only assignment. Use available evidence and files. End with exactly one JSON object. {rule}"
     );
     let answer = harness::developer::run(model, dir, &prompt(setup, &task, &rule), setup)?;
-    let review = data["task"]["criteria"].is_array()
-        && data["context"]["patch"].is_string()
-        && data["context"]["check_exit"] == 0;
+    let review = is_review(data);
     let v = inspect_result(&answer, review)?;
     outbound::check(&v)?;
+    if review && v.get("ask_lead").is_none() {
+        let count = list(&data["task"]["criteria"])?.len();
+        cycle::accepted(&v, count).map_err(|_| ReviewError::Shape(count))?;
+    }
     Ok(v)
 }
 
-// Some clients prepend a prose summary to the final verdict. Accept only one
-// complete, terminal JSON fence for reviews. Never pick between competing answers.
-fn inspect_result(answer: &str, review: bool) -> Result<V> {
-    let answer = answer.trim();
-    let fence = "\x60\x60\x60";
-    if answer.starts_with('{') {
-        return provider::object(answer);
+pub(super) fn is_review(data: &V) -> bool {
+    data["task"]["criteria"].is_array()
+        && data["context"]["patch"].is_string()
+        && data["context"]["check_exit"] == 0
+}
+
+// Never include model text or parser excerpts in the journal or a consultation.
+#[derive(Debug)]
+pub(super) enum ReviewError {
+    Envelope,
+    Truncated,
+    Syntax(usize, usize),
+    Duplicate,
+    Shape(usize),
+}
+
+impl std::fmt::Display for ReviewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Envelope => write!(f, "Невалидный JSON модели. Ожидается один итоговый объект без пояснений снаружи"),
+            Self::Truncated => write!(f, "Невалидный JSON модели. Ответ оборвался до конца объекта"),
+            Self::Syntax(line, column) => write!(f, "Невалидный JSON модели. Строка {line}, столбец {column}"),
+            Self::Duplicate => write!(f, "Невалидный JSON модели. Повтор поля"),
+            Self::Shape(n) => write!(f, "В отзыве нужны ровно {n} логических значений verdicts и непустая строка reason"),
+        }
     }
-    if let Some((prefix, body)) = answer.split_once("\x60\x60\x60json")
-        && (prefix.is_empty() || (review && prefix.ends_with('\n')))
-        && !prefix.contains(['{', '}']) && !prefix.contains(fence)
+}
+impl std::error::Error for ReviewError {}
+
+// Escape only literal line breaks and tabs inside strings. Never synthesize a
+// verdict, close a truncated string or choose between competing JSON objects.
+fn escape_controls(raw: &str) -> String {
+    let (mut quoted, mut escaped) = (false, false);
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if quoted {
+            match c {
+                '\\' => escaped = true,
+                '\n' | '\r' | '\t' => {
+                    out.extend(c.escape_default());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub(super) fn inspect_result(answer: &str, review: bool) -> Result<V> {
+    let answer = answer.trim().trim_start_matches('\u{feff}').trim();
+    let fence = "\x60\x60\x60";
+    if !review {
+        let raw = answer.strip_prefix("\x60\x60\x60json")
+            .and_then(|body| body.strip_suffix(fence))
+            .filter(|json| !json.contains(fence)).unwrap_or(answer);
+        return provider::object(raw.trim());
+    }
+    ensure!(answer.len() <= 128 * 1024, "Слишком большой ответ");
+    let raw = if answer.starts_with('{') {
+        answer
+    } else if let Some((prefix, body)) = answer.split_once(fence)
+        && (prefix.is_empty() || prefix.ends_with('\n'))
+        && !prefix.contains(['{', '}'])
         && let Some(json) = body.strip_suffix(fence)
         && !json.contains(fence)
     {
-        return provider::object(json.trim());
+        let body = json.trim_start();
+        body.get(..4).filter(|tag| tag.eq_ignore_ascii_case("json"))
+            .map_or(body, |_| &body[4..]).trim()
+    } else {
+        return Err(ReviewError::Envelope.into());
+    };
+    ensure!(raw.starts_with('{'), ReviewError::Envelope);
+    if let Ok(value) = provider::object(raw) {
+        return Ok(value);
     }
-    provider::object(answer)
+    let normalized = escape_controls(raw);
+    if normalized != raw && let Ok(value) = provider::object(&normalized) {
+        return Ok(value);
+    }
+    // A permissive parser is only used to locate the error, never for acceptance.
+    Err(match serde_json::from_str::<V>(raw) {
+        Ok(_) => ReviewError::Duplicate,
+        Err(e) if e.is_eof() => ReviewError::Truncated,
+        Err(e) => ReviewError::Syntax(e.line(), e.column()),
+    }.into())
 }
 
 #[cfg(test)]
@@ -368,6 +445,30 @@ mod tests {
         assert!(inspect_result(&format!("{verdict}\n{block}"), true).is_err());
         assert!(inspect_result(&format!("{block}\ntrailer"), true).is_err());
         assert!(inspect_result(&format!("Summary\n{verdict}"), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn review_normalization_keeps_rejections_and_never_guesses() -> Result<()> {
+        let raw = "{\"verdicts\":[false],\"reason\":\"line\nnext\tline\"}";
+        for tag in ["json", "JSON", ""] {
+            let block = format!("Summary\n\x60\x60\x60{tag}\n{raw}\n\x60\x60\x60");
+            let review = inspect_result(&block, true)?;
+            assert!(!cycle::accepted(&review, 1)?);
+            assert_eq!(review["reason"], "line\nnext\tline");
+            assert!(inspect_result(&block, false).is_err());
+        }
+        for (invalid, hint) in [
+            (r#"{"verdicts":[false],"verdicts":[true],"reason":"private"}"#, "Повтор поля"),
+            (r#"{"verdicts":[true],"reason":"private"#, "оборвался"),
+            (r#"{"verdicts":[true],"reason":private}"#, "столбец"),
+            ("private", "итоговый объект"),
+        ] {
+            let error = inspect_result(invalid, true).unwrap_err();
+            let reason = timeline::diagnostic("model", &error);
+            assert!(reason.contains(hint), "{reason}");
+            assert!(!reason.contains("private"));
+        }
         Ok(())
     }
 

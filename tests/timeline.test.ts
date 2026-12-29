@@ -702,3 +702,11 @@ test('project memory replay shows pinned knowledge, then agent notes and only fi
   assert.deepEqual(atFrame(j,{...frame,seq:42}).project_memory,j.project_memory);
   assert.equal(atFrame(job,frame).project_memory,undefined);
 });
+
+test('queued acceptance shows the blocking job or pull request only while waiting',()=>{
+  const entry={state:'running',stage:'check',waiting_for:{id:'123456789',pr:null}};
+  assert.equal(label(entry),'В очереди за задачей #123456');
+  assert.equal(label({...entry,waiting_for:{id:'abc',pr:7}}),'Ожидает слияния PR #7');
+  assert.equal(label({...entry,state:'paused'}),'Пауза');
+  assert.equal(label({...entry,waiting_for:undefined}),'Запуск проверок');
+});

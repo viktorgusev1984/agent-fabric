@@ -566,6 +566,7 @@ if(path.startsWith('pulls?')) emit([]);
 else if(method==='POST' && path==='pulls'){
   const body=JSON.parse(fs.readFileSync(0,'utf8'));
   if(JSON.stringify(body).includes('local-only')) process.exit(1);
+  if(fs.existsSync(file+'.advance'))fs.rmSync(file+'.merged',{force:true});
   fs.writeFileSync(file,body.head);emit({number:7});
 } else {
   const ref=fs.readFileSync(file,'utf8'), sha=git('rev-parse',ref);
@@ -579,6 +580,7 @@ else if(method==='POST' && path==='pulls'){
     emit({total_count:runs.length,check_runs:runs});
   }
   else if(method==='PUT' && path==='pulls/7/merge' && JSON.parse(fs.readFileSync(0,'utf8')).sha===sha){
+    if(fs.existsSync(file+'.advance'))git('update-ref','refs/heads/main',sha);
     fs.appendFileSync(file+'.writes','1');fs.writeFileSync(file+'.merged',sha);emit({merged:true,sha});
   } else process.exit(1);
 }`,{mode:0o755});
@@ -671,6 +673,10 @@ test('baseline failure on the original tree never replaces post-change testing',
   assert.deepEqual(steps.map(step=>step.specialist),['lead','tester#baseline','developer','tester','critic']);
   assert.equal(steps[1].context.check_exit,1);
   assert.equal(steps[1].context.check_output.trim(),evidence);
+  const live=await request('api/factories/'+job.id+'/live');
+  const checks=live.usage.ops.filter((op:any)=>op.name==='check');
+  assert.deepEqual(checks.map((op:any)=>[op.role,op.ok]),[['tester#baseline',false],['check#project',true]]);
+  assert.equal(checks[0].error,'Входная проверка не пройдена');
   assert.match(steps[2].context.baseline,/дефект воспроизведён/);
   assert.ok(!JSON.stringify([steps[2],done.history]).includes(evidence));
   assert.equal(steps[3].context.check_exit,0);
@@ -1095,6 +1101,83 @@ test('an unchanged rejected tree returns to the lead with evidence before anothe
   assert.equal(git('show',done.merged+':index.ts'),'one');
   assert.equal(git('show',done.merged+':extra.ts'),'two');
   assert.equal(answers.length,0);
+});
+
+for(const mode of ['local','manual'])test('three concurrent jobs review once each on the latest branch with '+mode+' merge and consistent Live measurements',async t=>{
+  const {answers,request,until,git,policy,calls}=await developmentFixture(t);
+  const files=['index.ts','extra.ts','third.ts'];
+  writeFileSync(join(git('rev-parse','--show-toplevel'),'third.ts'),'third');
+  git('add','third.ts');
+  git('commit','-qm','Third independent file');
+  writeFileSync(policy,JSON.stringify({...JSON.parse(read(policy)),paths:files,merge:{mode}}));
+  const pr=join(policy,'..','pr');
+  writeFileSync(pr+'.advance','1');
+  const originals=files.map(path=>git('show','main:'+path));
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  const developers=new Set<string>();
+  const reply=async(data:any)=>{
+    const path=data.task.owner_messages[0];
+    if(data.specialist==='lead')return JSON.stringify({criteria:['change '+path],files:[path]});
+    if(data.specialist==='developer'){
+      developers.add(path);
+      await gate;
+      return JSON.stringify({summary:'edit',edits:[{path,old:originals[files.indexOf(path)],new:'fixed '+path}]});
+    }
+    // A literal newline in a reason and an uppercase JSON fence are recoverable.
+    return 'Summary\n\x60\x60\x60JSON\n{"verdicts":[true],"reason":"checked\npatch"}\n\x60\x60\x60';
+  };
+  answers.push(...Array(12).fill(reply));
+  const jobs=await Promise.all(files.map(message=>request('api/factories/start',{team:team.id,message})));
+  try{
+    for(let i=0;i<200&&developers.size!==3;i++)await delay(100);
+    assert.equal(developers.size,3);
+  }finally{release()}
+  let queued=false;
+  for(let i=0;i<150&&!queued;i++){
+    const index=await request('api/factories');
+    const entries=index.teams[0].jobs;
+    const waiter=entries.find((j:any)=>j.waiting_for);
+    if(waiter){
+      assert.equal(waiter.stage,'check');
+      assert.ok(entries.some((j:any)=>j.id===waiter.waiting_for.id&&j.id!==waiter.id));
+      queued=true;
+    }else await delay(100);
+  }
+  assert.ok(queued);
+  if(mode==='manual'){
+    for(let n=0;n<jobs.length;n++){
+      let owner;
+      for(let i=0;i<300&&!owner;i++){
+        const entries=(await request('api/factories')).teams[0].jobs;
+        owner=entries.find((j:any)=>j.stage==='merge'&&j.state==='paused');
+        if(!owner){await delay(100);continue}
+        const waiting=entries.filter((j:any)=>j.waiting_for?.id===owner.id&&j.waiting_for.pr===7);
+        assert.equal(waiting.length,jobs.length-n-1);
+      }
+      assert.ok(owner);
+      const paused=await request('api/factories/'+owner.id);
+      git('update-ref','refs/heads/main',paused.head,paused.base);
+      writeFileSync(pr+'.merged',paused.head);
+      await request('api/factories/resume',{job:owner.id,rev:paused.rev});
+      await until(owner.id,j=>j.state==='merged');
+    }
+    assert.equal(existsSync(pr+'.writes'),false);
+  }
+  const done=await Promise.all(jobs.map(j=>until(j.id,x=>x.state==='merged')));
+  assert.equal(calls.length,13);
+  for(const [i,j] of done.entries()){
+    const live=await request('api/factories/'+j.id+'/live');
+    assert.equal(live.rev,live.usage.rev);
+    assert.equal(live.id,live.usage.id);
+    assert.deepEqual(live.usage,await request('api/factories/'+j.id+'/usage'));
+    assert.equal(live.usage.ops.filter((op:any)=>op.role==='check#project').length,1);
+    assert.deepEqual(live.usage.ops.filter((op:any)=>op.name==='model').map((op:any)=>op.role),
+      ['lead','developer','tester','critic']);
+    assert.equal(git('show','main:'+files[i]),'fixed '+files[i]);
+  }
 });
 
 test('one project runs simultaneous MCP and HTTP jobs without sharing owner actions',async t=>{
@@ -2515,6 +2598,7 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
   const checks=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.name==='check');
   assert.deepEqual(checks.map((o:any)=>[o.role,o.ok]),[['developer',false],['developer',true],['check#project',true]]);
+  assert.equal(checks[0].error,'Проверка черновика не пройдена');
   assert.ok(done.history.some(e=>e.kind==='draft_check'&&e.text.includes('broken')));
   assert.equal(ops.filter((o:any)=>o.role==='developer').length,4);
   const [blocked,edit]=ops.filter((o:any)=>o.role==='developer');

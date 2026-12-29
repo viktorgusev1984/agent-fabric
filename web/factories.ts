@@ -15,7 +15,8 @@ function node(tag:string,text:string,cls=''){
   const n=document.createElement(tag); n.textContent=text; n.className=cls; return n;
 }
 async function request<T>(path:string,body?:object):Promise<T>{
-  const response=await fetch('/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
+  const poll=path==='factories'||path.endsWith('/live');
+  const response=await fetch('/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:poll?{signal:AbortSignal.timeout(6000)}:{});
   const data=await response.json();
   if(!response.ok)throw new Error(data.detail);
   return data;
@@ -694,6 +695,8 @@ function paint(animate:boolean|Frame=false){
   const live=mode==='current'&&j?.state==='running'&&!refreshError;
   const current=live?(t.jobs.find(x=>x.id===j.id)??t.improvements?.find(x=>x.id===j.id)):undefined;
   const activity=current?.rev===j?.rev?current?.activity:undefined;
+  const waiting=current?.rev===j?.rev&&current?.waiting_for?label(current):undefined;
+  if(waiting)el('state').textContent=waiting;
   renderTask(j,t.id,replay,activity);
   if(replay)conversation(t,j,true);
   const used=j?.history.some(e=>e.kind==='experience');
@@ -705,13 +708,14 @@ function paint(animate:boolean|Frame=false){
     if(live&&card.state==='active'){
       card.signal=activity?.[card.key];
       card.session=card.signal?.session;
-      card.status=liveAction(card,j,card.signal);
+      card.status=waiting??liveAction(card,j,card.signal);
+      if(waiting)card.waitReason=waiting;
     }else if(card.state==='passed'||card.key===j.workers?.consultation?.[0]?.requester){
       card.session=j.usage?.ops.filter(op=>op.role===card.key&&op.name==='model'&&matchesAssignment(card.key,i,op.stage)).at(-1)?.session;
     }
   }));
   el('liveFlag').hidden=!live;
-  el('flow').classList.toggle('frozen',replay?!timer:!live);
+  el('flow').classList.toggle('frozen',replay?!timer:!live||!!waiting);
   draw(rows,j);
   el('flow').querySelectorAll('.phase').forEach(group=>{
     group.classList.toggle('returning',action==='rework'&&group.matches('#acceptance'));
@@ -742,9 +746,9 @@ function paint(animate:boolean|Frame=false){
     const status=failed.length?'Ошибка · '+failed.join(', '):active.length?'В работе · '+active.join(', '):label(j);
     const description=note?.kind==='rework'?note.text.replace(/^На доработку[.]\s*/,''):note?.text;
     const rework=action==='rework'&&note?.kind==='rework';
-    const noteText=(rework||['retry','consultation','redirect'].includes(frame.kind)||frame.state==='paused')&&step&&description?step+' · '+description:step||description||status||title;
+    const noteText=waiting??((rework||['retry','consultation','redirect'].includes(frame.kind)||frame.state==='paused')&&step&&description?step+' · '+description:step||description||status||title);
     info.append(node('p',noteText));
-    info.title=rework&&description&&step?noteText:description||noteText;
+    info.title=waiting||rework&&description&&step?noteText:description||noteText;
     info.tabIndex=0;
     seek.title=events[0].kind==='start'?'Событие':'Показана только доступная часть истории';
     seek.max=String(events.length-1);seek.value=String(index);
@@ -1084,9 +1088,10 @@ async function refresh(){
     if(!current)j=undefined;
     else if(!j||j.id!==current.id||(current.rev>=0&&(j.rev!==current.rev||!j.usage||current.measurements!==j.measurements))){
       const path='factories/'+encodeURIComponent(current.id);
-      const [updated,usage]=await Promise.all([request<Job>(path),request<Report>(path+'/usage').catch(()=>undefined)]);
-      // Job and usage reads may straddle a concurrent worker checkpoint.
-      if(usage&&updated.rev===usage.rev)updated.usage=withSessionDetails(updated,usage);
+      const updated=await request<Job & {usage:Report}>(path+'/live');
+      if(updated.id!==current.id||updated.usage.id!==updated.id||updated.rev!==updated.usage.rev)
+        throw new Error('Изменилась версия задачи. Повторяю обновление.');
+      updated.usage=withSessionDetails(updated,updated.usage);
       updated.measurements=current.measurements;
       j=assignmentView(updated);
     }
@@ -1145,8 +1150,8 @@ async function refresh(){
     if(ticket!==epoch)return;
     refreshError='Не удалось обновить фабрику. '+String(e);
     el('liveFlag').hidden=true;
-    if(mode==='current')paint();
-    el('live').textContent='Связь прервана';
+    if(mode==='current')el('flow').classList.add('frozen');
+    el('live').textContent='Показаны последние данные · повторяю обновление';
     el('error').textContent=refreshError;
   }finally{
     if(refreshing===ticket){
