@@ -643,9 +643,10 @@ function graph() {
   const costs = monetary ? bins.map(b => estimate(flat(b.jobs), rates)) : [];
   const avgData = avg ? avgSamples(bins) : [];
   const ranged = costs.some(c => c.maxKopecks != null);
+  const minimum = costs.some(c => c.partial && c.maxKopecks == null && c.kopecks > 0);
   const colors = ['#375de9', monetary ? '#acbffd' : line ? '#c86c1f' : '#16a58c'];
   const labs = monetary
-    ? ranged ? ['Минимум · ₽', 'До максимума · ₽'] : ['Оценка · ₽']
+    ? ranged ? ['Минимум · ₽', 'До максимума · ₽'] : minimum ? ['Минимум · ₽'] : ['Оценка · ₽']
     : overall
       ? ['Всего токенов']
       : sp
@@ -680,7 +681,9 @@ function graph() {
       const cost = costs[i];
       if (cost.maxKopecks != null) return [cost.kopecks / 100, (cost.maxKopecks - cost.kopecks) / 100];
       partial ||= cost.partial;
-      return [cost.partial ? null : cost.kopecks / 100];
+      // A known positive minimum is drawn as a column; only a partial interval
+      // without any known amount stays a gap. The exact amount still renders.
+      return [cost.partial && cost.kopecks === 0 ? null : cost.kopecks / 100];
     }
     if (avg) {
       partial ||= avgData[i].inputN < avgData[i].total || avgData[i].outputN < avgData[i].total;
@@ -879,6 +882,7 @@ function graph() {
             ? 'P90 — срок завершения 90% задач. '
             : '') +
     (overall ? 'Разбивка входа и выхода неполная. ' : '') +
+    (minimum ? '≥ — известный минимум расходов. ' : '') +
     (ranged ? rangeNote + ' ' : '') +
     (partial && !line ? 'По известным измерениям.' : '');
 }
