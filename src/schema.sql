@@ -126,3 +126,10 @@ CREATE TABLE IF NOT EXISTS dev_reservations(
   id TEXT PRIMARY KEY, job TEXT NOT NULL, micros INTEGER NOT NULL CHECK(micros>0)
 );
 CREATE INDEX IF NOT EXISTS dev_reservations_job ON dev_reservations(job);
+
+CREATE TABLE IF NOT EXISTS dev_observations(
+  event TEXT PRIMARY KEY NOT NULL, job TEXT NOT NULL REFERENCES dev_jobs(id) ON DELETE CASCADE,
+  digest TEXT NOT NULL, followup TEXT REFERENCES dev_jobs(id) ON DELETE SET NULL, doc BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dev_observations_job ON dev_observations(job);
+CREATE INDEX IF NOT EXISTS dev_observations_followup ON dev_observations(followup);

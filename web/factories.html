@@ -455,6 +455,32 @@
         <div class="row"><h2 class="fill" id="chatTitle">Чат задачи</h2><a id="pr" class="link" target="_blank" rel="noopener noreferrer"></a><button id="stop" class="danger">Остановить</button><button id="resume">Продолжить</button></div>
         <details id="candidate" hidden><summary>Посмотреть проверенные изменения</summary><pre style="overflow:auto;max-height:450px"></pre></details>
         <div id="badges" class="badges"></div>
+        <a id="reportSource" class="link" hidden></a>
+        <details id="delivery" hidden>
+          <summary>Результат после слияния</summary>
+          <div class="stack" id="evidence" style="overflow-wrap:anywhere;max-height:22rem;overflow:auto"></div>
+          <form id="observe" class="stack">
+            <p>Внесите данные из среды. Подтверждённый инцидент с совпавшей версией создаст задачу на паузе. Фабрика не выполняет выкладку.</p>
+            <label>Ключ события<input name="event" placeholder="Например, monitor-308" required maxlength="120"></label>
+            <label>Среда<input name="environment" required maxlength="80"></label>
+            <label>Фактическая версия<input name="version" placeholder="Полный SHA или unknown" required maxlength="100"></label>
+            <label>Квитанция или источник<input name="receipt" required maxlength="256"></label>
+            <label>Результат<select id="observedResult" name="result">
+              <option value="deployed">Выложено, наблюдений нет</option>
+              <option value="healthy">Работа подтверждена</option>
+              <option value="incident">Подтверждён инцидент</option>
+              <option value="feedback">Отзыв для разбора</option>
+            </select></label>
+            <fieldset id="observedWindow" hidden disabled>
+              <legend>Окно наблюдения по местному времени</legend>
+              <label>С<input name="from" type="datetime-local" required></label>
+              <label>До<input name="until" type="datetime-local" required></label>
+            </fieldset>
+            <label>Описание<input name="note" id="observedNote" maxlength="1200"></label>
+            <button type="submit">Записать результат</button>
+            <small role="status" id="observedStatus"></small>
+          </form>
+        </details>
         <div id="feed" role="log"></div>
         <form id="send">
           <label id="intentField" hidden>Действие<select id="intent"><option value="message">Уточнить текущую задачу</option><option value="start">Новая задача</option></select></label>

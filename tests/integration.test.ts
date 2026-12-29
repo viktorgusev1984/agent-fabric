@@ -1251,6 +1251,10 @@ test('development MCP delegates to the worker, rechecks revisions and merges onl
   assert.deepEqual(calls.slice(7,9).map(c=>JSON.parse(c.messages[1].content).specialist),['lead','developer']);
   const retry=JSON.parse(calls[9].messages[1].content).context;
   assert.match(retry.review_feedback,/wrong value/);
+  assert.equal(JSON.parse(calls[6].messages[1].content).context.previous_rejection,undefined);
+  for(const call of calls.slice(10,12)){
+    assert.match(JSON.parse(call.messages[1].content).context.previous_rejection,/wrong value/);
+  }
   assert.match(retry.feedback,/ровно один раз/);
   assert.equal(answers.length,0);
 });
@@ -3406,4 +3410,104 @@ test('project memory separates voluntary agent notes from merge evidence and pas
   const prompt=calls.at(-1).messages;
   assert.match(prompt[0].content,/save_project_memory/);
   assert.deepEqual(JSON.parse(prompt[1].content).project_memory,[{source:'merge',text:lesson},{source:'agent',text:note}]);
+});
+
+test('merged jobs distinguish deployed, observed and ambiguous releases and deduplicate incident replay across processes',async t=>{
+  const {request,answers,mcp,until,calls}=await developmentFixture(t);
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['new value'],files:['index.ts']},
+    {summary:'update',edits:[{path:'index.ts',old:'initial',new:'final'}]},
+    {verdicts:[true],reason:'ok'},{verdicts:[true],reason:'ok'}
+  ].map(item=>JSON.stringify(item)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const j=await request('api/factories/start',{team:team.id,message:'update value'});
+  const post='api/factories/observe',path='api/factories/'+j.id;
+  const merged=await until(j.id,j=>j.state==='merged');
+  assert.equal(merged.observation,undefined);
+  const event={job:j.id,rev:merged.rev,event:'deploy-1',environment:'stage',version:merged.merged,receipt:'release-1',result:'deployed'};
+  assert.equal((await request(post,event)).outcome,'deployed');
+  const current=async()=>await request(path);
+  const observed={...event,rev:(await current()).rev,event:'obs-1',from:'2025-01-01T10:00:00Z',until:'2025-01-01T10:10:00Z',result:'healthy'};
+  await request(post,{...observed,until:observed.from},400);
+  assert.equal((await request(post,observed)).outcome,'healthy');
+  const mismatch={...observed,rev:(await current()).rev,version:'unknown',event:'alert-1',result:'incident',note:'value mismatch'};
+  const review=await request(post,mismatch);
+  assert.equal(review.outcome,'review');
+  assert.equal(review.followup,null);
+  assert.equal((await request('api/factories')).teams[0].jobs.length,1);
+  const feedback=await request(post,{...event,rev:(await current()).rev,event:'feedback-1',result:'feedback',note:'check this change'});
+  assert.equal(feedback.outcome,'review');
+  assert.equal(feedback.followup,null);
+  const alert={...mismatch,rev:(await current()).rev,version:merged.merged,event:'alert-2'};
+  const incident=await request(post,alert);
+  assert.equal(incident.outcome,'incident');
+  // Each MCP invocation opens a new factory on the persisted database.
+  assert.deepEqual(mcp('factory_observe',alert).structuredContent,incident);
+  assert.deepEqual(await request(post,alert),incident);
+  await request(post,{...alert,note:'different'},409);
+  const parent=await current();
+  assert.equal(parent.state,'merged');
+  assert.equal(parent.observations.length,5);
+  assert.equal(parent.observations[0].followup,incident.followup);
+  assert.deepEqual(parent.timeline,merged.timeline);
+  const child=await request('api/factories/'+incident.followup);
+  assert.equal(child.state,'paused');
+  assert.equal(child.reported_from,j.id);
+  assert.equal(child.pr,null);
+  const jobs=(await request('api/factories')).teams[0].jobs;
+  assert.equal(jobs.length,2);
+  assert.deepEqual(jobs.find((x:any)=>x.id===j.id).observation,parent.observation);
+  assert.equal(calls.length,5);
+});
+
+test('intake reserves slots and conflicting writers wait while independent work starts',async t=>{
+  const {answers,request,until}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  const started=new Set<string>(),writers=new Set<string>();
+  const reply=async(data:any)=>{
+    const task=data.task.owner_messages[0];
+    if(data.specialist==='lead'){
+      started.add(task);
+      if(task==='hold'||task==='later'){
+        await gate;
+        return JSON.stringify({question:'Clarify'});
+      }
+      return JSON.stringify({criteria:['modify'],files:[task==='other'?'extra.ts':'index.ts']});
+    }
+    writers.add(task);
+    await gate;
+    return JSON.stringify({ready:true});
+  };
+  answers.push(...Array(12).fill(reply));
+  const start=(message:string)=>request('api/factories/start',{team:team.id,message});
+  const first=await start('first');
+  try{
+    for(let i=0;i<200&&!writers.has('first');i++)await delay(50);
+    assert.ok(writers.has('first'));
+    const second=await start('second');
+    await start('other');
+    const hold=await start('hold');
+    const later=await start('later');
+    for(let i=0;i<200&&(!writers.has('other')||!started.has('hold'));i++)await delay(50);
+    assert.deepEqual(writers,new Set(['first','other']));
+    assert.ok(started.has('hold')&&!started.has('later'));
+    const jobs=(await request('api/factories')).teams[0].jobs;
+    const wait=(id:string)=>jobs.find((j:any)=>j.id===id).waiting_for;
+    assert.equal(wait(later.id).reason,'capacity');
+    assert.equal(wait(second.id).id,first.id);
+    assert.equal(wait(second.id).path,'index.ts');
+    assert.equal(wait(second.id).reason,'resource');
+    // Free a slot with an owner action while the other calls are in flight.
+    const queued=await request('api/factories/'+second.id);
+    await request('api/factories/stop',{job:second.id,rev:queued.rev});
+    for(let i=0;i<200&&!started.has('later');i++)await delay(50);
+    assert.ok(started.has('later'));
+    release();
+    await until(hold.id,j=>j.state==='paused');
+    await until(later.id,j=>j.state==='paused');
+  }finally{release()}
 });

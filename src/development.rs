@@ -21,6 +21,7 @@ pub(crate) use maintenance::control as diagnostics;
 mod maintenance_boundary;
 mod maintenance_evidence;
 mod maintenance_idle;
+mod observation;
 mod orchestration;
 pub(crate) mod project_memory;
 mod projects;
@@ -34,7 +35,7 @@ mod temporary_workers;
 mod timeline;
 mod workspace;
 
-// SSE is a wake-up signal only. Slow/disconnected clients catch up from SQLite.
+// SSE wakes clients and optionally streams turns. SQLite remains authoritative.
 pub(super) static CHANGES: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
 use workspace::Workspace;
@@ -637,6 +638,7 @@ pub(super) fn snapshot(f: &Factory, id: &str, usage: bool) -> Result<V> {
     let j = job(&db, id)?;
     let mut view = j.view(&team(&db, &j.team)?);
     project_memory::show(&db, &j, &mut view)?;
+    observation::show(&db, &j, &mut view)?;
     budget::Guard::for_job(&j)?.show(&db, id, &mut view)?;
     if usage {
         view["usage"] = analytics::report(&db, &j)?;
@@ -756,11 +758,14 @@ pub fn submit(f: &Factory, action: &str, b: &V) -> Result<V> {
     command(f, action, b)
 }
 fn claim_job(f: &Factory, id: &str) -> Result<Option<fs::File>> {
-    let claim = fs::OpenOptions::new()
+    claim_resource(f, id, false)
+}
+fn claim_resource(f: &Factory, id: &str, shared: bool) -> Result<Option<fs::File>> {
+    let claim = fs::OpenOptions::new().read(true)
         .create(true)
         .append(true)
         .open(f.root.join(format!("dev-job-{}.lock", hash(&json!(id)))))?;
-    match claim.try_lock() {
+    match if shared { claim.try_lock_shared() } else { claim.try_lock() } {
         Ok(()) => Ok(Some(claim)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
@@ -793,10 +798,11 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
         } else {
             None
         };
-        next = Some((entry, claim, check));
+        let Some(writes) = entry.claim_writes(f)? else { continue };
+        next = Some((entry, claim, check, writes));
         break;
     }
-    let Some((entry, _claim, _check)) = next else {
+    let Some((entry, _claim, _check, _writes)) = next else {
         return Ok(false);
     };
     let mut j = job(&db, &entry.id)?;
@@ -910,7 +916,7 @@ pub fn worker(f: Factory) {
     }
     adaptation::background(f.clone());
     run_queue(f.clone(), true);
-    for _ in 0..4 {
+    for _ in 0..dispatch::WORKERS {
         run_queue(f.clone(), false);
     }
 }
@@ -965,6 +971,12 @@ pub fn tools() -> V {
             "project category fix_check",
         ),
         (
+            "observe",
+            "Record owner-provided deployment evidence after merge. Never infer deployment from a PR. Use a stable event ID. Report result deployed, feedback, healthy or incident. The last two require completed RFC3339 from and until. Feedback and incidents require note. Only an incident for the exact merged SHA may create a paused investigation. No deployment or automatic execution.",
+            "job rev event environment version receipt result",
+            "from until note",
+        ),
+        (
             "status",
             "Read a job, current revision, progress, clarification requests and PR.",
             "job",
@@ -1015,6 +1027,7 @@ pub fn dispatch(f: &Factory, action: &str, b: &V) -> Result<V> {
     server::validate(b, &spec["inputSchema"])?;
     match action {
         "list" => list_all(f),
+        "observe" => observation::record(f, b),
         "status" => status(f, text(&b["job"])?),
         "clone" => clone(f, b),
         "update" => update(f, b),
