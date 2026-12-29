@@ -149,6 +149,7 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
         ["openapi.json"] => return Ok(asset("application/json", include_str!("openapi.json"))),
         ["api", "factories"] => development::list_all(f)?,
         ["api", "factories", team, "analytics"] => development::analytics::read(f, team, false)?,
+        ["api", "factories", job, "live"] => development::snapshot(f, job, true)?,
         ["api", "factories", job, "usage"] => development::analytics::read(f, job, true)?,
         ["api", "factories", id] => development::status(f, id)?,
         ["api", "state"] => f.state()?,

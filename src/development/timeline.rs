@@ -39,6 +39,15 @@ pub(super) struct Operation {
 }
 
 impl Operation {
+    pub(super) fn failed_check(&mut self, stage: Stage) {
+        self.ok = false;
+        self.error = Some(match stage {
+            Stage::Develop => "Проверка черновика не пройдена",
+            Stage::Plan => "Входная проверка не пройдена",
+            _ => "Проверка проекта не пройдена",
+        }.into());
+    }
+
     pub(super) fn last_tool_error(&self) -> Option<&activity::Incident> {
         self.session.as_ref()?.incidents.iter().rev()
             .find(|incident| matches!(incident, activity::Incident::ToolError { .. }))
@@ -59,6 +68,9 @@ impl Operation {
 
 // Never persist arbitrary stderr, exception details, model responses or tool arguments.
 pub(super) fn diagnostic(name: &str, error: &anyhow::Error) -> String {
+    if let Some(reason) = error.downcast_ref::<developer::ReviewError>() {
+        return reason.to_string();
+    }
     if let Some(reason) = error.downcast_ref::<harness::developer::UnassignedTool>() {
         return reason.to_string();
     }

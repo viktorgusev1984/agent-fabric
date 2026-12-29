@@ -11,6 +11,7 @@ mod context_guard;
 mod cycle;
 mod delivery;
 mod developer;
+pub(crate) mod dispatch;
 pub(crate) mod learning;
 mod learning_eval;
 mod learning_rules;
@@ -586,29 +587,24 @@ pub fn list_all(f: &Factory) -> Result<V> {
     let db = f.db()?;
     let mut teams = vec![];
     let strong = orchestration::strong_profile()?;
-    let mut counter = db.prepare("SELECT count(*) FROM dev_usage WHERE job=?")?;
+    let db = db.unchecked_transaction()?;
+    let queue = f.jobs.read(&db, false)?;
+    let now = Utc::now().timestamp();
     for id in db
         .prepare("SELECT id FROM dev_teams ORDER BY rowid DESC")?
         .query_map([], |r| r.get::<_, String>(0))?
     {
         let t = team(&db, &id?)?;
-        let mut jobs = vec![];
-        for id in db
-            .prepare("SELECT id FROM dev_jobs WHERE team=? ORDER BY rowid DESC")?
-            .query_map([&t.id], |r| r.get::<_, String>(0))?
-        {
-            let j = job(&db, &id?)?;
-            let measurements: i64 = counter.query_row([&j.id], |r| r.get(0))?;
-            jobs.push(json!({"id":j.id,"project":j.project,"measurements":measurements,"activity":activity::snapshot(&j.id),"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
-        }
+        let jobs = queue.iter().rev().filter(|j| j.team == t.id)
+            .map(|j| j.view(&db, &queue, now)).collect::<Result<Vec<_>>>()?;
         let mut improvements = vec![];
-        for id in db
-            .prepare("SELECT id FROM dev_improvements WHERE team=? ORDER BY rowid DESC LIMIT 20")?
-            .query_map([&t.id], |r| r.get::<_, String>(0))?
-        {
-            let j = job(&db, &id?)?;
-            let measurements: i64 = counter.query_row([&j.id], |r| r.get(0))?;
-            improvements.push(json!({"id":j.id,"measurements":measurements,"activity":activity::snapshot(&j.id),"state":j.state,"stage":j.stage,"rev":j.rev,"title":j.messages[0].chars().take(100).collect::<String>()}));
+        let mut stmt = db.prepare("SELECT id,rev FROM dev_improvements WHERE team=? ORDER BY rowid DESC LIMIT 20")?;
+        let mut rows = stmt.query([&t.id])?;
+        while let Some(row) = rows.next()? {
+            let entry = f.jobs.entry(&db, row.get(0)?, row.get(1)?)?;
+            let mut view = entry.view(&db, &[], now)?;
+            view.as_object_mut().unwrap().remove("project");
+            improvements.push(view);
         }
         let mut v = json!(t);
         if let Some(client) = &strong {
@@ -633,11 +629,18 @@ pub fn list_all(f: &Factory) -> Result<V> {
     Ok(json!({"target":target,"teams":teams}))
 }
 pub fn status(f: &Factory, id: &str) -> Result<V> {
+    snapshot(f, id, false)
+}
+pub(super) fn snapshot(f: &Factory, id: &str, usage: bool) -> Result<V> {
     let db = f.db()?;
+    let db = db.unchecked_transaction()?;
     let j = job(&db, id)?;
     let mut view = j.view(&team(&db, &j.team)?);
     project_memory::show(&db, &j, &mut view)?;
     budget::Guard::for_job(&j)?.show(&db, id, &mut view)?;
+    if usage {
+        view["usage"] = analytics::report(&db, &j)?;
+    }
     Ok(view)
 }
 pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
@@ -766,34 +769,46 @@ fn claim_job(f: &Factory, id: &str) -> Result<Option<fs::File>> {
 
 fn tick(f: &Factory, background: bool) -> Result<bool> {
     let db = f.db()?;
-    let mut next = None;
-    for id in db
-        .prepare(if background {
-            "SELECT id FROM dev_improvements WHERE state='running' ORDER BY rowid"
-        } else {
-            "SELECT id FROM dev_jobs WHERE state='running' ORDER BY rowid"
-        })?
-        .query_map([], |r| r.get::<_, String>(0))?
-    {
-        let j = job(&db, &id?)?;
-        if j.after <= Utc::now().timestamp() {
-            // Keep the claim while model I/O runs, without holding a SQLite transaction.
-            let Some(claim) = claim_job(f, &j.id)? else {
-                continue;
-            };
-            next = Some((j, claim));
-            break;
+    let queue = if background {
+        let mut stmt = db.prepare("SELECT id,rev FROM dev_improvements WHERE state='running' ORDER BY rowid")?;
+        let mut rows = stmt.query([])?;
+        let mut entries = vec![];
+        while let Some(row) = rows.next()? {
+            entries.push(f.jobs.entry(&db, row.get(0)?, row.get(1)?)?);
         }
+        entries
+    } else {
+        f.jobs.read(&db, true)?
+    };
+    let now = Utc::now().timestamp();
+    let mut next = None;
+    for entry in &queue {
+        if !entry.running() || entry.after > now || (!background && entry.waiting_for(&queue, now).is_some()) {
+            continue;
+        }
+        let Some(claim) = claim_job(f, &entry.id)? else { continue };
+        let check = if !background && entry.stage == Stage::Check {
+            let Some(lock) = entry.claim_check(f, &db)? else { continue };
+            Some(lock)
+        } else {
+            None
+        };
+        next = Some((entry, claim, check));
+        break;
     }
-    let Some((mut j, _claim)) = next else {
+    let Some((entry, _claim, _check)) = next else {
         return Ok(false);
     };
+    let mut j = job(&db, &entry.id)?;
+    if j.rev != entry.rev {
+        return Ok(true);
+    }
     let _guard = if matches!(j.stage, Stage::Publish | Stage::Merge) {
         Some(lock(f, background)?)
     } else {
         None
     };
-    if job(&db, &j.id)?.rev != j.rev {
+    if _guard.is_some() && job(&db, &j.id)?.rev != j.rev {
         return Ok(true);
     }
     let t = team(&db, &j.team)?;

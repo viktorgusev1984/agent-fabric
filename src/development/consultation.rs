@@ -122,6 +122,9 @@ fn question(response: &Result<V>) -> Result<Option<String>> {
             outbound::check(v)?;
             Ok(Some(q.trim().to_owned()))
         }
+        Err(e) if e.is::<developer::ReviewError>() => Ok(Some(format!(
+            "{e}. Как оформить результат проверки, сохранив независимую оценку?"
+        ))),
         // A rejected request can be corrected without granting any permissions.
         Err(e) if e.is::<harness::developer::UnassignedTool>() => {
             let tool = timeline::diagnostic("model", e);
@@ -263,20 +266,14 @@ impl<'a> Desk<'a> {
         };
         // A non-zero exit is a failed operation, but the developer still
         // needs its filtered output. Infrastructure errors abort the request.
-        let mut failed = None;
-        let (result, op) = self.meter.measure(key, "check", || {
+        let (result, op) = self.meter.check(key, || {
             self.meter.validate_draft(self.team, w.policy)?;
-            let check = w.check_draft(&self.tree, files, edits)?;
-            if !check.ok {
-                failed = Some(check);
-                bail!("Проверка черновика не пройдена");
-            }
-            Ok(check)
+            w.check_draft(&self.tree, files, edits)
         });
         report(Event::Operation(op))?;
-        let check = match (result, failed) {
-            (Ok(check), _) | (_, Some(check)) => check,
-            (Err(error), None) => {
+        let check = match result {
+            Ok(check) => check,
+            Err(error) => {
                 report(Event::DraftCheck(
                     key.into(),
                     "Сбой запуска проверки черновика.".into(),
