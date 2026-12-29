@@ -1,7 +1,7 @@
 import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
 import {projection,type Report} from './metrics.js';
 import {cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
-import {budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
+import {pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
 type Team={setups?:Record<string,Setup>;lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
@@ -831,7 +831,8 @@ function showPanel(panel:'diagram'|'overview'|'statsPanel'){
   else showStatistics();
 }
 function overview(){
-  el('overview').replaceChildren(...teams.map(t=>{
+  const panel=el('overview');
+  panel.replaceChildren(...teams.map(t=>{
     const button=document.createElement('button');
     const jobs=t.jobs;
     const count=(state:string)=>jobs.filter(j=>j.state===state).length;
@@ -841,6 +842,14 @@ function overview(){
     button.onclick=()=>navigate(t.id);
     return button;
   }));
+  const next=pausedRecommendation(teams);
+  if(next){
+    const action=node('button','','recommendation');
+    action.append(node('strong','Открыть задачу · '+next.teamTitle),
+      node('span',next.jobTitle),node('small',next.reason));
+    action.onclick=()=>navigate(next.jobId);
+    panel.prepend(action);
+  }
 }
 btn('allTeams').onclick=()=>showPanel(el('overview').hidden?'overview':'diagram');
 btn('statistics').onclick=()=>showPanel(el('statsPanel').hidden?'statsPanel':'diagram');
