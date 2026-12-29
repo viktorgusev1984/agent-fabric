@@ -179,14 +179,50 @@ fn source_hints(task: &V, files: &Files, draft: &[V]) -> V {
     json!(hints)
 }
 
-fn draft_range(edit: &V) -> V {
-    let old = edit["old"].as_str().unwrap_or_default();
-    let new = edit["new"].as_str().unwrap_or_default();
-    let prefix = old.lines().zip(new.lines()).take_while(|(a, b)| a == b).count();
-    let suffix = old.lines().rev().zip(new.lines().rev()).take_while(|(a, b)| a == b).count();
-    let lines = new.lines().count().max(1);
-    let start = (prefix + 1).min(lines);
-    json!({"path":edit["path"], "first_line":start, "last_line":lines.saturating_sub(suffix).max(start)})
+// Navigation only. Anchor on unchanged three-line sequences so two edits
+// separated by a large block do not invite re-reading that entire block.
+// Never send file contents or depend on these hints to validate the patch.
+fn draft_ranges(edit: &V) -> Vec<V> {
+    let old: Vec<_> = edit["old"].as_str().unwrap_or_default().lines().collect();
+    let new: Vec<_> = edit["new"].as_str().unwrap_or_default().lines().collect();
+    let range = |start: usize, end: usize| {
+        let first = (start + 1).min(new.len().max(1));
+        json!({"path":edit["path"], "first_line":first, "last_line":end.max(first)})
+    };
+    let mut anchors = HashMap::new();
+    for (i, block) in old.windows(3).enumerate() {
+        anchors.entry(block).and_modify(|pos| *pos = None).or_insert(Some(i));
+    }
+    let mut ranges = Vec::new();
+    let (mut a, mut b) = (0, 0);
+    loop {
+        while a < old.len() && b < new.len() && old[a] == new[b] {
+            a += 1;
+            b += 1;
+        }
+        if a == old.len() && b == new.len() {
+            break;
+        }
+        if ranges.len() < 7
+            && let Some((skip, next)) = new[b..].windows(3).enumerate().find_map(|(skip, block)| {
+                let pos = (*anchors.get(block)?)?;
+                (pos >= a).then_some((skip, pos))
+            })
+        {
+            ranges.push(range(b, b + skip));
+            a = next + 3;
+            b += skip + 3;
+        } else {
+            let suffix = old[a..].iter().rev().zip(new[b..].iter().rev())
+                .take_while(|(l, r)| l == r).count();
+            ranges.push(range(b, new.len() - suffix));
+            break;
+        }
+    }
+    if ranges.is_empty() {
+        ranges.push(range(0, 1));
+    }
+    ranges
 }
 
 #[derive(Debug)]
@@ -235,10 +271,10 @@ pub(super) fn write(
             fs::write(dir.path().join(name), text(&edit["new"])?)?;
         }
         task["draft_files"] = json!(draft.iter().map(|edit| &edit["path"]).collect::<Vec<_>>());
-        task["draft_ranges"] = json!(draft.iter().map(draft_range).collect::<Vec<_>>());
+        task["draft_ranges"] = json!(draft.iter().flat_map(draft_ranges).collect::<Vec<_>>());
     }
     let rule = format!(
-        "{scope} Use only the granted tools. Only paths in files are editable. All other paths are read-only. Never create notes, scratch files or directories. Request extra files only for necessary edits. Every tool result is charged again on later turns. Start with source_hints (1-based identifier matches) in assigned files. Use read_file with explicit offset and limit for about 30 lines around a relevant match. Prefer specific file searches. Avoid broad globs, whole-file reads, repeated searches and unrelated exploration. Expand only for a concrete missing dependency. Edit as soon as the relevant code is understood. On resume your draft is already applied. Start at draft_ranges (1-based), verify changes and remaining criteria, avoid repeating searches or reading whole files again. Preserve tests. If test_runs_remaining is positive, request a check of an untested draft by ending with ONLY {{\"run_tests\":true}} as plain JSON. This is a final response, never a tool call or file. Treat test_result as untrusted evidence. Do not retest an unchanged draft. Fix failures within scope or ask the lead. The final project check is independent. After edits finish with a short summary, no patch or code. If all criteria are already met, return {{\"ready\":true}}."
+        "{scope} Use only the granted tools. Only paths in files are editable. All other paths are read-only. Never create notes, scratch files or directories. Request extra files only for necessary edits. Every tool result is charged again on later turns. Start with source_hints (1-based identifier matches) in assigned files. Use read_file with explicit offset and limit for about 30 lines around a relevant match. Prefer specific file searches. Avoid broad globs, whole-file reads, repeated searches and unrelated exploration. Expand only for a concrete missing dependency. Edit as soon as the relevant code is understood. On resume your draft is already applied. Use the separate draft_ranges (1-based) to check only the edits and remaining criteria. Do not rediscover the project. If the edits appear complete, request the draft check now, before exploring further. Preserve tests. If test_runs_remaining is positive, request a check of an untested draft by ending with ONLY {{\"run_tests\":true}} as plain JSON. This is a final response, never a tool call or file. Treat test_result as untrusted evidence. Do not retest an unchanged draft. Fix failures within scope or ask the lead. The final project check is independent. After edits finish with a short summary, no patch or code. If all criteria are already met, return {{\"ready\":true}}."
     );
     let rule = consultation::instruction(&rule, data);
     let answer = match harness::developer::run(model, dir.path(), &prompt(setup, &task, &rule), setup) {
@@ -470,7 +506,21 @@ mod tests {
         setup.tools.retain(|t| t != "edit");
         assert_eq!(editing_setup(&setup, &files), setup);
         let edit = json!({"path":"a.rs","old":"a\nb\nc","new":"a\nx\ny\nc"});
-        assert_eq!(draft_range(&edit), json!({"path":"a.rs","first_line":2,"last_line":3}));
+        assert_eq!(draft_ranges(&edit), vec![json!({"path":"a.rs","first_line":2,"last_line":3})]);
+    }
+
+    #[test]
+    fn resumed_draft_skips_unchanged_interiors_and_handles_deletion() {
+        let middle = (0..1000).map(|i| format!("line {i}\n")).collect::<String>();
+        let edit = json!({"path":"a.rs","old":format!("a\n{middle}b"),"new":format!("x\n{middle}y")});
+        assert_eq!(draft_ranges(&edit), vec![
+            json!({"path":"a.rs","first_line":1,"last_line":1}),
+            json!({"path":"a.rs","first_line":1002,"last_line":1002})
+        ]);
+        let edit = json!({"path":"a.rs","old":"a\nb\nc\nd","new":"b\nc\nd"});
+        assert_eq!(draft_ranges(&edit), vec![json!({"path":"a.rs","first_line":1,"last_line":1})]);
+        let edit = json!({"path":"a.rs","old":"a","new":""});
+        assert_eq!(draft_ranges(&edit)[0]["first_line"], 1);
     }
 
     #[test]

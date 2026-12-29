@@ -802,3 +802,15 @@ test('observations apply only to merged tasks and preserve unknown outcomes',()=
     assert.equal(label({state:'running',stage:'test',observation}),'Тестирование');
   }
 });
+
+test('queue identifies capacity and the file owner without hiding pauses',()=>{
+  const base={stage:'plan',state:'running'};
+  const owner={id:'abcdef1234',pr:null};
+  for(const [reason,name] of [['ci','CI'],['review','проверяющие'],['capacity','лимит']] as const){
+    assert.ok(label({...base,waiting_for:{...owner,reason}}).includes(name));
+  }
+  assert.equal(label({...base,waiting_for:{...owner,reason:'ci',seconds:120}}),'В очереди 2 мин · заняты проверки CI');
+  const task={...base,stage:'develop',waiting_for:{...owner,reason:'resource' as const,path:'src/a.ts'}};
+  assert.match(label(task),/src\/a\.ts.*#abcdef/);
+  assert.equal(label({...task,state:'paused'}),label({...base,state:'paused'}));
+});

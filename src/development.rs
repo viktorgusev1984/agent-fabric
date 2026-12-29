@@ -35,7 +35,7 @@ mod temporary_workers;
 mod timeline;
 mod workspace;
 
-// SSE is a wake-up signal only. Slow/disconnected clients catch up from SQLite.
+// SSE wakes clients and optionally streams turns. SQLite remains authoritative.
 pub(super) static CHANGES: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
 use workspace::Workspace;
@@ -758,11 +758,14 @@ pub fn submit(f: &Factory, action: &str, b: &V) -> Result<V> {
     command(f, action, b)
 }
 fn claim_job(f: &Factory, id: &str) -> Result<Option<fs::File>> {
-    let claim = fs::OpenOptions::new()
+    claim_resource(f, id, false)
+}
+fn claim_resource(f: &Factory, id: &str, shared: bool) -> Result<Option<fs::File>> {
+    let claim = fs::OpenOptions::new().read(true)
         .create(true)
         .append(true)
         .open(f.root.join(format!("dev-job-{}.lock", hash(&json!(id)))))?;
-    match claim.try_lock() {
+    match if shared { claim.try_lock_shared() } else { claim.try_lock() } {
         Ok(()) => Ok(Some(claim)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
@@ -795,10 +798,11 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
         } else {
             None
         };
-        next = Some((entry, claim, check));
+        let Some(writes) = entry.claim_writes(f)? else { continue };
+        next = Some((entry, claim, check, writes));
         break;
     }
-    let Some((entry, _claim, _check)) = next else {
+    let Some((entry, _claim, _check, _writes)) = next else {
         return Ok(false);
     };
     let mut j = job(&db, &entry.id)?;
@@ -912,7 +916,7 @@ pub fn worker(f: Factory) {
     }
     adaptation::background(f.clone());
     run_queue(f.clone(), true);
-    for _ in 0..4 {
+    for _ in 0..dispatch::WORKERS {
         run_queue(f.clone(), false);
     }
 }

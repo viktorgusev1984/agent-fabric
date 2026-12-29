@@ -124,10 +124,14 @@ export function sessionEstimate(op: Operation) {
 export function turnDetail(turn: TurnUsage) {
   const sample: Sample = { ...turn, name:'model', role:'', stage:'', seq:null,
     elapsed_us:0, cost_micros:null, ok:true, rework:false };
+  const one = (i: number) => price([sample], rates.map((rate, j) => j === i ? rate : 0));
   const amount = cash ? price([sample], rates.map((rate, i) => i < 3 ? rate : 0)) : '';
+  const parts = cash && turn.cached_tokens != null
+    ? ['Вход без кэша ' + one(0), 'Вход из кэша ' + one(1), 'Выход ' + one(2)]
+    : [];
   return ['Ход ' + turn.turns, amount, 'вход ' + fmt(turn.input_tokens),
     'из кэша ' + (turn.cached_tokens == null ? '—' : fmt(turn.cached_tokens)),
-    'выход ' + fmt(turn.output_tokens)].filter(Boolean).join(' · ');
+    'выход ' + fmt(turn.output_tokens), ...parts].filter(Boolean).join(' · ');
 }
 const rangeNote = 'Доля входных токенов из кэша неизвестна. Границы рассчитаны по обеим ставкам за вход.';
 function costNote(ops: Sample[], r: number[]) {
