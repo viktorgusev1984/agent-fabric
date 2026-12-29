@@ -59,6 +59,8 @@
     #workspace button:disabled {cursor:default}
     #overview {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:14px;padding:var(--pad)}
     #overview button {display:grid;text-align:left;justify-content:stretch;overflow-wrap:anywhere;padding:16px}
+    #overview .recommendation {grid-column:1/-1;gap:6px;border-color:var(--blue)}
+    #overview .recommendation strong {color:var(--blue)}
     .task-heading {gap:12px;padding:0 var(--pad) 14px;line-height:1.2}
     #mapTask {flex:1;min-width:0;font-size:clamp(19px,2.1vw,36px);letter-spacing:-.035em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     #jobRef {font-size:clamp(16px,1.55vw,26px);font-weight:700;color:var(--blue)}
