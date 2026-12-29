@@ -364,6 +364,16 @@ export function planRoute<T>(nodes:T[]){
     outgoing:nodes.slice(-1)
   };
 }
+// R41: причина паузы — текст последней видимой записи истории без пробелов
+// по краям. Запись «Пауза · …» отдаёт только свою причину, а префикс
+// «Повтор этапа · …» сохраняется. Символы считаются по кодовым точкам,
+// длинную причину сокращаем до 159 символов с многоточием.
+function pauseReason(j?:Job){
+  const text=j?.history.at(-1)?.text?.trim()??'';
+  const reason=text.replace(/^Пауза · ?/,'').trim();
+  const chars=[...reason];
+  return chars.length>160?chars.slice(0,159).join('')+'…':reason;
+}
 export function graph(roles:string[],j?:Job):Card[][] {
   const a=j?.adaptation, parts=a?.parts??[];
   const frame=j?.timeline?.at(-1);
@@ -507,6 +517,15 @@ export function graph(roles:string[],j?:Job):Card[][] {
     if(j.state!=='running')c.waitReason=label(j);
     else if(i>=2)c.waitReason=i===active?'В очереди на запуск':gate[i];
   }));
+  // Пауза держит статус на карточке текущего этапа, а причину показывает
+  // только в его ряду, не помечая работу активной и не перенося её дальше.
+  if(j?.state==='paused'){
+    const reason=pauseReason(j);
+    const wait=reason?'Пауза · '+reason:'Пауза';
+    rows[column(j.stage)]?.forEach(c=>{
+      if(c.state==='hold'&&c.status==='Пауза')c.waitReason=wait;
+    });
+  }
   return rows;
 }
 
