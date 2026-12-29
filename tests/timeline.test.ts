@@ -309,6 +309,87 @@ test('design, stopped, failed, skipped and local-only runs are distinct',()=>{
   assert.equal(local[5][0].title,'Локальный коммит');
 });
 
+test('R41 пауза держит статус и показывает причину только на карточке текущего этапа',()=>{
+  const paused={...job,state:'paused',stage:'develop',
+    history:[{role:'owner',text:'Требования'},{role:'system',text:'Пауза · Недоступна модель'}]};
+  const hold=graph(roles,paused)[1][0];
+  assert.equal(hold.state,'hold');
+  assert.equal(hold.status,'Пауза');
+  assert.equal(hold.waitReason,'Пауза · Недоступна модель');
+  // Пауза не подсвечивает работу как активную, завершённые карточки целы.
+  const rows=graph(roles,paused);
+  assert.deepEqual(rows.flat().filter(c=>c.state==='active'),[]);
+  assert.equal(rows[0][0].state,'passed');
+  assert.equal(rows[0][0].status,'✓ Готово');
+  // Причина не переносится на другие этапы и состояния.
+  const later=graph(roles,{...paused,stage:'critic'});
+  assert.deepEqual(later.flat().filter(c=>c.state==='hold'&&c.status==='Пауза').map(c=>c.key),['critic','audit']);
+  assert.ok(later.flat().filter(c=>!(c.state==='hold'&&c.status==='Пауза'))
+    .every(c=>c.waitReason!=='Пауза · Недоступна модель'));
+  const stopped=graph(roles,{...job,state:'stopped',stage:'develop',
+    history:[{role:'system',text:'Пауза · Недоступна модель'}]})[1][0];
+  assert.equal(stopped.status,'Остановлено');
+  assert.notEqual(stopped.waitReason,'Пауза · Недоступна модель');
+});
+
+test('R41 причина берётся из последней записи, обрезается и укорачивается до 160 символов',()=>{
+  const card=(text:string)=>graph(roles,{...job,state:'paused',stage:'develop',history:[{role:'system',text}]})[1][0];
+  assert.equal(card('  Недоступна модель  ').waitReason,'Пауза · Недоступна модель');
+  assert.equal(card('Пауза · Недоступна модель').waitReason,'Пауза · Недоступна модель');
+  assert.equal(card('а'.repeat(160)).waitReason,'Пауза · '+'а'.repeat(160));
+  assert.equal(card('а'.repeat(161)).waitReason,'Пауза · '+'а'.repeat(159)+'…');
+});
+
+test('R41 префикс «Повтор этапа ·» сохраняется после удаления крайних пробелов',()=>{
+  const card=graph(roles,{...job,state:'paused',stage:'develop',
+    history:[{role:'system',text:'  Повтор этапа · Модель не ответила  '}]})[1][0];
+  assert.equal(card.waitReason,'Пауза · Повтор этапа · Модель не ответила');
+});
+
+test('R41 причина считается по кодовым точкам и не разрывает эмодзи на границе',()=>{
+  const card=(text:string)=>graph(roles,{...job,state:'paused',stage:'develop',history:[{role:'system',text}]})[1][0];
+  const at160='а'.repeat(159)+'😀';
+  assert.equal(card(at160).waitReason,'Пауза · '+at160);
+  const over161='а'.repeat(158)+'😀'+'б'+'в';
+  assert.equal(card(over161).waitReason,'Пауза · '+'а'.repeat(158)+'😀…');
+});
+
+test('R41 причина паузы разработки не переносится на карточку руководителя',()=>{
+  const paused={...job,state:'paused',stage:'develop',
+    workers:{revision:[{key:'lead',title:'Руководитель',status:'hold'}]},
+    history:[{role:'system',text:'Пауза · Недоступна модель'}]};
+  const rows=graph(roles,paused);
+  assert.equal(rows[1][0].waitReason,'Пауза · Недоступна модель');
+  assert.equal(rows[0][0].waitReason,undefined);
+});
+
+test('R41 при пустой причине остаётся только «Пауза» без подстановки прошлых записей',()=>{
+  for(const history of [[],[{role:'system',text:''}],[{role:'system',text:'   '}],[{role:'system',text:'Пауза ·  '}]]){
+    const card=graph(roles,{...job,state:'paused',stage:'develop',history})[1][0];
+    assert.equal(card.status,'Пауза');
+    assert.equal(card.waitReason,'Пауза');
+  }
+  const blank=graph(roles,{...job,state:'paused',stage:'develop',
+    history:[{role:'system',text:'Старая причина'},{role:'system',text:'   '}]})[1][0];
+  assert.equal(blank.waitReason,'Пауза');
+});
+
+test('R41 исторический кадр читает только записи в пределах history_len',()=>{
+  const source={...job,state:'paused',stage:'develop',history:[
+    {role:'lead',text:'План'},
+    {role:'system',text:'Пауза · Текущая причина'}
+  ]};
+  const visible=atFrame(source,{...frame,history_len:1,state:'paused'});
+  assert.deepEqual(visible.history.map(e=>e.text),['План']);
+  assert.equal(graph(roles,visible)[1][0].waitReason,'Пауза · План');
+  const zero=atFrame(source,{...frame,history_len:0,state:'paused'});
+  assert.deepEqual(zero.history,[]);
+  assert.equal(graph(roles,zero)[1][0].waitReason,'Пауза');
+  const bounded=atFrame({...source,history:[...source.history,
+    {role:'system',text:'Пауза · За границей'}]},{...frame,history_len:2,state:'paused'});
+  assert.equal(graph(roles,bounded)[1][0].waitReason,'Пауза · Текущая причина');
+});
+
 test('R24 merged GitHub card keeps the PR, marks the merge and shows the unknown environment outcome',()=>{
   const card=graph(roles,job)[5][0];
   assert.equal(card.key,'github');
