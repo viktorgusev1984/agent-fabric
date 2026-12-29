@@ -12,6 +12,7 @@ pub(crate) enum Phase {
     Generating,
     Answering,
     Retrying,
+    Testing,
     Tool,
 }
 

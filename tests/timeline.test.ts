@@ -29,6 +29,7 @@ test('live cards describe assigned work and keep explicit statuses',()=>{
   const active={key:'developer#1',state:'active',status:'В работе'};
   const running={...job,...frame,timeline:[frame]};
   assert.equal(liveAction(active,running),'Готовит правки');
+  assert.equal(liveAction(active,running,{phase:'testing'}),'Проверяет черновик');
   const back={...frame,from:'critic',kind:'rework'};
   assert.equal(liveAction(active,{...running,timeline:[back,frame]}),'Дорабатывает код');
   for(const status of ['↻ Повтор','Разбирает замечания','↶ На доработку']){
@@ -516,7 +517,7 @@ test('retry and tool errors move from live to stored journal once, scoped to rol
     {time:at(2),turn:2,kind:'retry',number:1,delay_ms:1500},
     {time:at(3),turn:2,kind:'tool_error',tool:'edit'}
   ]};
-  const op={role:'developer',name:'model',stage:'develop',time:at(4),iteration:1,session,ok:false,error:'Незавершённый сеанс Nessy'};
+  const op={role:'developer',name:'model',stage:'develop',time:at(4),iteration:1,session,ok:false,error:'Незавершённый сеанс агента'};
   const j={...job,...frame,history:[{role:'owner',time:at(1),text:'start'}]};
   const live=jobJournal(j,{developer:{session,phase:'generating'}});
   assert.equal(live.length,3);
@@ -524,7 +525,7 @@ test('retry and tool errors move from live to stored journal once, scoped to rol
   assert.match(live[2].text,/Ошибка инструмента edit/);
   const saved=jobJournal({...j,usage:{ops:[op]}});
   assert.deepEqual(saved.slice(0,3).map(e=>e.text),live.map(e=>e.text));
-  assert.match(saved[3].text,/Ход 3 · Незавершённый сеанс Nessy/);
+  assert.match(saved[3].text,/Ход 3 · Незавершённый сеанс агента/);
   const next=jobJournal({...j,usage:{ops:[op,{...op,session:undefined,ok:true}]}},{developer:{session:{...session,incidents:[{...session.incidents[0],time:at(5)}]}}});
   assert.match(next.at(-1).text,/попытка 3/);
   const f={...frame,history_len:1,time:at(1)};
@@ -547,6 +548,15 @@ test('failed reads show a reason and project path only in the matching job and r
   assert.equal(op.session.incidents[0].file,undefined);
   assert.equal(withSessionDetails({...j,timeline:[]},{ops:[op]}).ops[0],op);
   assert.match(incidentText({...error,reason:undefined}),/Причина не сохранена/);
+  assert.equal(incidentText({...error,tool:'grep_search',file:'web',reason:'Некорректное регулярное выражение'}),
+    'Ход 3 · Ошибка инструмента grep_search · web · Некорректное регулярное выражение');
+});
+
+test('a failed draft check appears once with its filtered diagnostic',async()=>{
+  const {jobJournal}=await import('../dist/timeline.js');
+  const event={role:'developer',time:new Date().toISOString(),kind:'draft_check',text:'Проверка черновика не пройдена. TS123'};
+  const op={name:'check',stage:'develop',role:event.role,time:event.time,ok:false};
+  assert.deepEqual(jobJournal({...job,history:[event],usage:{ops:[op]}}),[event]);
 });
 
 test('legacy failures resolve only their own retry or pause, without future replay events',async()=>{

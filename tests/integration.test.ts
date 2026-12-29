@@ -2425,12 +2425,14 @@ test('recovery recruits a scoped developer and still checks and reviews before p
   for(const role of ['tester','critic','github'])assert.ok(roles.indexOf(role)>roles.lastIndexOf('developer'));
   assert.equal(answers.length,0);
 });
-test('native factory provisions tools and a guest checks the actual edited tree before merge',async t=>{
+test('native factory tests drafts in isolation and a guest checks the actual edited tree before merge',async t=>{
   const {profiles,settings}=native(t);
   const developer={tools:['read_file','edit'],skills:['implementation'],max_turns:7,max_tools:5};
   const guest={tools:['read_file'],skills:['security'],max_turns:4,max_tools:3};
   const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'},setups:{developer}};
-  const plan={criteria:['fixed'],files:['index.ts'],specialists:[{title:'Audit',instructions:'Inspect the change',setup:guest}]};
+  // Together these files exceed the inline prompt limit. Native sessions only receive names.
+  const large=['view.ts','view.test.ts'];
+  const plan={criteria:['fixed'],files:['index.ts',...large],specialists:[{title:'Audit',instructions:'Inspect the change',setup:guest}]};
   writeFileSync(profiles.clients.work.bin,`#!/usr/bin/env node
 const fs=require('node:fs'),assert=require('node:assert/strict');
 const input=fs.readFileSync(0,'utf8'),args=process.argv.slice(2);
@@ -2469,20 +2471,41 @@ const lead=role==='lead',writer=role==='developer';
 const asking=writer&&!assignment.lead_reply,consulting=lead&&assignment.context.requester;
 call('read_file',asking);
 assert.equal(fs.readFileSync('extra.ts','utf8'),'untouched');
-assert.equal(fs.readFileSync('index.ts','utf8'),lead||writer?'initial':'fixed');
+if(writer){
+  assert.deepEqual(assignment.context.files,['index.ts','view.test.ts','view.ts']);
+  assert.ok(fs.statSync('view.test.ts').size>64000);
+}
+const check=assignment.test_result;
+const current=fs.readFileSync('index.ts','utf8');
+assert.equal(current,writer&&check?(check.passed?'fixed':'broken'):lead||writer?'initial':'fixed');
 if(consulting)assert.equal(assignment.context.last_tool_error.file,'missing.ts');
 if(writer&&!asking){
   assert.equal(assignment.lead_reply.message,'Read index.ts');
-  call('edit');fs.writeFileSync('index.ts','fixed');call('read_file');
+  assert.ok(instruction.includes('run_tests'));
+  assert.equal(assignment.test_runs_remaining,check?(check.passed?0:1):2);
+  if(check){
+    assert.deepEqual(assignment.draft_files,['index.ts']);
+    assert.equal(check.output,current);
+  }
+  if(!check?.passed){
+    call('edit');fs.writeFileSync('index.ts',check?'fixed':'broken');call('read_file');
+  }
 }
 const result=asking?JSON.stringify({ask_lead:'Which file?'})
   :consulting?JSON.stringify({action:'advise',message:'Read index.ts'})
+  :writer&&!check?.passed?JSON.stringify({run_tests:true})
   :lead?JSON.stringify(${JSON.stringify(plan)}):writer?JSON.stringify({summary:'Fixed addition',save_project_memory:'index.ts owns addition.'}):JSON.stringify({verdicts:[true],reason:'checked'});
 assistant({type:'text',text:result});
 emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_denials:[],result,
   usage:{input_tokens:100,cache_read_input_tokens:50,output_tokens:8}});
 `);
-  const {request,until,git}=await developmentFixture(t,undefined,[],undefined,settings.FABRIC_CLIENTS_FILE);
+  const {request,until,git,policy}=await developmentFixture(t,['/bin/sh','-c','cat index.ts && grep -q fixed index.ts'],[],undefined,settings.FABRIC_CLIENTS_FILE);
+  const project=JSON.parse(readFileSync(policy,'utf8'));
+  writeFileSync(policy,JSON.stringify({...project,paths:[...project.paths,...large]}));
+  const root=git('rev-parse','--show-toplevel');
+  for(const name of large)writeFileSync(join(root,name),'// example line\n'.repeat(4500));
+  git('add',...large);
+  git('commit','-qm','Prepare native assignment');
   const created=await request('api/factories/create',{message:'build a software team',client:'work'});
   assert.deepEqual(created.setups.developer,developer);
   const job=await request('api/factories/start',{team:created.id,message:'fix index.ts'});
@@ -2490,6 +2513,10 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   assert.ok(done.project_memory.saved.some(n=>n.role==='developer'&&n.source==='agent'&&n.text==='index.ts owns addition.'));
   assert.ok(done.history.some(e=>e.role==='developer'&&e.text==='Fixed addition'));
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
+  const checks=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.name==='check');
+  assert.deepEqual(checks.map((o:any)=>[o.role,o.ok]),[['developer',false],['developer',true],['check#project',true]]);
+  assert.ok(done.history.some(e=>e.kind==='draft_check'&&e.text.includes('broken')));
+  assert.equal(ops.filter((o:any)=>o.role==='developer').length,4);
   const [blocked,edit]=ops.filter((o:any)=>o.role==='developer');
   assert.equal(blocked.session.incidents[0].file,'missing.ts');
   assert.match(blocked.session.incidents[0].reason,/Файл не найден/);

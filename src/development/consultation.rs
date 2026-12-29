@@ -144,6 +144,7 @@ fn question(response: &Result<V>) -> Result<Option<String>> {
 
 pub(super) enum Event {
     Operation(timeline::Operation),
+    DraftCheck(String, String),
     Ask(String, String),
     Advice(String, String),
     End,
@@ -159,6 +160,11 @@ impl Event {
             Self::Operation(op) => {
                 j.pending_operations.push(op);
                 return Ok(());
+            }
+            Self::DraftCheck(role, message) => {
+                j.log(&role, &message);
+                j.history.last_mut().unwrap()["kind"] = json!("draft_check");
+                return j.save(db);
             }
             Self::Ask(role, q) => {
                 j.workers.insert("consultation".into(),json!([{"key":"lead","title":"Руководитель","status":"running","requester":role}]));
@@ -207,6 +213,7 @@ pub(super) struct Desk<'a> {
     task: V,
     memory: Option<V>,
     stage: Stage,
+    tree: String,
     lead: Mutex<()>,
     redirect: OnceLock<Handoff>,
 }
@@ -217,6 +224,7 @@ impl<'a> Desk<'a> {
             meter,
             model: j.lead_model(team).clone(),
             stage: j.stage,
+            tree: j.tree.clone(),
             memory: j.memory_context(),
             task: json!({"owner_messages":j.messages,"owner_advice":j.recommendation(),"criteria":j.requirements,"files":j.files,"parts":j.adaptation.parts,"feedback":j.feedback,"stage":j.stage,"allowed_returns":targets(j.stage)}),
             lead: Mutex::new(()),
@@ -230,12 +238,62 @@ impl<'a> Desk<'a> {
         self.redirect.get().is_some()
     }
 
+    fn check_draft(
+        &self,
+        key: &str,
+        w: &Workspace,
+        data: &V,
+        edits: &V,
+        report: &mut impl FnMut(Event) -> Result<()>,
+    ) -> Result<V> {
+        report(Event::DraftCheck(
+            key.into(),
+            "Запускаю проверку черновика.".into(),
+        ))?;
+        let files = if data["assignment"].is_object() {
+            &data["files"]
+        } else {
+            &data["context"]["files"]
+        };
+        // A non-zero exit is a failed operation, but the developer still
+        // needs its filtered output. Infrastructure errors abort the request.
+        let mut failed = None;
+        let (result, op) = self.meter.measure(key, "check", || {
+            self.meter.validate_draft(self.team, w.policy)?;
+            let check = w.check_draft(&self.tree, files, edits)?;
+            if !check.ok {
+                failed = Some(check);
+                bail!("Проверка черновика не пройдена");
+            }
+            Ok(check)
+        });
+        report(Event::Operation(op))?;
+        let check = match (result, failed) {
+            (Ok(check), _) | (_, Some(check)) => check,
+            (Err(error), None) => {
+                report(Event::DraftCheck(
+                    key.into(),
+                    "Сбой запуска проверки черновика.".into(),
+                ))?;
+                return Err(error);
+            }
+        };
+        let message = if check.ok {
+            "Проверка черновика пройдена.".to_owned()
+        } else {
+            format!("Проверка черновика не пройдена. {}", check.summary)
+        };
+        report(Event::DraftCheck(key.into(), message))?;
+        Ok(json!({"passed":check.ok, "output":check.summary, "complete":check.complete}))
+    }
+
     pub(super) fn run(
         &self,
         key: &str,
         mut setup: Setup,
         mut data: V,
         sources: Option<&temporary_workers::Files>,
+        draft_workspace: Option<&Workspace>,
         mut report: impl FnMut(Event) -> Result<()>,
         mut call: impl FnMut(&V, &Setup) -> Result<V>,
     ) -> Result<V> {
@@ -245,9 +303,24 @@ impl<'a> Desk<'a> {
         if key != "lead" {
             data["consultation_rule"] = json!(true);
         }
-        for round in 0..=2 {
+        let mut remaining = 2u8;
+        let mut round = 0;
+        loop {
             ensure!(!self.redirected(), "Руководитель меняет маршрут");
+            if draft_workspace.is_some() {
+                data["test_runs_remaining"] = json!(remaining);
+            }
             let (response, op) = self.meter.model(key, || call(&data, &setup), Ok);
+            if let Some(w) = draft_workspace
+                && let Ok(request) = &response
+                && request["run_tests"] == true
+            {
+                report(Event::Operation(op))?;
+                ensure!(remaining > 0 && !self.redirected(), "Проверка черновика недоступна");
+                remaining -= 1;
+                data["test_result"] = self.check_draft(key, w, &data, &request["edits"], &mut report)?;
+                continue;
+            }
             let last_error = op.last_tool_error().cloned();
             let limit = response
                 .as_ref()
@@ -304,6 +377,7 @@ impl<'a> Desk<'a> {
                 }
                 bail!("Исполнитель не смог продолжить после двух рекомендаций");
             }
+            round += 1;
             report(Event::Ask(key.into(), q.clone()))?;
             let mut payload = json!({"specialist":"lead","brief":self.team.roles.get("lead"),"task":self.task,
                 "context":{"requester":key,"question":q,"last_tool_error":last_error,"previous":data["lead_reply"],"assignment":data["assignment"]["instructions"],"focus_files":data["context"]["focus_files"],
@@ -357,7 +431,6 @@ impl<'a> Desk<'a> {
                 }
             }
         }
-        unreachable!()
     }
 
     pub(super) fn finish(self, j: &mut Job) -> bool {

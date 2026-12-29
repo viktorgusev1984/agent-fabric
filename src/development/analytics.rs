@@ -62,6 +62,12 @@ impl<'a> Meter<'a> {
     pub(super) fn native(&self, model: &V) -> bool {
         self.guard.allows_session() && harness::developer::enabled(model)
     }
+    pub(super) fn validate_draft(&self, team: &Team, policy: &Policy) -> Result<()> {
+        let current = job(&self.factory.db()?, self.job)?;
+        ensure!(current.state == "running" && current.stage == self.stage, "Назначение завершено");
+        projects::revalidate(team, &current, policy)
+    }
+
     pub(super) fn model<T>(
         &self,
         role: &str,
@@ -91,8 +97,12 @@ impl<'a> Meter<'a> {
             Ok(None)
         };
         // Keep the live counters visible until the final sample is committed.
-        let _activity = (name == "model" && admission.is_ok())
+        let draft = name == "check" && self.stage == Stage::Develop;
+        let _activity = ((name == "model" || draft) && admission.is_ok())
             .then(|| activity::begin(self.job, role, self.stage, self.rework));
+        if draft && _activity.is_some() {
+            activity::report(activity::Phase::Testing);
+        }
         let (reservation, (result, mut op)) = match admission {
             Ok(id) => (id, timeline::measure(role, name, run)),
             Err(error) => (None, timeline::measure(role, "budget", || Err(error))),

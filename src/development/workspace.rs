@@ -358,6 +358,11 @@ impl<'a> Workspace<'a> {
     // A separate index outside the export keeps both the accepted patch and
     // the baseline untouched, even if the runner edits its working copy.
     pub(super) fn probe(&self, revision: &str, runner: &str) -> Result<(Option<i32>, String)> {
+        let dir = self.checkout(revision)?;
+        Self::local_check(dir.path(), &[runner.to_owned()])
+    }
+
+    fn checkout(&self, revision: &str) -> Result<tempfile::TempDir> {
         let scratch = tempfile::tempdir()?;
         let index = scratch.path().join("index");
         let index = Some(index.as_path());
@@ -366,8 +371,39 @@ impl<'a> Workspace<'a> {
         let dir = tempfile::tempdir()?;
         let prefix = format!("--prefix={}/", dir.path().display());
         self.git_with_index(&["checkout-index", "-a", &prefix], "", index)?;
-        Self::local_check(dir.path(), &[runner.to_owned()])
+        Ok(dir)
     }
+
+    // Always use the wave's original tree, even if a sibling has already
+    // updated the coordinator index. Never execute in the agent's directory.
+    pub(super) fn check_draft(&self, tree: &str, files: &V, edits: &V) -> Result<CheckReport> {
+        let dir = self.checkout(tree)?;
+        let assigned = files.as_object().context("Нет файлов назначения")?;
+        for edit in list(edits)? {
+            let name = text(&edit["path"])?;
+            projects::check_paths(&self.policy.path_rules(), [name])?;
+            self.policy.check_writable(name)?;
+            self.safe(name)?;
+            let old = text(assigned.get(name).context("Файл вне назначения")?)?;
+            let new = text(&edit["new"])?;
+            self.safe(old)?;
+            self.safe(new)?;
+            let path = dir.path().join(name);
+            let actual = match fs::read_to_string(&path) {
+                Ok(body) => body,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(
+                actual == old && new.len() <= FILE_CONTEXT_BYTES,
+                "Недопустимый черновик"
+            );
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, new)?;
+        }
+        self.run_check(dir.path())
+    }
+
     fn local_check(dir: &Path, args: &[String]) -> Result<(Option<i32>, String)> {
         let mut cmd = Command::new(&args[0]);
         cmd.args(&args[1..])
@@ -384,8 +420,12 @@ impl<'a> Workspace<'a> {
         let dir = tempfile::tempdir()?;
         let prefix = format!("--prefix={}/", dir.path().display());
         self.git(&["checkout-index", "-a", &prefix], "")?;
-        let (code, s) = Self::local_check(dir.path(), &self.policy.check)?;
-        Ok(self.check_report(code == Some(0), &s, dir.path()))
+        self.run_check(dir.path())
+    }
+
+    fn run_check(&self, dir: &Path) -> Result<CheckReport> {
+        let (code, s) = Self::local_check(dir, &self.policy.check)?;
+        Ok(self.check_report(code == Some(0), &s, dir))
     }
 
     fn check_report(&self, ok: bool, output: &str, dir: &Path) -> CheckReport {
@@ -485,7 +525,17 @@ mod tests {
         let tree = change(&files[0], "", "aa")?;
         assert!(change(&files[0], "a", "b").is_err());
         assert_eq!(w.inventory()?["web/index.ts"], 2);
-        change(&files[0], "aa", "updated")?;
+        let updated = change(&files[0], "aa", "updated")?;
+        let draft = |path: &str, body: &str| {
+            w.check_draft(&tree, &json!({"web/index.ts":"aa"}), &json!([{"path":path,"new":body}]))
+        };
+        let report = draft("web/index.ts", "draft")?;
+        assert!(report.ok);
+        assert_eq!(report.summary, "draft");
+        assert!(draft("web/other.ts", "other").is_err());
+        assert!(draft("web/index.ts", "private-marker").is_err());
+        assert!(draft("../index.ts", "other").is_err());
+        assert_eq!(w.git(&["write-tree"], "")?.trim(), updated);
         w.git(&["read-tree", &tree], "")?;
         let report = w.check()?;
         assert!(report.ok && report.complete);
