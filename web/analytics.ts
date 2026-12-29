@@ -22,7 +22,7 @@ import {
   type Report,
   type Sample,
 } from './metrics.js';
-import { column, correction, labels, matchesAssignment, type Job, type Summary } from './timeline.js';
+import { column, correction, labels, matchesAssignment, type Job, type Operation, type Summary, type TurnUsage } from './timeline.js';
 
 const el = (id: string) => document.getElementById(id)!;
 const select = (id: string) => el(id) as HTMLSelectElement;
@@ -117,6 +117,18 @@ const costText = (cost: ReturnType<typeof estimate>) =>
     ? cost.kopecks > 0 ? '≥ ' + amountText(cost.kopecks) : '—'
     : amountText(cost.kopecks, cost.maxKopecks);
 const price = (a: Sample[], r = rates) => costText(estimate(a, r));
+export function sessionEstimate(op: Operation) {
+  if (!cash || op.name !== 'model') return '';
+  return price([{ ...op, time:'', seq:op.seq ?? null, stage:op.stage ?? '', rework:op.rework ?? false }]);
+}
+export function turnDetail(turn: TurnUsage) {
+  const sample: Sample = { ...turn, name:'model', role:'', stage:'', seq:null,
+    elapsed_us:0, cost_micros:null, ok:true, rework:false };
+  const amount = cash ? price([sample], rates.map((rate, i) => i < 3 ? rate : 0)) : '';
+  return ['Ход ' + turn.turns, amount, 'вход ' + fmt(turn.input_tokens),
+    'из кэша ' + (turn.cached_tokens == null ? '—' : fmt(turn.cached_tokens)),
+    'выход ' + fmt(turn.output_tokens)].filter(Boolean).join(' · ');
+}
 const rangeNote = 'Доля входных токенов из кэша неизвестна. Границы рассчитаны по обеим ставкам за вход.';
 function costNote(ops: Sample[], r: number[]) {
   const cost = estimate(ops, r);
@@ -126,6 +138,7 @@ function costNote(ops: Sample[], r: number[]) {
     ((o.input_tokens == null && (r[0] || r[1])) || (o.output_tokens == null && r[2])));
   const reason = missing.length
     ? 'Нет данных о токенах в ' + missing.length + ' из ' + totals(ops).calls + ' сеансов.'
+    : ops.some(o => o.partial_tokens) ? 'В некоторых сеансах измерены только отдельные ходы.'
     : 'Для части платных ресурсов нет измерений.';
   return reason + (cost.kopecks > 0 ? ' Показана нижняя граница стоимости.' : ' Стоимость неизвестна.');
 }
@@ -317,7 +330,7 @@ export function badge(id: string, stage: number) {
       }
     }
     const share = input.missing || cache.missing || !input.value ? null : 100 * cache.value / input.value;
-    return usageText(ops) + ' · кэш ' + percent(share);
+    return usageText(ops) + ' · кэш роли ' + percent(share);
   }
   return usageText(ops);
 }

@@ -19,6 +19,9 @@ pub(crate) enum Phase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Session {
     pub turns: u64,
+    // Per-turn deltas for replay. Only the aggregate is billed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage_by_turn: Vec<TurnUsage>,
     pub setup: specialists::Setup,
     pub tools: Vec<Tool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

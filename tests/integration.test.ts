@@ -2530,11 +2530,12 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   assert.equal(git('show',done.merged+':index.ts'),'fixed');
 });
 
-for(const scenario of ['turns','missing result','retries','pause'])test('native factory session limits '+scenario,async t=>{
+for(const scenario of ['turns','missing result','retries','pause','blocked tool'])test('native factory session limits '+scenario,async t=>{
   const pause=scenario==='pause',retry=scenario==='retries',missing=scenario==='missing result';
+  const blocked=scenario==='blocked tool';
   const {profiles,settings}=native(t);
   const gate=profiles.clients.work.bin+'.turn';
-  const developer={tools:['read_file','edit'],skills:['implementation'],max_turns:retry?4:2,max_tools:5};
+  const developer={tools:['read_file','edit','write_file'],skills:['implementation'],max_turns:retry||blocked?4:2,max_tools:5};
   const tester={tools:['read_file'],skills:['testing'],max_turns:4,max_tools:1};
   const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'},setups:{developer,tester}};
   writeFileSync(profiles.clients.work.bin,`#!/usr/bin/env node
@@ -2574,7 +2575,13 @@ if(role==='lead'){
   if(!requester)result=JSON.stringify({criteria:['fixed'],files:['index.ts']});
   else if(requester==='developer'){
     assert.equal(file,'initial');
-    if(${retry}){
+    assert.deepEqual(assignment.context.tools,['read_file','edit']);
+    assert.match(assignment.context.question,/Сохранён черновик/);
+    if(${blocked}){
+      assert.equal(limit,undefined);
+      assert.match(assignment.context.question,/Инструмент вне назначения · run_shell_command/);
+      result=JSON.stringify({action:'advise',message:'Verify the draft'});
+    }else if(${retry}){
       assert.equal(limit,undefined);
       assert.equal(assignment.context.retry.retries,3);
       assert.equal(assignment.context.retry.recent_calls.at(-1).name,'edit');
@@ -2599,16 +2606,19 @@ if(role==='lead'){
   if(!assignment.lead_reply){
     call('edit');
     fs.writeFileSync('index.ts','fixed');
-    if(${retry}){
+    if(${blocked}){
+      assistant({type:'tool_use',name:'run_shell_command',id:'blocked',input:{command:'hidden secret'}});
+    }else if(${retry}){
       for(let i=0;i<3;i++)emit({type:'system',subtype:'retry',data:{reason:'network_error',message:'hidden secret'}});
     }else if(!${missing}){
       emit({type:'result',subtype:'error_max_turns',num_turns:turns,is_error:true,permission_denials:[],usage});
     }
     process.exit(1);
   }
-  assert.equal(limits.max_turns,${retry}?4:5);
+  assert.equal(limits.max_turns,${retry||blocked}?4:5);
   assert.equal(file,'fixed');
   assert.deepEqual(assignment.draft_files,['index.ts']);
+  assert.deepEqual(assignment.draft_ranges,[{path:'index.ts',first_line:1,last_line:1}]);
   result=JSON.stringify({ready:true});
 }else if(role==='tester'){
   assert.equal(file,'fixed');
@@ -2650,9 +2660,18 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   const done=await until(job.id,j=>j.state===(pause?'paused':'merged'));
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
   const dev=ops.filter((o:any)=>o.role==='developer');
-  assert.deepEqual(dev.map(o=>o.session.setup.max_turns),retry?[4,4]:[2,5]);
-  assert.equal(dev[0].error,retry?'Достигнут лимит повторов запроса':'Исчерпан лимит ходов');
-  if(retry){
+  assert.deepEqual(dev.map(o=>o.session.setup.max_turns),retry||blocked?[4,4]:[2,5]);
+  assert.deepEqual(dev[0].session.usage_by_turn.map(u=>[u.turns,u.tokens,u.cached_tokens]),
+    blocked?[[1,43,15],[2,43,15],[3,43,15]]:[[1,43,15],[2,43,15]]);
+  assert.equal(dev[0].session.turns,retry||blocked?3:2);
+  assert.equal(dev[0].error,blocked?'Инструмент вне назначения · run_shell_command':
+    retry?'Достигнут лимит повторов запроса':'Исчерпан лимит ходов');
+  if(blocked){
+    assert.equal(dev[0].tokens,129);
+    assert.equal(dev[0].partial_tokens,undefined);
+    assert.equal(dev[0].session.tools.length,2);
+    assert.ok(!JSON.stringify(done).includes('hidden secret'));
+  }else if(retry){
     assert.equal(dev[0].session.incidents.length,3);
     assert.equal(dev[0].partial_tokens,true);
     assert.deepEqual([dev[0].input_tokens,dev[0].cached_tokens,dev[0].tokens],[80,30,86]);

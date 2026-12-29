@@ -1,4 +1,4 @@
-import {badge,checksTotal,initAnalytics,openStats,renderTask} from './analytics.js';
+import {badge,checksTotal,initAnalytics,openStats,renderTask,sessionEstimate,turnDetail} from './analytics.js';
 import {projection,type Report} from './metrics.js';
 import {cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
 import {pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
@@ -523,6 +523,16 @@ function draw(rows:Card[][],j?:Job){
     existing.forEach(b=>b.remove());
   });
 }
+function turnHistory(box:HTMLElement,session:Card['session'],open=false){
+  const turns=session?.usage_by_turn;
+  if(!session||!turns?.length)return;
+  const history=document.createElement('details');
+  history.className='turnHistory';
+  history.open=open;
+  history.append(node('summary','Расход токенов по ходам · '+turns.length+' из '+session.turns));
+  for(const turn of [...turns].reverse())history.append(node('p',turnDetail(turn)));
+  box.append(history);
+}
 function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   const box=el('detail');
   const c=rows.flatMap((row,i)=>row.filter(c=>selected===i+'/'+c.key))[0];
@@ -548,6 +558,7 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   box.dataset.key=key;
   const threadId=JSON.stringify([j?.id,selected]);
   const threadOpen=box.dataset.thread===threadId&&!!box.querySelector('details.consultation[open]');
+  const turnsOpen=box.dataset.thread===threadId&&!!box.querySelector(':scope > details.turnHistory[open]');
   box.dataset.thread=threadId;
   box.replaceChildren(node('strong',c.title+' · '+(c.waitReason??c.status)));
   for(const note of notes)box.append(node('p',(note.source==='merge'?'Опыт после слияния':'Заметка в памяти проекта')+' · '+note.text));
@@ -571,6 +582,7 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
       ' · вход '+u.input_tokens.toLocaleString('ru')+' · из кэша '+(u.cached_tokens?.toLocaleString('ru')??'—')+
       ' · выход '+u.output_tokens.toLocaleString('ru')));
     box.append(node('p',toolTrace(c.signal.session)));
+    turnHistory(box,c.signal.session,turnsOpen);
     for(const e of c.signal.session.incidents??[])box.append(node('p',new Date(e.time).toLocaleTimeString('ru')+' · '+incidentText(e)));
   }
   if(c.planned){
@@ -608,13 +620,15 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
     const issue=op.ok?(incident?' · '+incidentText(incident):''):' · Ошибка · '+result;
     const ms=(op.elapsed_us/1000).toLocaleString('ru',{maximumFractionDigits:2});
     const gap=op.name==='model'&&(op.input_tokens==null||op.output_tokens==null)?' · Нет данных о токенах для расчёта':'';
-    entry.append(node('summary',new Date(time).toLocaleTimeString('ru')+' · '+name+' · '+ms+' мс'+issue+gap),
+    const estimate=sessionEstimate(op);
+    entry.append(node('summary',new Date(time).toLocaleTimeString('ru')+' · '+name+(estimate?' · '+estimate:'')+' · '+ms+' мс'+issue+gap),
       node('p','Итерация '+iteration+' · '+result));
     if(op.name==='model'){
       for(const e of op.session?.incidents??[])entry.append(node('p',new Date(e.time).toLocaleTimeString('ru')+' · '+incidentText(e)));
       if(op.session)entry.append(node('p',sessionCounts(op.session)),node('p',toolTrace(op.session)),node('p','Навыки · '+op.session.setup.skills.join(', ')));
-      entry.append(node('p','Токены · '+(op.tokens??'нет данных')+' · вход '+(op.input_tokens??'—')+
+      entry.append(node('p',(op.partial_tokens?'Учтена часть токенов · ':'Токены · ')+(op.tokens??'нет данных')+' · вход '+(op.input_tokens??'—')+
         ' · из кэша '+(op.cached_tokens??'—')+' · выход '+(op.output_tokens??'—')));
+      turnHistory(entry,op.session);
       const cost=op.cost_micros;
       entry.append(node('p','Стоимость провайдера · '+(cost==null?'нет данных':String(cost))+' · миллионные доли расчётной единицы провайдера'));
     }
@@ -1042,7 +1056,7 @@ function showStatistics(){
 el('diagram').addEventListener('click',e=>{
   if(timer&&e.target instanceof Element&&e.target.closest('#loop,[data-formula]'))step(cursor);
 });
-initAnalytics(()=>paint());
+initAnalytics(()=>{delete el('detail').dataset.key;paint()});
 const eventLine=el('eventLine');
 eventLine.addEventListener('focus',()=>setExpanded(eventLine,true));
 eventLine.addEventListener('blur',()=>setExpanded(eventLine,false));

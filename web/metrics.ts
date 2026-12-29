@@ -58,7 +58,8 @@ export function projection(j: Job, replay: boolean, activity?: Summary['activity
       const { turns, ...usage } = u;
       ops.push({
         ...usage, role, name: 'model', liveTurns: turns,
-        partial_tokens: !!signal.session?.retries,
+        session: signal.session,
+        partial_tokens: !!signal.session?.retries || (signal.session?.usage_by_turn?.at(-1)?.turns ?? turns) > turns,
         seq: null, cost_micros: null, elapsed_us: 0, ok: true,
       });
     }
@@ -248,12 +249,29 @@ export function estimate(ops: Sample[], rates: number[]): { kopecks: number; max
   return { kopecks: rounded(raw), partial };
 }
 
+// Expand only reconciled measurements for the chart. The operation remains
+// the sole billing record, including any client retries and per-call fees.
+function chartSamples(op: Sample, rates?: number[]): Sample[] {
+  const turns = op.session?.usage_by_turn;
+  if (op.name !== 'model' || !turns?.length || rates?.slice(4, 7).some(Boolean)) return [op];
+  if (turns.some(t => !Number.isFinite(Date.parse(t.time)))) return [op];
+  const rows = turns.map(t => ({ ...op, ...t, partial_tokens: false }));
+  const m = totals(rows);
+  if (m.total.value !== tokens(op) || m.input.value !== op.input_tokens ||
+      m.output.value !== op.output_tokens || m.cache.missing || m.cache.value !== op.cached_tokens) return [op];
+  return rows;
+}
+
 // The caller supplies the visible projection, including its own time boundary.
 // Accumulate before rounding so the final step agrees with the task total.
 export function cumulative(r: Report, rates?: number[]) {
   const points: { at: number; value: number; upper?: number }[] = [];
   let raw = 0n, spread = 0n, total = 0, missing = !!r.partial;
   const samples = r.ops
+    .flatMap(op => {
+      if (op.partial_tokens) missing = true;
+      return chartSamples(op, rates);
+    })
     .map((op) => ({ op, at: Date.parse(op.time) }))
     .filter(({ at }) => {
       if (Number.isFinite(at)) return true;
@@ -265,7 +283,10 @@ export function cumulative(r: Report, rates?: number[]) {
     if (!rates && op.name !== 'model') continue;
     if (rates) {
       const cost = charge([op], rates);
-      if (cost.partial) { missing = true; continue; }
+      if (cost.partial) {
+        missing = true;
+        if (!cost.raw && !cost.spread) continue;
+      }
       raw += cost.raw;
       spread += cost.spread;
       total = rounded(raw);

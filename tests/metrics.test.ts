@@ -13,7 +13,7 @@ import {
   elapsed,
   closed,
 } from '../dist/metrics.js';
-import { badge, renderTask, tasks, avgSamples, avgLabel, lacksBreakdown, versionTable, openStats, initAnalytics } from '../dist/analytics.js';
+import { badge, renderTask, tasks, sessionEstimate, turnDetail, avgSamples, avgLabel, lacksBreakdown, versionTable, openStats, initAnalytics } from '../dist/analytics.js';
 
 const start = Date.UTC(2026, 0, 1);
 const iso = (ms: number) => new Date(start + ms).toISOString();
@@ -183,6 +183,30 @@ test('the chart groups simultaneous measurements and flags gaps without inventin
   assert.equal(ops[0].time, iso(3));
 });
 
+test('a single poll can recover multiple turns without billing the operation twice', () => {
+  const usage_by_turn = [1,2].map(turns => ({
+    turns, time:iso(turns), input_tokens:5500, cached_tokens:1000, output_tokens:500, tokens:6000,
+  }));
+  const op = {...sample,id:'dev',time:iso(3),session:{turns:2,usage_by_turn}};
+  const active = {...task,state:'running',history:[],timeline:[],usage:{...task,ops:[]}};
+  const activity = {lead:{phase:'waiting',session:op.session,usage:{...sample,id:op.id,turns:2}}};
+  const live = projection(active,false,activity);
+  const saved = projection({...active,usage:{...task,ops:[op]}},false,activity);
+  for(const report of [live,saved]) {
+    assert.equal(report.ops.length,1);
+    assert.deepEqual(cumulative(report,defaults).points,[{at:start+1,value:120},{at:start+2,value:240}]);
+    assert.deepEqual(cumulative(report).points.map(p=>p.value),[6000,12000]);
+    const fees = defaults.slice();
+    fees[5] = 1;
+    assert.equal(cumulative(report,fees).points.at(-1)?.value,340);
+  }
+  const interrupted = cumulative({...task,ops:[{...op,partial_tokens:true}]},defaults);
+  assert.equal(interrupted.missing,true);
+  assert.equal(interrupted.points.at(-1)?.value,240);
+  const adjusted = {...op,input_tokens:12000,tokens:13000};
+  assert.deepEqual(cumulative({...task,ops:[adjusted]},defaults).points,[{at:start+3,value:260}]);
+});
+
 test('the last cost step uses the same rounding as the task total', () => {
   const ops = Array.from({ length: 100 }, (_, i) => ({
     ...sample, time: iso(i), input_tokens: 1, cached_tokens: 0, output_tokens: 0,
@@ -343,6 +367,9 @@ test('Live keeps the developer subtotal after a tool limit without usage and exp
     assert.equal(badge('developer',1), '1,05–2,70 ₽');
     render([op]);
     assert.equal(badge('developer',1), '2,40 ₽');
+    assert.equal(sessionEstimate(op), '2,40 ₽');
+    assert.equal(sessionEstimate({...op, partial_tokens:true}), '≥ 2,40 ₽');
+    assert.equal(sessionEstimate({...op, cached_tokens:null}), '1,05–2,70 ₽');
     const active = { ...task, state:'running', rev:1, iteration:1, history:[], timeline:[],
       usage:{...task,ops:[{...op,id:'old'}],partial:false} };
     for (const turns of [1,2,2]) {
@@ -350,7 +377,9 @@ test('Live keeps the developer subtotal after a tool limit without usage and exp
         input_tokens:11000*turns,cached_tokens:2000*turns,output_tokens:1000*turns,tokens:12000*turns};
       renderTask(active,'limit-cost',false,{developer:{phase:'waiting',usage}});
       const cost = turns===1?'4,80 ₽':'7,20 ₽';
-      assert.equal(badge('developer',1), cost+' · кэш 18,2%');
+      assert.match(turnDetail(usage),new RegExp('Ход '+turns+' · '+(turns===1?'2,40':'4,80')+' ₽'));
+      assert.match(turnDetail({...usage,cached_tokens:null}),/из кэша —/);
+      assert.equal(badge('developer',1), cost+' · кэш роли 18,2%');
       assert.ok(getElementById('liveTotal').innerHTML.includes(cost));
       assert.ok(getElementById('livePlot').innerHTML.includes(cost));
       assert.ok(getElementById('liveTotal').innerHTML.includes(((1+turns)*2000).toLocaleString('ru-RU')));

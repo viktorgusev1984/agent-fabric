@@ -8,10 +8,17 @@ const FAIL: &str = "Неполный поток клиента или вызов
 const MAX_WIRE: u64 = 32 * 1024 * 1024;
 
 fn measured_result(e: &V) -> bool {
+    let measured = |source: &V, keys: &[&str]| {
+        keys.iter().any(|k| source[*k].as_u64().is_some_and(|n| n > 0))
+    };
     e["type"] == "result"
-        && ["input_tokens", "output_tokens", "total_tokens"]
-            .iter()
-            .any(|k| e["usage"][*k].as_u64().is_some_and(|n| n > 0))
+        && e["parent_tool_use_id"].is_null()
+        && (measured(
+            &e["usage"],
+            &["input_tokens", "output_tokens", "total_tokens", "prompt_tokens", "completion_tokens"],
+        ) || e["stats"]["models"].as_object().is_some_and(|models| {
+            models.values().any(|model| measured(&model["tokens"], &["prompt", "candidates", "total"]))
+        }))
 }
 
 fn check_idle(last: Option<Duration>, now: Duration, idle: Duration) -> Result<()> {
@@ -183,8 +190,8 @@ impl<'a> Stream<'a> {
                 let event = serde_json::from_slice(line).ok().context(FAIL)?;
                 let measured = measured_result(&event);
                 if let Err(error) = self.event(event, now) {
-                    if error.is::<developer::SessionLimit>() && !measured {
-                        self.report_limit_usage(&self.partial[start..]);
+                    if developer::local_stop(&error) && !measured {
+                        self.report_stopped_usage(&self.partial[start..]);
                     }
                     return Err(error);
                 }
@@ -196,7 +203,7 @@ impl<'a> Stream<'a> {
         if done && self.result.is_none()
             && self.native.as_ref().is_some_and(developer::Parser::turns_exhausted)
         {
-            self.report_limit_usage(&[]);
+            self.report_stopped_usage(&[]);
             bail!(developer::SessionLimit::Turns);
         }
         Ok(())
@@ -205,20 +212,19 @@ impl<'a> Stream<'a> {
     // The local guard can reject a tool request before parsing the CLI's
     // final result in the same read. Use only its counters. Do not execute
     // another turn, accept an answer, or wait for more output at the cap.
-    fn report_limit_usage(&self, tail: &[u8]) {
+    fn report_stopped_usage(&self, tail: &[u8]) {
         let terminal = tail
             .split(|&b| b == b'\n')
             .rfind(|line| !line.iter().all(u8::is_ascii_whitespace))
             .and_then(|line| serde_json::from_slice::<V>(line).ok())
             .filter(|e| {
                 measured_result(e)
-                    && e["parent_tool_use_id"].is_null()
                     && e.get("model").is_none_or(|m| m == self.model)
             });
         if let Some(result) = terminal {
             report_usage(&result, 1);
         } else if let Some(parser) = &self.native {
-            parser.report_limit_usage();
+            parser.report_complete_usage();
         }
     }
 
@@ -371,7 +377,11 @@ impl<'a> Stream<'a> {
             .as_str()
             .filter(|s| !s.trim().is_empty() && s.len() <= 128 * 1024)
             .context(FAIL)?;
-        report_usage(&result, 1);
+        if let Some(parser) = self.native.as_ref().filter(|_| !measured_result(&result)) {
+            parser.report_complete_usage();
+        } else {
+            report_usage(&result, 1);
+        }
         Ok(answer.to_owned())
     }
 }
@@ -654,6 +664,45 @@ mod session_tests {
     }
 
     #[test]
+    fn blocked_tool_bills_once_and_never_exposes_unknown_tool_names() -> Result<()> {
+        let setup = developer::Setup::standard("tester");
+        let counters = json!({"prompt_tokens":140,"completion_tokens":9,"prompt_cache_hit_tokens":100});
+        for (extra, expected) in [
+            (V::Null, (140, 9, 100)),
+            (json!({"type":"result","model":"m","usage":{"prompt_tokens":160,"completion_tokens":10,"prompt_cache_hit_tokens":101}}), (160, 10, 101)),
+            (json!({"type":"result","parent_tool_use_id":"other","usage":{"input_tokens":800}}), (140, 9, 100)),
+            (json!({"type":"result","model":"other","usage":{"input_tokens":800}}), (140, 9, 100)),
+        ] {
+            activity::track("blocked-tool", "tester", || -> Result<()> {
+                overview::usage();
+                let mut stream = Stream::developer("m", &setup, Path::new("/work"));
+                let mut file = tempfile::NamedTempFile::new()?;
+                let mut reader = file.reopen()?;
+                for event in [
+                    json!({"type":"system","subtype":"init","model":"m","tools":setup.tools}),
+                    json!({"type":"assistant","message":{"model":"m","usage":counters,"content":[{"type":"thinking"}]}}),
+                    json!({"type":"assistant","message":{"model":"m","usage":counters,"content":[{"type":"tool_use","id":"x","name":"secret"}]}}),
+                    extra,
+                ] {
+                    if !event.is_null() { writeln!(file, "{event}")?; }
+                }
+                let err = stream.poll(&mut reader, Duration::ZERO, true).unwrap_err();
+                assert!(err.is::<developer::UnassignedTool>());
+                assert_eq!(err.to_string(), "Инструмент вне назначения");
+                let session = activity::session().unwrap();
+                assert_eq!(session.usage_by_turn.len(), 1);
+                assert!(session.tools.is_empty());
+                assert!(!json!(session).to_string().contains("secret"));
+                let stats = overview::take_breakdown();
+                assert_eq!((stats.input_tokens, stats.output_tokens, stats.cached_tokens),
+                    (Some(expected.0), Some(expected.1), Some(expected.2)));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejected_native_result_keeps_measured_usage_only() -> Result<()> {
         let setup = developer::Setup::standard("tester");
         for (error, input) in [(true, 0), (true, 120), (false, 120)] {
@@ -709,7 +758,7 @@ mod session_tests {
                 s.event(e, now)?;
             }
             let session = json!(activity::session().unwrap());
-            assert_eq!(session["turns"], 2);
+            assert_eq!(session["turns"], 1);
             assert_eq!(session["retries"], 2);
             let events = &session["incidents"];
             assert_eq!(events[1]["number"], 2);
@@ -728,6 +777,18 @@ mod session_tests {
     }
 
     #[test]
+    fn nested_diagnostics_use_fixed_labels() {
+        for (detail, label) in [
+            (json!({"data":{"error":{"cause":{"response":{"status_code":503}}}}}), "Ошибка сервиса модели"),
+            (json!({"data":{"retryReason":"empty_response"}}), "Пустой ответ модели"),
+            (json!({"data":{"details":[{"code":"EAI_AGAIN"}]}}), "Ошибка соединения"),
+        ] {
+            assert_eq!(developer::failure_reason(&detail), Some(label));
+        }
+        assert_eq!(developer::failure_reason(&json!({"input":"timeout","error":"private text"})), None);
+    }
+
+    #[test]
     fn search_incidents_keep_safe_reasons_without_queries_or_client_text() -> Result<()> {
         let setup = developer::Setup::standard("tester");
         activity::track("test-search", "tester", || -> Result<()> {
@@ -739,6 +800,7 @@ mod session_tests {
                 (json!({"error":{"code":"ENOENT","message":"hidden"}}), "Путь поиска не найден"),
                 (json!("No matches found for hidden"), "Совпадений не найдено"),
                 (json!({"details":{"message":"hidden timeout"}}), "Истекло время выполнения инструмента"),
+                (json!({"cause":{"errorMessage":"error parsing glob hidden"}}), "Некорректная маска файлов"),
                 (V::Null, "Инструмент не передал описание ошибки"),
             ].into_iter().enumerate() {
                 let id = i.to_string();

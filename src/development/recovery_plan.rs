@@ -1957,6 +1957,7 @@ pub(super) fn recover(
                     w.safe(text(content)?)?;
                 }
             }
+            let mut draft = Vec::new();
             retry_call(|retry| {
                 if retry {
                     report(Event::Retry(key.clone()))?;
@@ -1978,7 +1979,6 @@ pub(super) fn recover(
                     .map(serde_json::from_value)
                     .transpose()?
                     .unwrap_or_else(|| t.setup(role));
-                let mut draft = Vec::new();
                 desk.run(&key, setup, data.clone(), context, (role == "developer" && meter.native(model)).then_some(w), |event| report(Event::Consultation(event)), |data, setup| {
                     if meter.native(model) {
                         if role == "developer" {
