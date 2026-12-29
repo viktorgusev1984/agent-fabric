@@ -747,7 +747,8 @@ function paint(animate:boolean|Frame=false){
     const description=note?.kind==='rework'?note.text.replace(/^На доработку[.]\s*/,''):note?.text;
     const rework=action==='rework'&&note?.kind==='rework';
     const noteText=waiting??((rework||['retry','consultation','redirect'].includes(frame.kind)||frame.state==='paused')&&step&&description?step+' · '+description:step||description||status||title);
-    info.append(node('p',noteText));
+    const visibleText=(replay&&events[0]?.kind!=='start'?'Начало истории недоступно · ':'')+noteText;
+    info.append(node('p',visibleText));
     info.title=waiting||rework&&description&&step?noteText:description||noteText;
     info.tabIndex=0;
     seek.title=events[0].kind==='start'?'Событие':'Показана только доступная часть истории';
