@@ -832,7 +832,7 @@ function showPanel(panel:'diagram'|'overview'|'statsPanel'){
 }
 function overview(){
   const panel=el('overview');
-  panel.replaceChildren(...teams.map(t=>{
+  const cards=teams.map(t=>{
     const button=document.createElement('button');
     const jobs=t.jobs;
     const count=(state:string)=>jobs.filter(j=>j.state===state).length;
@@ -841,15 +841,31 @@ function overview(){
       node('small','Фоновые улучшения в работе · '+(t.improvements??[]).filter(j=>j.state==='running').length));
     button.onclick=()=>navigate(t.id);
     return button;
-  }));
+  });
+  const items:HTMLElement[]=[];
   const next=pausedRecommendation(teams);
   if(next){
     const action=node('button','','recommendation');
     action.append(node('strong','Открыть задачу · '+next.teamTitle),
       node('span',next.jobTitle),node('small',next.reason));
     action.onclick=()=>navigate(next.jobId);
-    panel.prepend(action);
+    items.push(action);
+    // Остальные обычные задачи на паузе — группами по фабрикам, только навигация.
+    for(const t of teams){
+      const paused=t.jobs.filter(j=>j.state==='paused'&&j.id!==next.jobId);
+      if(!paused.length)continue;
+      const group=node('div','','pausedGroup');
+      group.append(node('strong',t.title));
+      for(const j of paused){
+        const task=document.createElement('button');
+        task.append(node('strong',j.title),node('small',labels[j.stage]??j.stage));
+        task.onclick=()=>navigate(j.id);
+        group.append(task);
+      }
+      items.push(group);
+    }
   }
+  panel.replaceChildren(...items,...cards);
 }
 btn('allTeams').onclick=()=>showPanel(el('overview').hidden?'overview':'diagram');
 btn('statistics').onclick=()=>showPanel(el('statsPanel').hidden?'statsPanel':'diagram');
