@@ -757,16 +757,25 @@ pub fn submit(f: &Factory, action: &str, b: &V) -> Result<V> {
     };
     command(f, action, b)
 }
-fn claim_job(f: &Factory, id: &str) -> Result<Option<fs::File>> {
+// Closing a descriptor alone can leave a claim alive in a concurrently
+// spawned child until exec. Release it explicitly at the end of the stage.
+struct Claim(fs::File);
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn claim_job(f: &Factory, id: &str) -> Result<Option<Claim>> {
     claim_resource(f, id, false)
 }
-fn claim_resource(f: &Factory, id: &str, shared: bool) -> Result<Option<fs::File>> {
+fn claim_resource(f: &Factory, id: &str, shared: bool) -> Result<Option<Claim>> {
     let claim = fs::OpenOptions::new().read(true)
         .create(true)
         .append(true)
         .open(f.root.join(format!("dev-job-{}.lock", hash(&json!(id)))))?;
     match if shared { claim.try_lock_shared() } else { claim.try_lock() } {
-        Ok(()) => Ok(Some(claim)),
+        Ok(()) => Ok(Some(Claim(claim))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
