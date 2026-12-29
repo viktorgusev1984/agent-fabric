@@ -89,7 +89,8 @@ export const labels:Record<string,string> = {
   merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',
   check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'
 };
-export const label = (j:Pick<Summary,'state'|'stage'>)=>labels[j.state]??labels[j.stage]??j.stage;
+export const label = (j:Pick<Summary,'state'|'stage'>)=>
+  j.state==='merged'?'Слито · Исход в среде неизвестен':labels[j.state]??labels[j.stage]??j.stage;
 export function column(stage:string){
   return ['plan','develop','check','test','critic','publish'].indexOf(
     stage==='assess'?'plan':stage==='merge'?'publish':stage);
@@ -479,11 +480,16 @@ export function graph(roles:string[],j?:Job):Card[][] {
   const reviewers=roles.filter(k=>!['lead','developer','tester'].includes(k))
     .map(k=>card(4,k,k==='critic'?'Критик':k));
   a?.specialists?.forEach((guest,i)=>reviewers.push(card(4,'guest#'+(i+1),guest.title)));
-  const result=j?.improvement&&!j.improvement.auto_merge?'Локальный коммит':j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR';
+  const localCommit=j?.improvement&&!j.improvement.auto_merge;
+  const merged=j?.state==='merged'&&!localCommit;
+  const result=localCommit?'Локальный коммит':
+    merged?(j?.pr?'GitHub · PR #'+j.pr+' · Слито':'GitHub · Слито'):
+    j?.pr?'GitHub · PR #'+j.pr:'GitHub · PR';
   const rows=[plan,developers,
     workers('check',[card(2,'system','Общие проверки')]),
     workers('test',[card(3,'tester','Тестировщик')]),
     workers('critic',reviewers),[card(5,'github',result)]];
+  if(merged)rows[5][0].status='Исход в среде неизвестен';
   const requester=j?.workers?.consultation?.[0]?.requester;
   if(requester&&j?.state==='running'){
     Object.assign(plan[0],{state:'active',status:'В работе'});

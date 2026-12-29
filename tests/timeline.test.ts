@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {assignmentView,returnedToLead,liveAction,cardEvents} from '../dist/timeline.js';
-import {budgetBadges,budgetTerms,deliveryTerms,correction,reworkRoute,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
+import {budgetBadges,budgetTerms,deliveryTerms,correction,reworkRoute,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,label,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
 const team=['a.ts','b.ts'].map(path=>[path]);
@@ -307,6 +307,40 @@ test('design, stopped, failed, skipped and local-only runs are distinct',()=>{
   assert.equal(graph(roles,{...job,state:'stopped',stage:'test'})[3][0].status,'Остановлено');
   const local=graph(roles,{...job,state:'ready',improvement:{auto_merge:false}});
   assert.equal(local[5][0].title,'Локальный коммит');
+});
+
+test('R24 merged GitHub card keeps the PR, marks the merge and shows the unknown environment outcome',()=>{
+  const card=graph(roles,job)[5][0];
+  assert.equal(card.key,'github');
+  assert.equal(card.state,'passed');
+  assert.equal(label(job),'Слито · Исход в среде неизвестен');
+  assert.match(card.title,/#7/);
+  assert.match(card.title,/Слито/);
+  assert.equal(card.status,'Исход в среде неизвестен');
+  // Слияние не выдается за подтверждённую выкладку, а SHA — за версию в среде.
+  assert.doesNotMatch(card.title+card.status,/\bsha\b/);
+  assert.doesNotMatch(card.status,/(выкладк|развёрнут|подтвержд|успешн)/i);
+  const noPr=graph(roles,{...job,pr:null})[5][0];
+  assert.equal(noPr.title,'GitHub · Слито');
+  assert.equal(noPr.status,'Исход в среде неизвестен');
+});
+
+test('R24 merge outcome is hidden before merge, on the local commit card and in early frames',()=>{
+  const open=graph(roles,{...job,state:'running',stage:'publish'})[5][0];
+  assert.equal(open.title,'GitHub · PR #7');
+  assert.doesNotMatch(open.title,/Слито/);
+  assert.notEqual(open.status,'Исход в среде неизвестен');
+  assert.equal(label({...job,state:'running',stage:'publish'}),'Публикация');
+  const local=graph(roles,{...job,state:'ready',improvement:{auto_merge:false}})[5][0];
+  assert.equal(local.title,'Локальный коммит');
+  assert.notEqual(local.status,'Исход в среде неизвестен');
+  assert.equal(label({...job,state:'ready',improvement:{auto_merge:false}}),'Локальный коммит');
+  const early=atFrame(job,frame);
+  assert.equal(early.pr,null);
+  assert.equal(label(early),'Разработка');
+  const old=graph(roles,early)[5][0];
+  assert.doesNotMatch(old.title,/#7|Слито/);
+  assert.notEqual(old.status,'Исход в среде неизвестен');
 });
 
 test('coalesced live updates animate a verified handoff once, never a synthetic jump',()=>{
