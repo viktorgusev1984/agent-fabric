@@ -161,6 +161,10 @@ enum Command {
         action: String,
         amount: Option<u32>,
     },
+    /// Сохранить опыт одной ранее слитой задачи в памяти проекта
+    FactoryMemory {
+        job: String,
+    },
     /// Управление версиями правил распределения работы в проекте
     FactoryLearning {
         job: String,
@@ -517,6 +521,7 @@ pub fn run() -> Result<i32> {
         }
         State => f.state()?,
         Capture { id } => f.capture(&id)?,
+        FactoryMemory { job } => development::project_memory::remember(&f, &job)?,
         FactoryLearning {
             job,
             action,

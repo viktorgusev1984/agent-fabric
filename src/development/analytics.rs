@@ -62,6 +62,21 @@ impl<'a> Meter<'a> {
     pub(super) fn native(&self, model: &V) -> bool {
         self.guard.allows_session() && harness::developer::enabled(model)
     }
+    pub(super) fn model<T>(
+        &self,
+        role: &str,
+        call: impl FnOnce() -> Result<V>,
+        validate: impl FnOnce(V) -> Result<T>,
+    ) -> (Result<T>, Operation) {
+        let mut memory = None;
+        let (result, mut op) = self.measure(role, "model", || {
+            let mut answer = call()?;
+            memory = project_memory::extract(&mut answer);
+            validate(answer)
+        });
+        op.memory = memory;
+        (result, op)
+    }
     pub fn measure<T>(
         &self,
         role: &str,

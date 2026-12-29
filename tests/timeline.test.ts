@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {assignmentView,returnedToLead,liveAction} from '../dist/timeline.js';
+import {assignmentView,returnedToLead,liveAction,cardEvents} from '../dist/timeline.js';
 import {budgetBadges,budgetTerms,deliveryTerms,correction,reworkRoute,assignmentChains,latestAssignments,matchesAssignment,atFrame,graph,handoffRows,phase,planRoute,liveHandoff,transition,movement,movementTitle} from '../dist/timeline.js';
 
 const roles=['lead','developer','tester','critic','audit'];
@@ -566,4 +566,50 @@ test('a clarification highlights the lead and only the requester in live and rep
   const answered=graph(roles,{...active,workers:{critic:workers.critic}});
   assert.equal(answered[0][0].state,'passed');
   assert.equal(answered[4][1].state,'active');
+});
+
+test('cards keep the question count and limit change after resuming without leaking future replies',()=>{
+  const ask={role:'developer',kind:'consultation',text:'Исчерпан лимит вызовов инструментов'};
+  const reply={role:'lead',recipient:'developer',kind:'consultation',
+    text:'Рекомендация · Разработчик. Повышаю лимит для этого назначения — вызовы 32 → 48. Продолжи.'};
+  const timeline=[0,1,2,2].map((history_len,i)=>({...frame,seq:i+1,history_len,parts:0,
+    stage:i===3?'check':'develop',from:'develop',kind:i===1||i===2?'consultation':'advance'}));
+  const done={...job,timeline,history:[ask,reply]};
+  const badge=(j,key)=>handoffRows(roles,j).flat().find(c=>c.key===key).consultation;
+  assert.equal(badge(atFrame(done,timeline[0]),'developer'),undefined);
+  assert.equal(badge(atFrame(done,timeline[1]),'developer'),'К руководителю · 1');
+  for(const view of [done,atFrame(done,timeline[2]),atFrame(done,timeline[3])]){
+    assert.equal(badge(view,'developer'),'К руководителю · 1 · вызовы 32 → 48');
+    assert.equal(badge(view,'lead'),'Обращений · 1 · вызовы 32 → 48');
+    assert.equal(badge(view,'tester'),undefined);
+    assert.deepEqual(cardEvents(view,'lead',0),[ask,reply]);
+  }
+  const twice={...done,history:[ask,reply,ask,{...reply,text:'Прочитай тесты.'}]};
+  assert.equal(badge(twice,'developer'),'К руководителю · 2 · Ответ получен');
+  const second={...done,state:'running',stage:'test',history:[ask,reply,
+    {...ask,role:'tester',text:'Невалидный JSON модели'},
+    {...reply,recipient:'tester',text:'Верни один JSON-объект.'}]};
+  assert.equal(badge(second,'lead'),'Обращений · 2 · Ответ дан');
+  assert.equal(badge(second,'developer'),'К руководителю · 1 · вызовы 32 → 48');
+  assert.equal(badge(second,'tester'),'К руководителю · 1 · Ответ получен');
+  assert.equal(liveAction(graph(roles,second)[3][0],second,{phase:'waiting'}),'Ждёт ответа модели');
+});
+
+test('only the requesting reviewer gets the consultation and the answer',()=>{
+  const j={...job,workers:{critic:[{key:'guest#1',title:'Аудитор',status:'passed'},{key:'critic',title:'Критик',status:'passed'}]},
+    history:[{role:'guest#1',kind:'consultation',text:'Как проверить?'},
+      {role:'lead',recipient:'guest#1',kind:'consultation',text:'Проверь данные.'}]};
+  const [guest,critic]=graph(roles,j)[4];
+  assert.equal(guest.consultation,'К руководителю · 1 · Ответ получен');
+  assert.equal(critic.consultation,undefined);
+});
+
+test('project memory replay shows pinned knowledge, then agent notes and only finally the merge',()=>{
+  const inherited=[{job:'prior',seq:50,source:'agent',text:'known at start'}];
+  const saved=[{job:'job',seq:42,source:'merge',text:'approved'},{job:'job',seq:3,source:'agent',text:'worker'}];
+  const j={...job,project_memory:{inherited,saved}};
+  assert.deepEqual(atFrame(j,frame).project_memory,{inherited,saved:[]});
+  assert.deepEqual(atFrame(j,{...frame,seq:3}).project_memory,{inherited,saved:[saved[1]]});
+  assert.deepEqual(atFrame(j,{...frame,seq:42}).project_memory,j.project_memory);
+  assert.equal(atFrame(job,frame).project_memory,undefined);
 });

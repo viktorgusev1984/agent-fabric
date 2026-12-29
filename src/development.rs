@@ -21,6 +21,7 @@ mod maintenance_boundary;
 mod maintenance_evidence;
 mod maintenance_idle;
 mod orchestration;
+pub(crate) mod project_memory;
 mod projects;
 mod recovery_plan;
 mod regression;
@@ -139,6 +140,8 @@ enum Stage {
 }
 #[derive(Serialize, Deserialize)]
 struct Job {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory: Option<project_memory::Snapshot>,
     #[serde(default)]
     profile: analytics::Profile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,6 +215,7 @@ impl Job {
             profile.version = Some(hash(&json!([profile.version, client]))[..12].to_owned());
         }
         Ok(Self {
+            memory: None,
             profile,
             fix_check: None,
             recovery: None,
@@ -294,6 +298,7 @@ impl Job {
     fn view(&self, t: &Team) -> V {
         let mut v = serde_json::to_value(self).unwrap();
         for k in [
+            "memory",
             "feedback",
             "tests",
             "after",
@@ -344,6 +349,7 @@ impl Job {
                 None
             };
             self.persist(db)?;
+            project_memory::save(db, self)?;
             for op in &self.pending_operations {
                 if let Some(id) = &op.id {
                     db.execute(
@@ -630,6 +636,7 @@ pub fn status(f: &Factory, id: &str) -> Result<V> {
     let db = f.db()?;
     let j = job(&db, id)?;
     let mut view = j.view(&team(&db, &j.team)?);
+    project_memory::show(&db, &j, &mut view)?;
     budget::Guard::for_job(&j)?.show(&db, id, &mut view)?;
     Ok(view)
 }
@@ -649,6 +656,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
         }
         let mut j = Job::pinned(f, &t, &p, project, message(b)?)?;
         learning::pin(f, &tx, &mut j)?;
+        project_memory::pin(f, &tx, &mut j)?;
         if let Some(category) = b["category"].as_str() {
             ensure!(
                 matches!(category, "general" | "feature" | "fix" | "test" | "docs"),
