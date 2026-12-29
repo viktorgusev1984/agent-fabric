@@ -12,6 +12,10 @@ fn main() {
         "dist/timeline.js",
         "dist/metrics.js",
         "dist/analytics.js",
+        "dist/opportunities.js",
+        "dist/repeats.js",
+        "dist/specialization.js",
+        "dist/payback.js",
     ]
     .iter()
     .all(|p| Path::new(p).is_file())

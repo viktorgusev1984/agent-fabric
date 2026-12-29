@@ -16,7 +16,7 @@ function node(tag:string,text:string,cls=''){
 }
 async function request<T>(path:string,body?:object):Promise<T>{
   const poll=path==='factories'||path.endsWith('/live');
-  const response=await fetch('/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:poll?{signal:AbortSignal.timeout(6000)}:{});
+  const response=await fetch('/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:poll?{signal:AbortSignal.timeout(25000)}:{});
   const data=await response.json();
   if(!response.ok)throw new Error(data.detail);
   return data;
@@ -1216,6 +1216,12 @@ let refreshing=0,refreshQueued=false,refreshError='';
 async function refresh(){
   const ticket=++epoch;
   refreshing=ticket;
+  // Disk access can stall during a local build. Keep the turn stream alive
+  // and coalesce updates while this one snapshot is still loading.
+  const slow=window.setTimeout(()=>{
+    if(ticket!==epoch)return;
+    el('live').textContent=streaming?'Поток ходов подключён · ожидаю обновление этапов':'Ожидаю обновление этапов…';
+  },2000);
   try{
     const data=await request<Index>('factories');
     if(ticket!==epoch)return;
@@ -1298,6 +1304,7 @@ async function refresh(){
     el('live').textContent=streaming?'Поток ходов подключён · повторяю загрузку этапов':'Показаны последние данные · повторяю обновление';
     el('error').textContent=refreshError;
   }finally{
+    window.clearTimeout(slow);
     if(refreshing===ticket){
       refreshing=0;
       const again=refreshQueued&&!busy&&!document.hidden;
@@ -1359,7 +1366,7 @@ async function init(){
   if(source){select('agent').value=source;creating=true}
   window.onhashchange=()=>{if(!busy)void refresh()};
   await refresh();
-  // The SSE payload carries no job data. Reconcile on reconnect and retain
+  // Reconcile streamed turns with the ledger on reconnect and retain
   // polling for out-of-process CLI changes, background learning and older servers.
   let pending=0;
   function notify(){

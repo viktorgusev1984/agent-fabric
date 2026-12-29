@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Оценка автоматизации · Agent Fabric</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/opportunities.js"></script>
+  <style>
+    main {width:min(1050px,94%);margin:24px auto 60px}
+    main,section,.results {display:grid;gap:16px;min-width:0}
+    section.card {padding:22px}
+    .fields {display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(192px,100%),1fr))}
+    .fields label {display:grid;gap:5px;min-width:0}
+    .row {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+    input {min-width:0;width:100%}
+    input[type=checkbox]{width:17px}
+    strong {overflow-wrap:anywhere}
+    .result {border-top:1px solid var(--line);padding-top:12px}
+    .result b {color:var(--blue)}
+    details>summary {color:var(--blue);cursor:pointer}
+    code {overflow-wrap:anywhere}
+    .bad {color:var(--danger)}
+    a {color:var(--blue)}
+  </style>
+</head>
+<body>
+<main>
+  <div><a href="/factories">← К фабрикам</a></div>
+  <header><h1>Оценка автоматизации</h1>
+    <p>Проверьте частоту задачи, сравните затраты и испытайте варианты на новых примерах. Все расчёты остаются в этой вкладке.</p></header>
+  <section class="card">
+    <h2>1. Повторяющиеся задачи</h2>
+    <p>Выберите выгрузку без текстов переписки. Используйте один идентификатор для всех попыток одной задачи. Время укажите в миллисекундах Unix.</p>
+    <details><summary>Пример файла JSON</summary><code>[{"project":"shop","client":"cli","task":"Отчёт","at":1767225600000,"id":"week-1"}]</code></details>
+    <label class="row"><input id="enabled" type="checkbox"> Разрешаю анализ выбранного файла до закрытия страницы</label>
+    <fieldset id="scope" disabled>
+      <legend>Область анализа · даты в UTC, частота за 30 дней</legend>
+      <div class="fields">
+        <label>Файл JSON до 2 МБ<input type="file" id="history" accept=".json,application/json"></label>
+        <label>Проект<input id="project" type="text"></label>
+        <label>Клиент<input id="client" type="text"></label>
+        <label>С даты<input id="from" type="date"></label>
+        <label>До даты включительно<input id="until" type="date"></label>
+      </div>
+    </fieldset>
+    <div class="row"><button id="analyze" disabled>Найти повторы</button><button id="reset" hidden>Вернуть исключённые</button></div>
+    <div class="results" role="status" id="groups"></div>
+  </section>
+  <section class="card">
+    <h2>2. Стоимость и окупаемость</h2>
+    <p>Введите суммы в одной валюте. Стоимость ошибки на задачу равна вероятности ошибки, умноженной на ущерб. Пустое поле означает неизвестную цену.</p>
+    <div class="fields">
+      <label>Задач в месяц<input type="number" min="0" step="any" id="count"></label>
+      <label>Ручной труд на задачу<input type="number" min="0" step="any" id="labor"></label>
+    </div>
+    <div class="row"><label class="row"><input type="checkbox" id="once"> Разовая работа</label><button id="example">Пример из PRD</button></div>
+    <div id="variants" class="results"></div>
+    <p>Можно продолжить вручную. Расчёт не запускает работу и не создаёт агентов.</p>
+  </section>
+  <section class="card">
+    <h2>3. Проверка специализации</h2>
+    <p>Сравните обязательные результаты на независимых примерах внутри и вне области применения. Включите идентификаторы обучающих примеров для исключения пересечений.</p>
+    <details><summary>Формат файла JSON</summary><code>[{"id":"week-3","training":false,"inScope":true,"expected":"120","baseline":"120","candidate":"120","usedCandidate":true}]</code></details>
+    <label>Результаты испытаний до 2 МБ<input type="file" id="trials" accept=".json,application/json"></label>
+    <div class="results" role="status" id="verdict"></div>
+    <p>Проверка даёт рекомендацию. Действующий маршрут сохраняется.</p>
+  </section>
+</main>
+</body>
+</html>

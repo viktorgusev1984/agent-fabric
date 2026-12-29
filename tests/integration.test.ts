@@ -180,7 +180,7 @@ test('CLI and HTTP share event identity and the server drains queued goals with 
 
 test('decision, release, workbook download, rollback and replay', async (t) => {
   const { request, wait } = await start(t);
-  for (const path of ['', 'app.css', 'app.js', 'agents', 'agents.js'])
+  for (const path of ['', 'app.css', 'app.js', 'agents', 'agents.js', 'opportunities', 'opportunities.js', 'repeats.js', 'specialization.js', 'payback.js'])
     assert.ok((await request(path)).length > 500);
   const body = { base: 1, example: 's3', mode: 'ask', header: 'Прошло, ч' };
   const create = () => request('api/runs', body, 200, { 'idempotency-key': 'once' });

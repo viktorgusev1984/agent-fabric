@@ -98,6 +98,40 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
                 include_str!("../dist/analytics.js"),
             ));
         }
+        ["opportunities"] => {
+            return Ok(asset(
+                "text/html; charset=utf-8",
+                include_str!("../web/opportunities.html"),
+            ));
+        }
+        #[cfg(web_assets)]
+        ["opportunities.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/opportunities.js"),
+            ));
+        }
+        #[cfg(web_assets)]
+        ["repeats.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/repeats.js"),
+            ));
+        }
+        #[cfg(web_assets)]
+        ["specialization.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/specialization.js"),
+            ));
+        }
+        #[cfg(web_assets)]
+        ["payback.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/payback.js"),
+            ));
+        }
         ["factories"] => {
             return Ok(asset(
                 "text/html; charset=utf-8",
