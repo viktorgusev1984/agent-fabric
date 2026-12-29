@@ -307,13 +307,33 @@ async fn route(f: Factory, r: Request) -> Result<Response> {
     let path = r.uri().path().to_string();
     if r.method() == "GET" && path == "/api/factories/watch/events" {
         use axum::response::sse::{Event, KeepAlive, Sse};
+        use development::activity;
         let changes = development::CHANGES.subscribe();
-        let stream = futures_util::stream::unfold(changes, |mut rx| async move {
-            rx.changed().await.ok()?;
-            Some((
-                Ok::<_, std::convert::Infallible>(Event::default().data("refresh")),
-                rx,
-            ))
+        let cursor = (r.uri().query() == Some("turns=1"))
+            .then(|| header(h, "last-event-id").to_owned());
+        let initial = cursor.is_some();
+        let state = (changes, cursor, std::collections::VecDeque::new(), initial);
+        let stream = futures_util::stream::unfold(state, |(mut rx, mut cursor, mut queue, initial)| async move {
+            if queue.is_empty() {
+                if !initial {
+                    rx.changed().await.ok()?;
+                }
+                let mut refresh = Event::default().data("refresh");
+                if let Some(id) = &mut cursor {
+                    if let Some(turns) = activity::turns_after(id) {
+                        for (next, data) in turns {
+                            queue.push_back(Event::default().event("turn").id(&next).data(&*data));
+                            *id = next;
+                        }
+                    } else {
+                        // First connection, restart or expired cursor. Reload the ledger.
+                        *id = activity::turn_cursor();
+                    }
+                    refresh = refresh.id(id.as_str());
+                }
+                queue.push_back(refresh);
+            }
+            Some((Ok::<_, std::convert::Infallible>(queue.pop_front()?), (rx, cursor, queue, false)))
         });
         return Ok(Sse::new(stream)
             .keep_alive(KeepAlive::default())

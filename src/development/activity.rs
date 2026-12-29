@@ -1,8 +1,8 @@
 //! Transient CLI signals for the live diagram. No model content is retained.
 use super::*;
 use crate::harness::developer::TurnUsage;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{ThreadId, current};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Debug)]
@@ -82,6 +82,8 @@ pub(crate) fn source_path(root: &Path, path: &str) -> Option<String> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Tool {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
     pub name: String,
     pub ok: Option<bool>,
 }
@@ -122,6 +124,39 @@ struct Call {
 
 // A measured CLI call and its stream parser run on the same blocking thread.
 static CALLS: LazyLock<Mutex<HashMap<ThreadId, Call>>> = LazyLock::new(Default::default);
+
+// Watch notifications may coalesce and the final signal disappears when the
+// call finishes. Keep a bounded, process-local replay window for SSE clients.
+#[derive(Default)]
+struct Turns(VecDeque<(String, Arc<str>)>);
+
+impl Turns {
+    fn push(&mut self, data: String) {
+        if self.0.len() == 128 {
+            self.0.pop_front();
+        }
+        self.0.push_back((uuid::Uuid::new_v4().simple().to_string(), data.into()));
+    }
+
+    fn after(&self, cursor: &str) -> Option<Vec<(String, Arc<str>)>> {
+        let start = if cursor == "start" {
+            0
+        } else {
+            self.0.iter().position(|(id, _)| id == cursor)? + 1
+        };
+        Some(self.0.iter().skip(start).cloned().collect())
+    }
+}
+
+static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Default::default);
+
+pub(crate) fn turn_cursor() -> String {
+    TURNS.lock().unwrap().0.back().map_or_else(|| "start".into(), |(id, _)| id.clone())
+}
+
+pub(crate) fn turns_after(cursor: &str) -> Option<Vec<(String, Arc<str>)>> {
+    TURNS.lock().unwrap().after(cursor)
+}
 
 #[cfg(test)]
 pub(crate) fn track<T>(job: &str, role: &str, run: impl FnOnce() -> T) -> T {
@@ -182,6 +217,11 @@ pub(crate) fn publish(phase: Phase, session: Option<&Session>, usage: Option<&Tu
             }),
         };
         if call.signal.as_ref() != Some(&signal) {
+            let previous = call.signal.as_ref().and_then(|s| s.usage.as_ref());
+            if signal.usage.is_some() && signal.usage.as_ref() != previous {
+                let event = json!({"job":call.job,"role":call.role,"signal":signal});
+                TURNS.lock().unwrap().push(event.to_string());
+            }
             call.signal = Some(signal);
             CHANGES.send_replace(());
         }
@@ -214,6 +254,23 @@ pub(super) fn snapshot(job: &str) -> BTreeMap<String, Signal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_preserves_order_and_detects_expired_cursors() {
+        let mut turns = Turns::default();
+        turns.push("old".into());
+        let cursor = turns.0[0].0.clone();
+        turns.push("first".into());
+        turns.push("last".into());
+        let events = turns.after(&cursor).unwrap();
+        assert_eq!((&*events[0].1, &*events[1].1), ("first", "last"));
+        assert!(turns.after(&events[1].0).unwrap().is_empty());
+        for _ in 0..126 {
+            turns.push("new".into());
+        }
+        assert_eq!(turns.0.len(), 128);
+        assert!(turns.after(&cursor).is_none());
+    }
+
     #[test]
     fn concurrent_calls_are_scoped_and_cleaned_up_on_error() {
         track("activity-test", "developer", || {

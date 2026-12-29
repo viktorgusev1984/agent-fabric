@@ -565,6 +565,7 @@ impl Parser {
                             self.last_file = file.clone();
                             self.ids.insert(id.into(), (n, file.filter(|_| matches!(name, "read_file" | "grep_search"))));
                             self.session.tools.push(Tool {
+                                turn: Some(self.session.turns),
                                 name: name.to_string(),
                                 ok: None,
                             });

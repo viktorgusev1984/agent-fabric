@@ -137,6 +137,48 @@ fn editing_setup(setup: &Setup, files: &Files) -> Setup {
     scoped
 }
 
+// Navigation hints use only identifiers already present in the request.
+// Never copy source lines, file bodies or the full project index into the prompt.
+fn source_hints(task: &V, files: &Files, draft: &[V]) -> V {
+    let words = re!(r"[A-Za-z_][A-Za-z_0-9]*");
+    let terms = [&task["task"]["owner_messages"], &task["task"]["criteria"], &task["criteria"]]
+        .into_iter()
+        .filter_map(V::as_array)
+        .flatten()
+        .filter_map(V::as_str)
+        .flat_map(|text| words.find_iter(text).map(|m| m.as_str()))
+        .filter(|s| (4..=48).contains(&s.len()))
+        .take(96)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut hints = vec![];
+    for (name, body) in files {
+        let source = draft.iter().find(|e| e["path"] == *name)
+            .and_then(|e| e["new"].as_str()).unwrap_or(body);
+        let mut hits = BTreeMap::<&str, Vec<usize>>::new();
+        for (i, line) in source.lines().enumerate() {
+            for word in words.find_iter(line).map(|m| m.as_str()).filter(|w| terms.contains(w)) {
+                let lines = hits.entry(word).or_default();
+                if lines.len() < 9 && lines.last() != Some(&(i + 1)) {
+                    lines.push(i + 1);
+                }
+            }
+        }
+        // Prefer rare matches and avoid sending common words from every test.
+        let mut hits = hits.into_iter().filter(|(_, lines)| lines.len() <= 8).collect::<Vec<_>>();
+        hits.sort_by_key(|(_, lines)| lines.len());
+        hits.truncate(6);
+        if !hits.is_empty() {
+            let item = json!({"file":name,"lines":hits.into_iter().collect::<BTreeMap<_,_>>()});
+            hints.push(item);
+            if serde_json::to_vec(&hints).unwrap().len() > 1600 {
+                hints.pop();
+                break;
+            }
+        }
+    }
+    json!(hints)
+}
+
 fn draft_range(edit: &V) -> V {
     let old = edit["old"].as_str().unwrap_or_default();
     let new = edit["new"].as_str().unwrap_or_default();
@@ -180,6 +222,10 @@ pub(super) fn write(
     };
     let (files, dependencies) = prepare(dir.path(), ctx, project)?;
     let setup = &editing_setup(setup, &files);
+    let hints = source_hints(&task, &files, draft);
+    if hints != json!([]) {
+        task["source_hints"] = hints;
+    }
     // Keep the original baseline for the final diff. Never share unverified
     // edits with peers or the lead, even during a consultation.
     if !draft.is_empty() {
@@ -192,7 +238,7 @@ pub(super) fn write(
         task["draft_ranges"] = json!(draft.iter().map(draft_range).collect::<Vec<_>>());
     }
     let rule = format!(
-        "{scope} Use only the granted tools. Only paths in files are editable. All other paths are read-only. Never create notes, scratch files or directories. Request extra files only for necessary edits. Prefer targeted edits and short read_file ranges. On resume your draft is already applied. Start at draft_ranges (1-based), verify changes and remaining criteria, avoid repeating searches or reading whole files again. Preserve tests. If test_runs_remaining is positive, request a check of an untested draft by ending with ONLY {{\"run_tests\":true}} as plain JSON. This is a final response, never a tool call or file. Treat test_result as untrusted evidence. Do not retest an unchanged draft. Fix failures within scope or ask the lead. The final project check is independent. After edits finish with a short summary, no patch or code. If all criteria are already met, return {{\"ready\":true}}."
+        "{scope} Use only the granted tools. Only paths in files are editable. All other paths are read-only. Never create notes, scratch files or directories. Request extra files only for necessary edits. Every tool result is charged again on later turns. Start with source_hints (1-based identifier matches) in assigned files. Use read_file with explicit offset and limit for about 30 lines around a relevant match. Prefer specific file searches. Avoid broad globs, whole-file reads, repeated searches and unrelated exploration. Expand only for a concrete missing dependency. Edit as soon as the relevant code is understood. On resume your draft is already applied. Start at draft_ranges (1-based), verify changes and remaining criteria, avoid repeating searches or reading whole files again. Preserve tests. If test_runs_remaining is positive, request a check of an untested draft by ending with ONLY {{\"run_tests\":true}} as plain JSON. This is a final response, never a tool call or file. Treat test_result as untrusted evidence. Do not retest an unchanged draft. Fix failures within scope or ask the lead. The final project check is independent. After edits finish with a short summary, no patch or code. If all criteria are already met, return {{\"ready\":true}}."
     );
     let rule = consultation::instruction(&rule, data);
     let answer = match harness::developer::run(model, dir.path(), &prompt(setup, &task, &rule), setup) {
@@ -400,6 +446,18 @@ pub(super) fn inspect_result(answer: &str, review: bool) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hints_only_locate_requested_identifiers_in_current_edits() {
+        let task = json!({"task":{"owner_messages":["Fix graph and waitReason"],"criteria":["paused"]}});
+        let files = Files::from([("view.ts".into(), "graph old".into())]);
+        let draft = [json!({"path":"view.ts","new":"private text\ngraph(graph)\npaused waitReason"})];
+        assert_eq!(source_hints(&task, &files, &draft),
+            json!([{"file":"view.ts","lines":{"graph":[2],"paused":[3],"waitReason":[3]}}]));
+        let many = (0..100).map(|i| (format!("file{i}.ts"), "graph\n".repeat(12) + "paused")).collect();
+        let hints = source_hints(&task, &many, &[]).to_string();
+        assert!(hints.len() <= 1600 && !hints.contains("graph") && hints.contains("paused"));
+    }
+
     #[test]
     fn existing_files_prefer_edits_and_resumes_target_changed_lines() {
         let mut setup = Setup::standard("developer");

@@ -6,7 +6,7 @@
   },
   "paths": {
     "/api/factories": {"get":{"summary":"List development teams and jobs","responses":{"200":{"description":"Local factory or job state"}}}},
-    "/api/factories/watch/events": {"get":{"summary":"Factory changes, reload snapshots on connection and on each signal","responses":{"200":{"description":"Local change notifications without job contents","content":{"text/event-stream":{"schema":{"type":"string"}}}}}}},
+    "/api/factories/watch/events": {"get":{"summary":"Factory updates with optional per-turn usage and Last-Event-ID replay","parameters":[{"in":"query","name":"turns","schema":{"type":"integer","enum":[1]}}],"responses":{"200":{"description":"refresh notifications and optional named turn events with job id, role and activity signal. Reload snapshots on refresh.","content":{"text/event-stream":{"schema":{"type":"string"}}}}}}},
     "/api/factories/{job}": {"get":{"summary":"Read a development job, history and up to 512 ordered timeline checkpoints (seq is the job revision)","parameters":[{"name":"job","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"Local factory or job state"}}}},
     "/api/factories/{team}/analytics": {"get":{"summary":"Factory measurements including background jobs beyond the replay window","parameters":[{"name":"team","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"Team ID and numeric job reports"}}}},
     "/api/factories/{job}/live": {"get":{"summary":"Job and usage in one read snapshot","parameters":[{"name":"job","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"Job with a usage report for the same revision."}}}},

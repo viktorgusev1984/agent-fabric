@@ -7,7 +7,7 @@ export type Setup={skills:string[];tools:string[];max_turns:number;max_tools:num
 type Incident={time:string;turn:number}&(
   {kind:'retry';number:number;delay_ms?:number|null;reason?:string}|{kind:'tool_error';tool:string;file?:string;reason?:string}
 );
-type Session={setup:Setup;turns:number;tools:{name:string;ok:boolean|null}[];retries?:number;incidents?:Incident[];usage_by_turn?:TurnUsage[]};
+type Session={setup:Setup;turns:number;tools:{name:string;ok:boolean|null;turn?:number}[];retries?:number;incidents?:Incident[];usage_by_turn?:TurnUsage[]};
 export type TurnUsage = {
   time:string; turns:number;
   input_tokens:number; cached_tokens:number|null; output_tokens:number; tokens:number;
@@ -118,8 +118,60 @@ export function atFrame(j:Job,f:Frame):Job {
   };
 }
 
-export type Card = {signal?:Signal;session?:Session;consultation?:string;key:string;title:string;status:string;state:string;files:string[];invited:boolean;waitReason?:string;planned?:boolean};
+export type Card = {counts?:string;signal?:Signal;session?:Session;consultation?:string;key:string;title:string;status:string;state:string;files:string[];invited:boolean;waitReason?:string;planned?:boolean};
 export const baselineKey='tester#baseline';
+
+export type TurnEvent = {job:string;role:string;signal:Signal};
+
+// SSE can beat both the index and the ledger. Keep at most one cumulative
+// sample per operation until the authoritative ledger takes over.
+export class TurnFeed {
+  pending=new Map<string,TurnEvent>();
+  receive(j:Job,event:TurnEvent){
+    const u=event.signal.usage;
+    if(j.state!=='running'||event.job!==j.id||!u||j.usage?.ops.some(op=>op.id===u.id))return false;
+    if((this.pending.get(u.id)?.signal.usage?.turns??0)>=u.turns)return false;
+    this.pending.set(u.id,event);
+    return true;
+  }
+  reconcile(j?:Job){
+    for(const [id,event] of this.pending){
+      if(j?.id!==event.job||j.state!=='running'||j.usage?.ops.some(op=>op.id===id))this.pending.delete(id);
+    }
+  }
+  activity(j:Job,current?:Summary['activity']){
+    const result={...current};
+    for(const [role,s] of Object.entries(result)){
+      if(s.usage&&j.usage?.ops.some(op=>op.id===s.usage!.id))delete result[role];
+    }
+    for(const {job,role,signal} of this.pending.values()){
+      if(job!==j.id||j.state!=='running')continue;
+      const prev=result[role];
+      if(!prev||(prev.usage?.id===signal.usage?.id
+        ? (prev.usage?.turns??0)<(signal.usage?.turns??0)
+        : (prev.updated??'')<(signal.updated??'')))result[role]=signal;
+    }
+    return result;
+  }
+}
+
+export function sessionCounts(s:Session){
+  const turn=s.turns>s.setup.max_turns?'Лимит ходов '+s.setup.max_turns:'Ход '+s.turns+'/'+s.setup.max_turns;
+  return turn+' · вызовы '+s.tools.length+'/'+s.setup.max_tools;
+}
+
+export function roleCounts(ops:Operation[],key:string,stage:number,signal?:Signal){
+  const calls=ops.filter(op=>op.name==='model'&&op.role===key&&matchesAssignment(key,stage,op.stage));
+  const sessions=calls.flatMap(op=>op.session?[op.session]:[]);
+  if(signal?.session&&!signal.usage)sessions.push(signal.session);
+  if(!sessions.length)return {};
+  const turns=sessions.reduce((n,s)=>n+s.turns,0);
+  const tools=sessions.reduce((n,s)=>n+s.tools.length,0);
+  const prefix=calls.some(op=>!op.session)?'Учтено':'Всего';
+  const total=prefix+' · сеансов '+sessions.length+' · ходов '+turns+' · вызовов '+tools;
+  const now=signal?.session?'Сейчас · '+sessionCounts(signal.session):'';
+  return {session:sessions.at(-1),counts:now&&sessions.length===1?now:[total,now].filter(Boolean).join(' · ')};
+}
 
 // Describe the assigned work, without exposing prompts or guessing model progress.
 export function toolTrace(s:Session){
