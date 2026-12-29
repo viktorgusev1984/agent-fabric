@@ -669,25 +669,90 @@ test('R48 version rows show return and first-try shares over the known sample', 
   assert.ok(html.includes('<th>Сразу</th>'));
   assert.ok(html.includes('<th>С возвратом</th>'));
   assert.ok(html.includes('<th>Известно</th>'));
+  assert.ok(html.includes('<th>Со временем</th>'));
   // The shares match the equal-period metrics over the same completed tasks.
   const m = metrics(jobs.filter((j) => j.version === 'v1'));
   assert.equal(m.first, 50);
   assert.equal(m.returned, 50);
   assert.equal(m.known, 2);
   assert.equal(m.n, 4);
+  assert.equal(m.timed, 4);
   assert.ok(html.includes(row(
-    'v1', '4', '4', '50%', '50%', '2 из 4', '00:09', '00:09', '110', '10', 'Неполно', '480',
+    'v1', '4', '4', '50%', '50%', '2 из 4', '00:09', '00:09', '4 из 4', '110', '10', 'Неполно', '480',
   )));
   // Incomplete history is not absence of returns: the fully incomplete row
-  // keeps the dashes and a zero known sample of the completed total.
+  // keeps the dashes and a zero known sample of the completed total, while
+  // the duration sample still covers both completed tasks.
   assert.ok(html.includes(row(
-    'v2', '2', '2', '—', '—', '0 из 2', '00:09', '00:09', '—', '—', 'Неполно', '240',
+    'v2', '2', '2', '—', '—', '0 из 2', '00:09', '00:09', '2 из 2', '—', '—', 'Неполно', '240',
   )));
   // A measured zero share renders 0%, not a dash.
   assert.ok(html.includes(row(
-    'v3', '1', '1', '100%', '0%', '1 из 1', '00:09', '00:09', '110', '10', '120', '120',
+    'v3', '1', '1', '100%', '0%', '1 из 1', '00:09', '00:09', '1 из 1', '110', '10', '120', '120',
   )));
   assert.ok(html.includes('<td>Итого</td><td>7</td><td>7</td>'));
+});
+
+test('R48 a mixed sample counts tasks without duration in the total but not in the timed sample', () => {
+  const small = { ...sample, tokens: 120, input_tokens: 110, cached_tokens: 20, output_tokens: 10 };
+  const v = (id: string, version: string, over: object, partial?: boolean) => ({
+    ...task,
+    id,
+    version,
+    partial: partial ?? false,
+    ...over,
+  });
+  // Two partial tasks have durations, one full task has no duration at all.
+  // The known-history volume (1 из 3) stays independent of the timed sample
+  // (2 из 3), and the no-duration task never shifts the percentiles.
+  const jobs = [
+    v('a', 'v1', { ops: [small] }, true),
+    v('b', 'v1', { last: iso(31000), ops: [small] }, true),
+    v('c', 'v1', { started: null, ops: [small] }),
+  ];
+  const m = metrics(jobs);
+  assert.equal(m.n, 3);
+  assert.equal(m.timed, 2);
+  assert.equal(m.known, 1);
+  assert.equal(m.median, 9000);
+  assert.equal(m.p90, 31000);
+  const row = (...cells: string[]) =>
+    '<tr>' + cells.map((x) => '<td>' + x + '</td>').join('') + '</tr>';
+  const html = versionTable(jobs, 'version', false);
+  // Group row and total row carry the same timed sample of the same tasks.
+  const expected = row(
+    'v1', '3', '3', '100%', '0%', '1 из 3', '00:09', '00:31', '2 из 3', '110', '10', 'Неполно', '360',
+  );
+  assert.ok(html.includes(expected), html);
+  assert.ok(html.includes(expected.replace('>v1<', '>Итого<')), html);
+});
+
+test('R48 a sample without durations shows 0 из N and dashes, not zeros', () => {
+  const small = { ...sample, tokens: 120, input_tokens: 110, cached_tokens: 20, output_tokens: 10 };
+  const v = (id: string, version: string, over: object) => ({
+    ...task,
+    id,
+    version,
+    ...over,
+  });
+  const jobs = [
+    v('a', 'v1', { started: null, last: iso(9000), ops: [small] }),
+    v('b', 'v1', { started: iso(0), last: null, ops: [small] }),
+  ];
+  const m = metrics(jobs);
+  assert.equal(m.n, 2);
+  assert.equal(m.timed, 0);
+  assert.equal(m.median, null);
+  assert.equal(m.p90, null);
+  const row = (...cells: string[]) =>
+    '<tr>' + cells.map((x) => '<td>' + x + '</td>').join('') + '</tr>';
+  const html = versionTable(jobs, 'version', false);
+  assert.ok(html.includes(row(
+    'v1', '2', '2', '100%', '0%', '2 из 2', '—', '—', '0 из 2', '110', '10', '120', '240',
+  )));
+  assert.ok(html.includes(row(
+    'Итого', '2', '2', '100%', '0%', '2 из 2', '—', '—', '0 из 2', '110', '10', '120', '240',
+  )));
 });
 
 test('R48 measurement-date version rows keep no completion metrics', () => {
@@ -700,7 +765,7 @@ test('R48 measurement-date version rows keep no completion metrics', () => {
   const html = versionTable([v('a', 'v1'), v('b', 'v1', true)], 'version', true);
   assert.ok(html.includes('<th>Вход</th>'));
   assert.ok(html.includes('<th>Выход</th>'));
-  for (const absent of ['Сразу', 'С возвратом', 'Известно', 'Принято', 'Медиана', 'P90', 'Ток. / результат']) {
+  for (const absent of ['Сразу', 'С возвратом', 'Известно', 'Принято', 'Медиана', 'P90', 'Со временем', 'Ток. / результат']) {
     assert.ok(!html.includes(absent), absent + ' must be absent in measurement-date mode');
   }
 });

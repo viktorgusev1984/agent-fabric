@@ -591,7 +591,10 @@ export function lacksBreakdown(jobs: Report[]) {
 // metrics.known like the equal-period comparison. Tasks with incomplete
 // history stay in the total but out of both denominators. Without known tasks
 // the shares render dashes and the sample is zero of the total; a real zero
-// share renders 0%. Measurement-date mode keeps no completion metrics.
+// share renders 0%. Next to the duration percentiles a «Со временем» column
+// counts the timed sample m.timed of the completed total m.n, so the known
+// history volume stays independent of duration. Measurement-date mode keeps
+// no completion metrics.
 export function versionTable(jobs: Report[], kind: 'version' | 'type', byActivity = activity) {
   const label = (r: Report) => (kind === 'type' ? category(r) : (r.version ?? 'Без версии'));
   const moneyCol = cash ? ['По формуле'] : [];
@@ -609,6 +612,7 @@ export function versionTable(jobs: Report[], kind: 'version' | 'type', byActivit
             m.known + ' из ' + m.n,
             time(m.median),
             time(m.p90),
+            m.timed + ' из ' + m.n,
             fmt(m.avgIn.value),
             fmt(m.avgOut.value),
             m.incomplete ? 'Неполно' : fmt(m.perOk),
@@ -623,7 +627,7 @@ export function versionTable(jobs: Report[], kind: 'version' | 'type', byActivit
       kind === 'type' ? 'Тип' : 'Конфигурация',
       'Задачи',
       ...(!byActivity
-        ? ['Принято', 'Сразу', 'С возвратом', 'Известно', 'Медиана', 'P90', 'Вход / зад.', 'Выход / зад.', 'Ток. / результат']
+        ? ['Принято', 'Сразу', 'С возвратом', 'Известно', 'Медиана', 'P90', 'Со временем', 'Вход / зад.', 'Выход / зад.', 'Ток. / результат']
         : ['Вход', 'Выход']),
       'Токены',
       ...moneyCol,
