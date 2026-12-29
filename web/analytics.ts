@@ -543,6 +543,14 @@ function compare(start: number, end: number) {
         a.avgOut.n +
         ' и ' +
         b.avgOut.n +
+        '. Медиана и P90 · ' +
+        a.timed +
+        ' и ' +
+        b.timed +
+        ', С первого раза и с возвратом · ' +
+        a.known +
+        ' и ' +
+        b.known +
         '.') +
     '</p>';
 }
