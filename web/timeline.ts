@@ -1,6 +1,10 @@
 // Pure projection shared by the live view and read-only replay.
 export type Worker = {key:string;requester?:string;title:string;status:string;files?:string[];waiting_for?:string[]};
-export type Log = {recipient?:string;parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string;round?:number};
+type Finding = {
+  stage:string;base:string;tree:string;evaluator?:string|null;files:string[];
+  criteria:{number:number;text:string}[];
+};
+export type Log = {finding?:Finding;recipient?:string;parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string;round?:number};
 type Workers = Record<string,Worker[]>;
 type Batch = {completed?:number[];running?:number[];failed?:number[];depends_on?:number[][]};
 export type Setup={skills:string[];tools:string[];max_turns:number;max_tools:number};
@@ -805,4 +809,45 @@ export function ruleDetails(j?:Job){
     status:'fabric factory-learning '+j.id+' status',
     cancel:'fabric factory-learning '+j.id+(version?' rollback 0':' pause')+' --rev N'
   };
+}
+
+// A replan can change every field on the current job. Only use the evidence
+// attached to the event, even when viewing the complete job after merge.
+export function findingDetails(entry:Log):string[]{
+  const f=entry.finding;
+  if(!f)return entry.kind==='rework'?['Версия кода и критерии при возврате не записаны.']:[];
+  return [
+    'Этап · '+(labels[f.stage]??f.stage)+' · итерация '+entry.iteration,
+    'База · '+(f.base||'не записана'),
+    'Дерево Git · '+f.tree,
+    'Версия проверки · '+(f.evaluator||'не записана'),
+    'Файлы плана · '+(f.files.join(', ')||'не записаны'),
+    'Архитектурное решение · привязка отсутствует',
+    ...f.criteria.length?f.criteria.map(c=>'Критерий №'+c.number+' · '+c.text):['Номера отклонённых критериев не записаны.']
+  ];
+}
+
+export function tune(j:Pick<Job,'history'|'observations'>):string[]{
+  const reports:string[]=[];
+  const examples=new Map<string,Set<string>>();
+  let missing=0;
+  for(const entry of j.history){
+    if(entry.kind!=='rework')continue;
+    const f=entry.finding;
+    if(!f?.criteria.length){missing++;continue}
+    for(const c of f.criteria){
+      const ids=examples.get(c.text)??new Set<string>();
+      ids.add(f.tree);
+      examples.set(c.text,ids);
+    }
+  }
+  for(const [text,ids] of examples){
+    if(ids.size>=2)reports.push('Отклонено разных версий по одному критерию · '+ids.size+' ('+[...ids].map(id=>id.slice(0,8)).join(', ')+'). Проверьте, можно ли раньше ловить ошибку автоматическим тестом. Сравните с исправленной версией и независимыми примерами. Критерий · '+text);
+  }
+  if(missing)reports.push('Без точной связи с критерием · '+missing+'. Эти возвраты исключены из сравнения.');
+  for(const event of j.observations??[]){
+    if(event.outcome==='incident')reports.push('Инцидент · '+event.environment+' · '+event.receipt+'. Проверьте, воспроизводится ли сбой на принятой версии и почему его пропустили проверки.');
+  }
+  if(!j.observations?.length)reports.push('Данных о работе после слияния нет.');
+  return reports;
 }
