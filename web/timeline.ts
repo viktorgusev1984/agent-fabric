@@ -65,6 +65,7 @@ export function budgetBadges(b:Balance,now=Date.now()){
 }
 type MemoryNote={job:string;seq:number;time:string;role:string;source:'agent'|'merge';text:string;pr:number|null};
 export type Job = Summary & Balance & {
+  tuning?:{at:number;revision:number;reversed:number;questions:Record<string,number>;incomplete:boolean;incident:boolean;recurring:number;missing:number};
   reported_from?:string;
   observations?:(Observation & {event:string;version:string;receipt:string;result:string;recorded:string;from?:string;until?:string;note?:string;followup?:string})[];
   project_memory?:{saved:MemoryNote[];inherited:MemoryNote[]};
@@ -748,8 +749,16 @@ export function findingDetails(entry:Log):string[]{
   ];
 }
 
-export function tune(j:Pick<Job,'history'|'observations'>):string[]{
+export function tune(j:Pick<Job,'history'|'observations'|'tuning'>):string[]{
   const reports:string[]=[];
+  if(j.tuning){
+    const t=j.tuning;
+    reports.push('Разбор версии '+t.revision+' · '+new Date(t.at*1000).toLocaleString('ru')+'. Только рекомендации.');
+    if(t.incomplete)reports.push('Журнал неполный. Для проверки причин нужны исходные данные.');
+    if(t.reversed)reports.push('Возможные ложные остановки · '+t.reversed+'. Тот же проверяющий затем принял те же критерии на том же дереве. Повторите проверку в исходном окружении перед изменением правил.');
+    for(const [role,count] of Object.entries(t.questions))reports.push('Уточнения у руководителя · '+role+' · '+count+'. Сверьте назначение, доступные инструменты и лимиты. Проверьте предложение на других задачах до применения.');
+    if(t.incident&&!j.observations?.some(e=>e.outcome==='incident'))reports.push('Есть инцидент за пределами последних наблюдений. Проверьте журнал поставки.');
+  }
   const examples=new Map<string,Set<string>>();
   let missing=0;
   for(const entry of j.history){
@@ -769,6 +778,6 @@ export function tune(j:Pick<Job,'history'|'observations'>):string[]{
   for(const event of j.observations??[]){
     if(event.outcome==='incident')reports.push('Инцидент · '+event.environment+' · '+event.receipt+'. Проверьте, воспроизводится ли сбой на принятой версии и почему его пропустили проверки.');
   }
-  if(!j.observations?.length)reports.push('Данных о работе после слияния нет.');
+  if(!j.observations?.length&&!j.tuning?.incident)reports.push('Данных о работе после слияния нет.');
   return reports;
 }

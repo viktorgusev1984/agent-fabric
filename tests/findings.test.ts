@@ -30,3 +30,12 @@ test('tune distinguishes incident evidence, missing history and repeated indepen
   assert.match(notes,/prod · report/);
   assert.doesNotMatch(notes,/ambiguous/);
 });
+
+test('daily report separates possible false stops, assignment cost and confirmed incidents',()=>{
+  const notes=tune({history:[],tuning:{revision:7,at:1,questions:{developer:2},reversed:1,incident:true,incomplete:true}}).join('\n');
+  assert.match(notes,/ложные остановки · 1/);
+  assert.match(notes,/developer · 2/);
+  assert.match(notes,/инцидент за пределами/);
+  assert.doesNotMatch(notes,/после слияния нет/);
+  assert.match(notes,/неполный/);
+});
