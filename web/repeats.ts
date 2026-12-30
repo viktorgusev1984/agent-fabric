@@ -1,18 +1,20 @@
 export type Example = { id: string; project: string; client: string; task: string; at: number };
 export type Filter = {
   enabled: boolean;
-  project: string;
-  client: string;
+  project: string | readonly string[];
+  client: string | readonly string[];
   from: number;
   until: number;
   exclude: string[];
   reject: string[];
 };
 export function repeats(load: () => readonly Example[], filter: Filter): { task: string; ids: string[] }[] {
+  const scope = (v:string|readonly string[]) => new Set((typeof v==='string'?[v]:v).filter(s=>s.trim()));
+  const projects=scope(filter.project),clients=scope(filter.client);
   if (
     !filter.enabled ||
-    filter.project === '' ||
-    filter.client === '' ||
+    !projects.size ||
+    !clients.size ||
     !Number.isFinite(filter.from) ||
     !Number.isFinite(filter.until) ||
     filter.from >= filter.until
@@ -23,7 +25,7 @@ export function repeats(load: () => readonly Example[], filter: Filter): { task:
   const groups = new Map<string, string[]>();
   const order: string[] = [];
   for (const e of load()) {
-    if (e.project !== filter.project || e.client !== filter.client) continue;
+    if (!projects.has(e.project) || !clients.has(e.client)) continue;
     if (!(e.at >= filter.from && e.at < filter.until)) continue;
     if (e.id === '' || e.task === '' || excluded.has(e.id) || rejected.has(e.task)) continue;
     let ids = groups.get(e.task);

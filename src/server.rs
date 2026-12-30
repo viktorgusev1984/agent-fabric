@@ -126,6 +126,34 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
             ));
         }
         #[cfg(web_assets)]
+        ["planning.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/planning.js"),
+            ));
+        }
+        #[cfg(web_assets)]
+        ["controls.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/controls.js"),
+            ));
+        }
+        #[cfg(web_assets)]
+        ["regression.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/regression.js"),
+            ));
+        }
+        #[cfg(web_assets)]
+        ["shadow.js"] => {
+            return Ok(asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../dist/shadow.js"),
+            ));
+        }
+        #[cfg(web_assets)]
         ["payback.js"] => {
             return Ok(asset(
                 "text/javascript; charset=utf-8",

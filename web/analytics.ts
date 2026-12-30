@@ -121,6 +121,31 @@ export function sessionEstimate(op: Operation) {
   if (!cash || op.name !== 'model') return '';
   return price([{ ...op, time:'', seq:op.seq ?? null, stage:op.stage ?? '', rework:op.rework ?? false }]);
 }
+export function missingUsage(count:number, turns:readonly TurnUsage[] = []) {
+  const measured = new Set(turns.map(t=>t.turns));
+  const missing = Array.from({length:count}, (_,i)=>i+1).filter(t=>!measured.has(t));
+  if (!missing.length) return '';
+  const label = missing.length === 1 ? 'Нет замера за ход ' : 'Нет замеров за ходы ';
+  return label + missing.join(', ') + '. Расходы учтены только по полученным замерам.';
+}
+
+// Compare consecutive requests in this session only. The previous answer is
+// a separate measurement, not an estimate of bytes returned by tools.
+export function contextGrowth(turns: readonly TurnUsage[]) {
+  let peak = 0, message = '';
+  for (let i = 1; i < turns.length; i++) {
+    const prev = turns[i-1], curr = turns[i];
+    if (curr.turns !== prev.turns+1) continue;
+    const delta = curr.input_tokens-prev.input_tokens;
+    if (delta > peak) {
+      peak = delta;
+      message = 'Наибольший рост входа среди соседних ходов · ' + prev.turns + ' → ' + curr.turns +
+        ' · +' + fmt(delta) + ' токенов. Выход хода ' + prev.turns + ' · ' + fmt(prev.output_tokens) + '.';
+    }
+  }
+  return message;
+}
+
 export function turnDetail(turn: TurnUsage) {
   const sample: Sample = { ...turn, name:'model', role:'', stage:'', seq:null,
     elapsed_us:0, cost_micros:null, ok:true, rework:false };
@@ -319,10 +344,22 @@ function usageText(ops: Sample[]) {
   const value = known(m.total);
   return value === '—' ? value : value + ' ток.';
 }
+function assignedOps(id: string, stage: number) {
+  return jobReport?.ops.filter((o) => id === 'system' ? o.stage === 'check' :
+    o.role === id && matchesAssignment(id, stage, o.stage)) ?? [];
+}
+export function roleTokenCosts(id: string, stage: number) {
+  if (!cash) return '';
+  const ops = assignedOps(id, stage).filter(o => o.name === 'model');
+  if (!ops.length) return '';
+  const split = ops.every(o => o.cached_tokens != null);
+  const part = (...indexes: number[]) => price(ops, rates.map((r, i) => indexes.includes(i) ? r : 0));
+  const input = split ? 'Вход без кэша ' + part(0) + ' · Вход из кэша ' + part(1) : 'Вход ' + part(0, 1);
+  return 'Токены роли · ' + input + ' · Выход ' + part(2);
+}
 export function badge(id: string, stage: number) {
   if (!jobReport) return '';
-  const ops = jobReport.ops.filter((o) => id === 'system' ? o.stage === 'check' :
-    o.role === id && matchesAssignment(id, stage, o.stage));
+  const ops = assignedOps(id, stage);
   if (id === 'github' && ops.length && !cash) return 'API × ' + ops.length;
   if (ops.some(o => o.liveTurns || o.session)) {
     const { input, cache } = totals(ops);

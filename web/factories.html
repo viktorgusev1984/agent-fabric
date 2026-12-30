@@ -495,6 +495,26 @@
           <div id="preflight" hidden>
             <button type="button" id="doctor">Проверить готовность</button>
             <div id="diagnosis" role="status"></div>
+            <details id="preparation">
+              <summary>Постановка и приёмка по частям</summary>
+              <fieldset id="specEditor">
+                <label>Источник<input id="specSource" value="owner"></label>
+                <label>Номер события<input id="specEvent" placeholder="csv-1"></label>
+                <div class="row"><button type="button" id="specLoad">Открыть</button><button type="button" id="specTemplate">Пример</button></div>
+                <label>Постановка JSON<textarea rows="9" id="specBody"></textarea></label>
+                <button type="button" id="specSave">Оценить и сохранить</button>
+                <div id="specStatus" role="status"></div>
+                <div id="specReview"></div>
+                <div id="specReceipt" hidden>
+                  <label>Часть<select id="proofPart"></select></label>
+                  <label>Версия, SHA слияния или ID остановки<input id="proofVersion"></label>
+                  <label>Квитанция<input id="proofReceipt"></label>
+                  <label>Результат<select id="proofOutcome"><option value="">Выберите итог</option><option value="yes">Принято</option><option value="no">Возврат</option></select></label>
+                  <button type="button" id="specRecord">Записать проверку</button>
+                </div>
+              </fieldset>
+            </details>
+            <div id="specPicked" hidden><span></span> <button type="button" id="specDetach">Отвязать часть</button></div>
           </div>
           <textarea id="message" rows="3" placeholder="Напишите требования или уточните задачу…" aria-label="Сообщение" required></textarea>
           <div class="row"><p id="consent" class="fill"></p><button type="submit" class="primary" id="resumeAdvice" hidden>Продолжить с рекомендацией</button><button type="submit" class="primary" id="submit"></button></div>

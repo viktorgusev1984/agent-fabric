@@ -15,6 +15,9 @@ pub(super) fn instruction(rule: &str, data: &V) -> String {
         rule.push(' ');
         rule.push_str(ASK);
     }
+    if data["lead_reply"]["retry"].is_object() {
+        rule.push_str(" You are resuming after interrupted requests in a fresh session. Previous tool outputs are unavailable. Use the saved workspace, verify only necessary lines and make small incremental changes. Avoid repeating a large interrupted response.");
+    }
     project_memory::instruction(&mut rule, data);
     rule
 }
@@ -400,6 +403,10 @@ impl<'a> Desk<'a> {
             } else {
                 if !limit_context.is_null() {
                     payload["context"]["retry"] = limit_context;
+                    payload["context"]["resume"] = json!({
+                        "fresh_session":true,"previous_tool_outputs":false,
+                        "instruction":"Advise a smaller next step using the saved workspace. Prior reads are unavailable to the new session. Allow targeted reads. Do not infer the cause of an unexplained retry."
+                    });
                 }
                 RULE
             };
@@ -430,6 +437,9 @@ impl<'a> Desk<'a> {
                 Ok(Decision::Advise { message }) => {
                     report(Event::Advice(key.into(), message.clone()))?;
                     data["lead_reply"] = json!({"question":q,"message":message});
+                    if payload["context"]["retry"].is_object() {
+                        data["lead_reply"]["retry"] = payload["context"]["retry"].clone();
+                    }
                 }
                 Ok(decision) => {
                     self.redirect.set(Handoff::Route(decision)).unwrap();

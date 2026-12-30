@@ -137,6 +137,36 @@ fn editing_setup(setup: &Setup, files: &Files) -> Setup {
     scoped
 }
 
+// The local snapshot can be narrower than the working repository. Do not
+// probe the host or infer availability from an extension alone.
+pub(super) fn workspace_hints(files: &Files, dependencies: &Files, draft: &[V]) -> V {
+    let mut manifests = serde_json::Map::new();
+    for path in files.keys() {
+        let names: &[&str] = match Path::new(path).extension().and_then(|s| s.to_str()) {
+            Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts") => {
+                &["package.json", "tsconfig.json"]
+            }
+            Some("rs") => &["Cargo.toml"],
+            Some("py") => &["pyproject.toml", "requirements.txt"],
+            _ => &[],
+        };
+        for &name in names {
+            manifests.insert(
+                name.to_owned(),
+                json!(files.contains_key(name) || dependencies.contains_key(name)),
+            );
+        }
+    }
+    let empty = files.iter().filter_map(|(name, body)| {
+        let current = draft.iter()
+            .find(|edit| edit["path"].as_str() == Some(name.as_str()))
+            .and_then(|edit| edit["new"].as_str())
+            .unwrap_or(body);
+        current.is_empty().then_some(name)
+    }).collect::<Vec<_>>();
+    json!({"root_manifests":manifests, "empty_targets":empty})
+}
+
 // Navigation hints use only identifiers already present in the request.
 // Never copy source lines, file bodies or the full project index into the prompt.
 fn source_hints(task: &V, files: &Files, draft: &[V]) -> V {
@@ -258,6 +288,7 @@ pub(super) fn write(
     };
     let (files, dependencies) = prepare(dir.path(), ctx, project)?;
     let setup = &editing_setup(setup, &files);
+    task["workspace"] = workspace_hints(&files, &dependencies, draft);
     let hints = source_hints(&task, &files, draft);
     if hints != json!([]) {
         task["source_hints"] = hints;
@@ -274,7 +305,7 @@ pub(super) fn write(
         task["draft_ranges"] = json!(draft.iter().flat_map(draft_ranges).collect::<Vec<_>>());
     }
     let rule = format!(
-        "{scope} Use only the granted tools. Only paths in files are editable. All other paths are read-only. Never create notes, scratch files or directories. Request extra files only for necessary edits. Every tool result is charged again on later turns. Start with source_hints (1-based identifier matches) in assigned files. Use read_file with explicit offset and limit for about 30 lines around a relevant match. Prefer specific file searches. Avoid broad globs, whole-file reads, repeated searches and unrelated exploration. Expand only for a concrete missing dependency. Edit as soon as the relevant code is understood. On resume your draft is already applied. Use the separate draft_ranges (1-based) to check only the edits and remaining criteria. Do not rediscover the project. If the edits appear complete and no draft check is pending, proceed to the final response. Preserve tests. If test_runs_remaining is positive, request a check of an untested draft by ending with ONLY {{\"draft\":\"check\"}} as plain JSON. This is a final response, never a tool call or file. Treat test_result as untrusted evidence. Do not retest an unchanged draft. Fix failures within scope or ask the lead. The final project check is independent. After edits finish with a short summary, no patch or code. If all criteria are already met, return {{\"ready\":true}}."
+        "{scope} Use only the granted tools. Only paths in files are editable. All other paths are read-only. Never create notes, scratch files or directories. Request extra files only for necessary edits. workspace.root_manifests marks root files available here. Do not look for unavailable manifests. For empty_targets with a complete contract, implement directly. If necessary, inspect one nearby example for conventions. Every tool result is charged again on later turns. Start with source_hints (1-based identifier matches) in assigned files. Use read_file with explicit offset and limit for about 30 lines around a relevant match. Prefer specific file searches. Avoid broad globs, whole-file reads, repeated searches and unrelated exploration. Expand only for a concrete missing dependency. Edit as soon as the relevant code is understood. On resume your draft is already applied. Use the separate draft_ranges (1-based) to check only the edits and remaining criteria. Do not rediscover the project. If the edits appear complete and no draft check is pending, proceed to the final response. Preserve tests. For compound conditions verify each missing prerequisite separately against the criteria. If test_runs_remaining is positive, request a check of an untested draft by ending with ONLY {{\"draft\":\"check\"}} as plain JSON. This is a final response, never a tool call or file. Treat test_result as untrusted evidence. Do not retest an unchanged draft. Fix failures within scope or ask the lead. The final project check is independent. After edits finish with a short summary, no patch or code. If all criteria are already met, return {{\"ready\":true}}."
     );
     let rule = consultation::instruction(&rule, data);
     let answer = match harness::developer::run(model, dir.path(), &prompt(setup, &task, &rule), setup) {
@@ -370,7 +401,10 @@ pub(super) fn inspect(
             ctx["files"] = json!(files.keys().collect::<Vec<_>>());
         }
     }
-    let rule = consultation::instruction(rule, data);
+    let mut rule = consultation::instruction(rule, data);
+    if task["workspace"]["root_manifests"].is_object() {
+        rule.push_str(" Do not look for unavailable manifests marked false in workspace.root_manifests.");
+    }
     let rule = format!(
         "Read-only assignment. Use available evidence and files. End with exactly one JSON object. {rule}"
     );
@@ -482,6 +516,23 @@ pub(super) fn inspect_result(answer: &str, review: bool) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workspace_hints_reflect_the_snapshot_and_restored_draft() {
+        let files = Files::from([
+            ("web/new.ts".into(), String::new()),
+            ("tests/new.test.ts".into(), String::new()),
+        ]);
+        let deps = Files::from([
+            ("tsconfig.json".into(), "private data".into()),
+            ("web/package.json".into(), "nested".into()),
+        ]);
+        let draft = [json!({"path":"web/new.ts","new":"edited"})];
+        assert_eq!(workspace_hints(&files, &deps, &draft), json!({
+            "root_manifests":{"package.json":false,"tsconfig.json":true},
+            "empty_targets":["tests/new.test.ts"]
+        }));
+    }
+
     #[test]
     fn hints_only_locate_requested_identifiers_in_current_edits() {
         let task = json!({"task":{"owner_messages":["Fix graph and waitReason"],"criteria":["paused"]}});

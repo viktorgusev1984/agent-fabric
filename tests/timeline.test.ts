@@ -707,6 +707,20 @@ test('a failed draft check appears once with its filtered diagnostic',async()=>{
   assert.deepEqual(jobJournal({...job,history:[event],usage:{ops:[op]}}),[event]);
 });
 
+test('late model receipts show stop timing without inventing a cause',async()=>{
+  const {jobJournal}=await import('../dist/timeline.js');
+  const op={role:'lead',seq:null,name:'model',ok:false,time:'2026-12-30T00:21:59.978Z',
+    error:'Не удалось получить или проверить ответ модели'};
+  const j={...job,state:'stopped',history:[],usage:{ops:[op]},
+    timeline:[{...frame,state:'stopped',time:'2026-12-30T00:21:59.712Z'}]};
+  assert.match(jobJournal(j)[0].text,/после остановки задачи/);
+  op.time='2026-12-30T00:21:59.000Z';
+  assert.ok(jobJournal(j)[0].text.endsWith(op.error));
+  op.time='2026-12-30T00:21:59.978Z';
+  op.error='Остановлено владельцем';
+  assert.ok(jobJournal(j)[0].text.endsWith(op.error));
+});
+
 test('legacy failures resolve only their own retry or pause, without future replay events',async()=>{
   const {operationError}=await import('../dist/timeline.js');
   const op={role:'tester',seq:3,name:'model',ok:false};

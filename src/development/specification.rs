@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Spec {
     goal: String,
     scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    team: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
     #[serde(default)]
     criteria: Vec<String>,
     question: Option<String>,
@@ -51,6 +55,8 @@ fn validate(s: &Spec) -> Result<()> {
     ensure!(
         present(&s.goal)
             && present(&s.scope)
+            && s.team.as_deref().is_none_or(present)
+            && s.project.as_deref().is_none_or(present)
             && s.criteria.iter().all(|v| present(v))
             && [&s.question, &s.dependency, &s.architecture]
                 .iter()
@@ -138,6 +144,8 @@ fn fingerprints(s: &Spec) -> V {
     let goal = hash(&json!([
         s.goal,
         s.scope,
+        s.team,
+        s.project,
         s.criteria,
         s.critical,
         s.question,
@@ -165,7 +173,8 @@ fn decide(db: &Connection, s: &Spec, old: &V) -> Result<V> {
     }
     let candidates = compare(db, s)?;
     let exact = list(&candidates)?.iter().find(|c| c["diff"] == json!([]));
-    let ready = if s.question.is_some() || s.criteria.is_empty() {
+    let missing_target = s.critical && s.team.is_none() && s.parts.iter().any(|p| p.mocks.is_empty());
+    let ready = if s.question.is_some() || s.criteria.is_empty() || missing_target {
         "needs-info"
     } else if s.dependency.is_some() {
         "wait-to-implement"
@@ -188,7 +197,8 @@ fn decide(db: &Connection, s: &Spec, old: &V) -> Result<V> {
     let question = s
         .question
         .as_deref()
-        .or_else(|| s.criteria.is_empty().then_some("Как проверить результат?"));
+        .or_else(|| s.criteria.is_empty().then_some("Как проверить результат?"))
+        .or_else(|| missing_target.then_some("Какая фабрика и проект будут выполнять работу?"));
     Ok(
         json!({"spec":s,"inputs":inputs,"approvals":approvals,"stale":stale,"ready":ready,"question":question,"route":route,"candidates":candidates}),
     )
@@ -391,6 +401,12 @@ pub(super) fn reserve(db: &Connection, b: &V, j: &mut Job) -> Result<()> {
     }
     let part = text(&b["part"])?;
     let s: Spec = serde_json::from_value(v["spec"].clone())?;
+    if s.critical || s.team.is_some() || s.project.is_some() {
+        ensure!(
+            s.team.as_deref().is_none_or(|t| t == j.team) && s.project == j.project,
+            "Фабрика или проект отличаются от постановки"
+        );
+    }
     let decision = decide(db, &s, &v)?;
     ensure!(
         decision["ready"] == "ready-to-implement"
@@ -450,6 +466,10 @@ mod tests {
         let f = Factory::open(dir.path().into())?;
         let mut b = example();
         b["spec"]["critical"] = json!(true);
+        let mut missing = b.clone();
+        missing["event"] = json!("unbound");
+        assert_eq!(prepare(&f, &missing)?["ready"], "needs-info");
+        b["spec"]["team"] = json!("team-a");
         let mut v = prepare(&f, &b)?;
         assert_eq!(v["ready"], "ready-to-spec");
         assert_eq!(prepare(&f, &b)?, v);
@@ -467,6 +487,10 @@ mod tests {
         assert_eq!(v["stale"], json!(["contract", "parts"]));
         assert_eq!(v["approvals"]["goal"], v["inputs"]["goal"]);
         assert_eq!(v["ready"], "ready-to-spec");
+        b["spec"]["project"] = json!("second");
+        b["rev"] = v["rev"].clone();
+        v = prepare(&f, &b)?;
+        assert_eq!(v["approvals"], json!({}));
         Ok(())
     }
     #[test]

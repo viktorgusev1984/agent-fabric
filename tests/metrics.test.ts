@@ -14,7 +14,18 @@ import {
   elapsed,
   closed,
 } from '../dist/metrics.js';
-import { badge, renderTask, tasks, sessionEstimate, turnDetail, avgSamples, avgLabel, lacksBreakdown, versionTable, openStats, initAnalytics } from '../dist/analytics.js';
+import { badge, contextGrowth, missingUsage, renderTask, roleTokenCosts, tasks, sessionEstimate, turnDetail, avgSamples, avgLabel, lacksBreakdown, versionTable, openStats, initAnalytics } from '../dist/analytics.js';
+
+test('context growth skips missing observations and distinguishes previous output',()=>{
+  const row=(turns:number,input_tokens:number,output_tokens:number)=>({turns,input_tokens,output_tokens,cached_tokens:null,tokens:input_tokens+output_tokens,time:''});
+  const data=[row(1,20,1),row(3,400,23),row(4,447,9),row(5,300,40),row(6,330,2)];
+  assert.match(missingUsage(6,data),/^Нет замера за ход 2[.]/);
+  assert.match(missingUsage(7,data),/^Нет замеров за ходы 2, 7[.]/);
+  assert.equal(missingUsage(1,data.slice(0,1)),'');
+  assert.match(contextGrowth(data),/3 → 4 · \+47 токенов\. Выход хода 3 · 23/);
+  assert.equal(contextGrowth(data.slice(0,2)),'');
+  assert.equal(contextGrowth(data.slice(2,4)),'');
+});
 
 const start = Date.UTC(2026, 0, 1);
 const iso = (ms: number) => new Date(start + ms).toISOString();
@@ -366,6 +377,8 @@ test('Live keeps the developer subtotal after a tool limit without usage and exp
     assert.equal(badge('developer',1), '—');
     render([{...op,cached_tokens:null}]);
     assert.equal(badge('developer',1), '1,05–2,70 ₽');
+    assert.equal(roleTokenCosts('developer',1), 'Токены роли · Вход 0,55–2,20 ₽ · Выход 0,50 ₽');
+    assert.equal(roleTokenCosts('critic',4), '');
     render([op]);
     assert.equal(badge('developer',1), '2,40 ₽');
     assert.equal(sessionEstimate(op), '2,40 ₽');
@@ -391,6 +404,9 @@ test('Live keeps the developer subtotal after a tool limit without usage and exp
         (1000*turns).toLocaleString('ru-RU'), 'неизвестный кэш: прежний диапазон и «из кэша —»');
       assert.ok(!/Вход без кэша|Вход из кэша|Выход /.test(unknown), 'без разбивки при неизвестном кэше');
       assert.equal(badge('developer',1), cost+' · кэш роли 18,2%');
+      assert.equal(roleTokenCosts('developer',1), turns===1
+        ? 'Токены роли · Вход без кэша 3,60 ₽ · Вход из кэша 0,20 ₽ · Выход 1,00 ₽'
+        : 'Токены роли · Вход без кэша 5,40 ₽ · Вход из кэша 0,30 ₽ · Выход 1,50 ₽');
       assert.ok(getElementById('liveTotal').innerHTML.includes(cost));
       assert.ok(getElementById('livePlot').innerHTML.includes(cost));
       assert.ok(getElementById('liveTotal').innerHTML.includes(((1+turns)*2000).toLocaleString('ru-RU')));

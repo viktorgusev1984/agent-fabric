@@ -15,6 +15,10 @@ fn main() {
         "dist/opportunities.js",
         "dist/repeats.js",
         "dist/specialization.js",
+        "dist/planning.js",
+        "dist/controls.js",
+        "dist/regression.js",
+        "dist/shadow.js",
         "dist/payback.js",
     ]
     .iter()

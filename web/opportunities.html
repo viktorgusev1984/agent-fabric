@@ -20,7 +20,9 @@
     .result {border-top:1px solid var(--line);padding-top:12px}
     .result b {color:var(--blue)}
     details>summary {color:var(--blue);cursor:pointer}
-    code {overflow-wrap:anywhere}
+    code,p,.results {overflow-wrap:anywhere}
+    section label {min-width:0}
+    textarea {width:100%; min-height:72px}
     .bad {color:var(--danger)}
     a {color:var(--blue)}
   </style>
@@ -39,8 +41,8 @@
       <legend>Область анализа · даты в UTC, частота за 30 дней</legend>
       <div class="fields">
         <label>Файл JSON до 2 МБ<input type="file" id="history" accept=".json,application/json"></label>
-        <label>Проект<input id="project" type="text"></label>
-        <label>Клиент<input id="client" type="text"></label>
+        <label>Проекты, по одному в строке<textarea id="project" rows="2"></textarea></label>
+        <label>Клиенты, по одному в строке<textarea id="client" rows="2"></textarea></label>
         <label>С даты<input id="from" type="date"></label>
         <label>До даты включительно<input id="until" type="date"></label>
       </div>
@@ -64,8 +66,38 @@
     <p>Сравните обязательные результаты на независимых примерах внутри и вне области применения. Включите идентификаторы обучающих примеров для исключения пересечений.</p>
     <details><summary>Формат файла JSON</summary><code>[{"id":"week-3","training":false,"inScope":true,"expected":"120","baseline":"120","candidate":"120","usedCandidate":true}]</code></details>
     <label>Результаты испытаний до 2 МБ<input type="file" id="trials" accept=".json,application/json"></label>
+    <button id="sampleAlternatives">Образец сравнения агента, навыка и операции</button>
     <div class="results" role="status" id="verdict"></div>
     <p>Проверка даёт рекомендацию. Действующий маршрут сохраняется.</p>
+  </section>
+  <section class="card" id="controls">
+    <h2>4. Проверка исправления</h2>
+    <p>Сохраните обезличенный пример ошибки и два результата. Скачанный файл можно дополнить независимыми случаями и проверить здесь повторно.</p>
+    <form id="fixture" class="results">
+      <div class="fields">
+        <label>Событие<input id="incident" required maxlength="250"></label>
+        <label>Номер примера<input id="caseId" required maxlength="160"></label>
+      </div>
+      <label>Условия и входные данные<textarea id="given" required maxlength="8000"></textarea></label>
+      <div class="fields">
+        <label>Ожидалось<textarea id="expected" required maxlength="8000"></textarea></label>
+        <label>До изменения<textarea id="prior" required maxlength="8000"></textarea></label>
+        <label>После изменения<textarea id="candidate" required maxlength="8000"></textarea></label>
+      </div>
+      <label><input id="confirmed" type="checkbox"> Я проверил связь ошибки с версией поставки</label>
+      <div class="row"><button>Скачать пример</button><button type="button" id="sampleCases">Образец набора</button></div>
+      <div role="status" id="fixtureStatus"></div>
+    </form>
+    <label>Набор проверок JSON до 2 МБ<input type="file" id="cases" accept=".json,application/json"></label>
+    <div class="results" role="status" id="caseResult"></div>
+  </section>
+  <section class="card">
+    <h2>5. Сравнение вариантов</h2>
+    <p>Выберите одно изменение на сопоставимых задачах. Для времени учитываются работа, очередь и передача в секундах. Для стоимости укажите полную сумму в одной валюте. Оба варианта должны соблюдать ограничения на размещение данных.</p>
+    <div class="row"><button id="sampleRoute">Образец смены размещения</button><button id="sampleOperation">Образец замены шага</button></div>
+    <label>Парные измерения JSON до 2 МБ<input type="file" id="samples" accept=".json,application/json"></label>
+    <div class="results" role="status" id="shadowResult"></div>
+    <p>Расчёты выполняются в браузере по вашим данным. Рекомендации не меняют разрешения, правила или маршрут.</p>
   </section>
 </main>
 </body>
