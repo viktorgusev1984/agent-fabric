@@ -110,6 +110,7 @@ pub(super) fn diagnostic(name: &str, error: &anyhow::Error) -> String {
         | "Пустой ответ руководителя по доработке"
         | "Ответ руководителя по доработке превысил 4096 байт"
         | "Модель должна вернуть объект JSON"
+        | "Клиент не подтвердил назначенный сеанс Nessy"
         | "Неполный поток клиента или вызов инструментов"
         | "Клиент завершился с ошибкой"
         | "Не удалось запустить клиент"
@@ -334,6 +335,7 @@ mod tests {
     fn only_the_task_timeline_retains_a_failed_read_path() -> Result<()> {
         let (_, mut op) = measure("tester", "model", || Ok(()));
         op.session = Some(activity::Session {
+            resumed: false,
             turns: 2,
             usage_by_turn: vec![],
             retries: 0,

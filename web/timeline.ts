@@ -11,7 +11,7 @@ export type Setup={skills:string[];tools:string[];max_turns:number;max_tools:num
 type Incident={time:string;turn:number}&(
   {kind:'retry';number:number;delay_ms?:number|null;reason?:string}|{kind:'tool_error';tool:string;file?:string;reason?:string}
 );
-type Session={setup:Setup;turns:number;tools:{name:string;ok:boolean|null;turn?:number}[];retries?:number;incidents?:Incident[];usage_by_turn?:TurnUsage[]};
+type Session={resumed?:boolean;setup:Setup;turns:number;tools:{name:string;ok:boolean|null;turn?:number}[];retries?:number;incidents?:Incident[];usage_by_turn?:TurnUsage[]};
 export type TurnUsage = {
   time:string; turns:number;
   input_tokens:number; cached_tokens:number|null; output_tokens:number; tokens:number;
@@ -263,7 +263,7 @@ export class TurnFeed {
 
 export function sessionCounts(s:Session){
   const turn=s.turns>s.setup.max_turns?'Лимит ходов '+s.setup.max_turns:'Ход '+s.turns+'/'+s.setup.max_turns;
-  return turn+' · вызовы '+s.tools.length+'/'+s.setup.max_tools;
+  return (s.resumed?'Продолжение · ':'')+turn+' · вызовы '+s.tools.length+'/'+s.setup.max_tools;
 }
 
 export function roleCounts(ops:Operation[],key:string,stage:number,signal?:Signal){
@@ -274,7 +274,8 @@ export function roleCounts(ops:Operation[],key:string,stage:number,signal?:Signa
   const turns=sessions.reduce((n,s)=>n+s.turns,0);
   const tools=sessions.reduce((n,s)=>n+s.tools.length,0);
   const prefix=calls.some(op=>!op.session)?'Учтено':'Всего';
-  const total=prefix+' · сеансов '+sessions.length+' · ходов '+turns+' · вызовов '+tools;
+  const conversations=sessions.filter((s,i)=>i===0||!s.resumed).length;
+  const total=prefix+' · сеансов '+conversations+' · ходов '+turns+' · вызовов '+tools;
   const now=signal?.session?'Сейчас · '+sessionCounts(signal.session):'';
   return {session:sessions.at(-1),counts:now&&sessions.length===1?now:[total,now].filter(Boolean).join(' · ')};
 }

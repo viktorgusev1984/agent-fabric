@@ -131,6 +131,8 @@ pub(super) struct Stream<'a> {
     offset: u64,
     partial: Vec<u8>,
     last: Option<Duration>,
+    conversation: Option<&'a developer::Conversation>,
+    previous: Option<developer::TurnUsage>,
     initialized: bool,
     started: bool,
     block: Option<(&'static str, u64)>,
@@ -158,6 +160,18 @@ impl<'a> Stream<'a> {
             native: Some(developer::Parser::new(setup, dir)),
             ..Self::new(model)
         }
+    }
+
+    pub(super) fn bind(mut self, conversation: &'a developer::Conversation) -> Self {
+        self.conversation = Some(conversation);
+        // A stopped process may never send its total. Never carry a stale
+        // baseline across that gap, even if a later invocation succeeds.
+        self.previous = conversation.aggregate.take();
+        if let Some(parser) = &mut self.native {
+            parser.session.resumed = conversation.resumed;
+            parser.previous_read = conversation.resumed && conversation.read;
+        }
+        self
     }
 
     pub fn new(model: &'a str) -> Self {
@@ -222,10 +236,28 @@ impl<'a> Stream<'a> {
                     && e.get("model").is_none_or(|m| m == self.model)
             });
         if let Some(result) = terminal {
-            report_usage(&result, 1);
+            self.report_terminal(&result);
         } else if let Some(parser) = &self.native {
             parser.report_complete_usage();
         }
+    }
+
+    fn report_terminal(&self, result: &V) {
+        if let (Some(c), Some(parser)) = (self.conversation, &self.native) {
+            let total = developer::TurnUsage::sample(0, &result["usage"]);
+            let delta = total.as_ref().zip(self.previous.as_ref())
+                .and_then(|(now, old)| now.delta(old, &parser.usage));
+            c.aggregate.set(total);
+            if c.resumed {
+                if let Some(delta) = delta {
+                    report_usage(&delta, 1);
+                } else {
+                    parser.report_complete_usage();
+                }
+                return;
+            }
+        }
+        report_usage(result, 1);
     }
 
     fn event(&mut self, e: V, now: Duration) -> Result<()> {
@@ -240,6 +272,9 @@ impl<'a> Stream<'a> {
                 e["type"] == "system" && e["subtype"] == "init" && e["model"] == self.model,
                 "{FAIL}"
             );
+            if let Some(c) = self.conversation {
+                ensure!(e["session_id"] == c.id.as_str(), "Клиент не подтвердил назначенный сеанс Nessy");
+            }
             self.initialized = true;
             if let Some(parser) = &self.native {
                 parser.init(&e)?;
@@ -259,7 +294,7 @@ impl<'a> Stream<'a> {
             // also emits zero placeholders on errors without provider usage.
             let accepted = parser.event(&e, self.model).inspect_err(|_| {
                 if measured_result(&e) {
-                    report_usage(&e, 1);
+                    self.report_terminal(&e);
                 }
             })?;
             if accepted {
@@ -372,15 +407,15 @@ impl<'a> Stream<'a> {
     }
 
     pub fn finish(self) -> Result<String> {
-        let result = self.result.context(FAIL)?;
+        let result = self.result.as_ref().context(FAIL)?;
         let answer = result["result"]
             .as_str()
             .filter(|s| !s.trim().is_empty() && s.len() <= 128 * 1024)
             .context(FAIL)?;
-        if let Some(parser) = self.native.as_ref().filter(|_| !measured_result(&result)) {
+        if let Some(parser) = self.native.as_ref().filter(|_| !measured_result(result)) {
             parser.report_complete_usage();
         } else {
-            report_usage(&result, 1);
+            self.report_terminal(result);
         }
         Ok(answer.to_owned())
     }
@@ -584,6 +619,39 @@ mod tests {
 #[cfg(test)]
 mod session_tests {
     use super::*;
+    #[test]
+    fn resumed_session_checks_identity_and_only_charges_new_usage() -> Result<()> {
+        let setup = developer::Setup::standard("developer");
+        let mut c = developer::Conversation::new()?;
+        let now = Duration::ZERO;
+        let init = json!({"type":"system","subtype":"init","model":"m","tools":setup.tools,"session_id":c.id});
+        let mut other = init.clone();
+        other["session_id"] = json!("foreign");
+        let mut rejected = Stream::developer("m", &setup, Path::new("/work")).bind(&c);
+        assert!(rejected.event(other, now).is_err());
+        c.read = true;
+        c.resumed = true;
+        c.aggregate.set(developer::TurnUsage::sample(0, &json!({
+            "input_tokens":100, "cache_read_input_tokens":50,"output_tokens":10
+        })));
+        for (total, expected) in [(160,60), (200,40)] {
+            let mut s = Stream::developer("m", &setup, Path::new("/work")).bind(&c);
+            s.event(init.clone(),now)?;
+            s.event(json!({"type":"assistant","message":{"model":"m",
+                "content":[{"type":"text","text":"done"}],
+                "usage":{"input_tokens":40,"output_tokens":3,"cache_read_input_tokens":10}}}),now)?;
+            s.event(json!({"type":"result","subtype":"success","num_turns":1,"is_error":false,
+                "permission_denials":[],"result":"done","usage":{"input_tokens":total,
+                "cache_read_input_tokens":if total==160 {70} else {80},
+                "output_tokens":if total==160 {16} else {19}}}),now)?;
+            s.finish()?;
+            let u = overview::take_breakdown();
+            assert_eq!(u.input_tokens,Some(expected));
+            assert_eq!(u.cached_tokens,Some(if total==160 {20} else {10}));
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_limits_allow_the_final_answer_and_never_override_denials() -> Result<()> {
         use developer::SessionLimit;

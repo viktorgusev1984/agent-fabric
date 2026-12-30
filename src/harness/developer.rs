@@ -10,16 +10,51 @@ pub(crate) fn enabled(config: &V) -> bool {
     )
 }
 
-pub(crate) fn run(config: &V, dir: &Path, prompt: &V, setup: &Setup) -> Result<String> {
+// Scoped to one worker assignment. Neither the model nor another parallel
+// worker can supply an ID. Nessy looks up history under the project path.
+pub(crate) struct Conversation {
+    root: tempfile::TempDir,
+    pub(super) id: String,
+    pub(super) aggregate: std::cell::Cell<Option<TurnUsage>>,
+    pub(crate) resumed: bool,
+    pub(crate) read: bool,
+}
+
+impl Conversation {
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self {
+            root: tempfile::tempdir()?,
+            aggregate: Default::default(),
+            id: uuid::Uuid::new_v4().to_string(),
+            resumed: false,
+            read: false,
+        })
+    }
+
+    pub(crate) fn workspace(&self) -> Result<PathBuf> {
+        // Preserve the path, never the unchecked files from the last process.
+        let work = self.root.path().join("work");
+        if work.try_exists()? {
+            fs::remove_dir_all(&work)?;
+        }
+        fs::create_dir(&work)?;
+        Ok(work)
+    }
+}
+
+pub(crate) fn run(config: &V, dir: &Path, prompt: &V, setup: &Setup, conversation: &Conversation) -> Result<String> {
     ensure!(enabled(config), "Профиль не разрешён для сеансов Nessy");
     outbound::check(prompt)?;
     let mut input = tempfile::tempfile()?;
     writeln!(input, "{}", prompt.to_string().replace('@', r"\u0040"))?;
     outbound::final_input(&mut input)?;
     let (mut cmd, c) = command(config, dir)?;
+    cmd.arg(if conversation.resumed { "--resume" } else { "--session-id" })
+        .arg(&conversation.id);
     if let Some(auth) = &c.auth_type {
         cmd.args(["--auth-type", auth]);
     } else {
+        cmd.env("HOME", conversation.root.path());
         cmd.args(["--auth-type", "openai", "--openai-base-url", BASE]);
     }
     let logs = tempfile::tempdir()?;
@@ -111,7 +146,7 @@ pub(crate) fn run(config: &V, dir: &Path, prompt: &V, setup: &Setup) -> Result<S
         input,
         std::time::Instant::now(),
         DEVELOPMENT_IDLE,
-        Output::Stream(progress::Stream::developer(&c.model, setup, dir)),
+        Output::Stream(progress::Stream::developer(&c.model, setup, dir).bind(conversation)),
     )
 }
 
@@ -299,8 +334,9 @@ pub(super) fn failure_reason(data: &V) -> Option<&'static str> {
 }
 
 pub(super) struct Parser {
-    session: Session,
-    usage: TurnUsage,
+    pub(super) previous_read: bool,
+    pub(super) session: Session,
+    pub(super) usage: TurnUsage,
     ids: HashMap<String, (usize, Option<String>)>,
     root: PathBuf,
     next_turn: bool,
@@ -335,7 +371,7 @@ impl TurnUsage {
         }, self.total)
     }
 
-    fn sample(turn: u64, usage: &V) -> Option<Self> {
+    pub(super) fn sample(turn: u64, usage: &V) -> Option<Self> {
         let input = usage["prompt_tokens"]
             .as_u64()
             .or_else(|| usage["input_tokens"].as_u64())?;
@@ -348,6 +384,27 @@ impl TurnUsage {
         let cached = overview::cache_hits(usage, true).filter(|&n| n <= input);
         let total = usage["total_tokens"].as_u64().filter(|n| *n > 0).unwrap_or(input.checked_add(output)?);
         Some(Self { turns: turn, input, output, cached, total, time: crate::now() })
+    }
+
+    // Nessy includes earlier invocations in the result of --resume. A zero
+    // or inconsistent delta must not replace the per-turn measurements.
+    pub(super) fn delta(&self, old: &Self, observed: &Self) -> Option<V> {
+        let input = self.input.checked_sub(old.input)?;
+        let output = self.output.checked_sub(old.output)?;
+        let cached = match (self.cached, old.cached) {
+            (Some(now), Some(before)) => Some(now.checked_sub(before)?),
+            _ => None,
+        };
+        if input == 0 || input < observed.input || output < observed.output
+            || cached.is_some_and(|n| n > input || n < observed.cached.unwrap_or(0))
+            || (cached.is_none() && observed.cached.is_some())
+        {
+            return None;
+        }
+        Some(json!({"type":"result","usage":{
+            "input_tokens":input, "output_tokens":output, "cache_read_input_tokens":cached,
+            "total_tokens":self.total.checked_sub(old.total)?
+        }}))
     }
 
     fn add(&self, sample: &Self) -> Option<Self> {
@@ -410,7 +467,9 @@ impl Parser {
         Self {
             root: dir.canonicalize().unwrap_or_else(|_| dir.to_owned()),
             usage: TurnUsage::default(),
+            previous_read: false,
             session: Session {
+                resumed: false,
                 turns: 1,
                 usage_by_turn: vec![],
                 tools: vec![],
@@ -634,7 +693,7 @@ impl Parser {
                 // A failed first read is itself a reason to ask. No other
                 // result can bypass the read requirement. The coordinator
                 // also rejects a question accompanied by filesystem edits.
-                if self.session.setup.writes() {
+                if self.session.setup.writes() && !self.previous_read {
                     ensure!(
                         self.session
                             .tools
