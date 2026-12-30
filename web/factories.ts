@@ -10,7 +10,7 @@ type Index={target:{repository:string;base:string;paths:string[];merge:MergePoli
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
-const names:Record<string,string>={lead:'Руководитель',tester:'Тестировщик',[baselineKey]:'Входная проверка',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
+const names:Record<string,string>={'advisor#recovery':'Приглашённый специалист',lead:'Руководитель',tester:'Тестировщик',[baselineKey]:'Входная проверка',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
 let job:Job|undefined,team:Team|undefined,creating=false,busy=false,epoch=0;
 function node(tag:string,text:string,cls=''){
   const n=document.createElement(tag); n.textContent=text; n.className=cls; return n;
@@ -146,6 +146,7 @@ function connect(frame?:Frame){
     const x=(rect.left-bounds.left)*scale,y=(rect.top-bounds.top)*scale;
     const w=rect.width*scale,h=rect.height*scale;
     return {
+      key:b.getAttribute('data-id')?.slice(2),
       start:vertical?y:x,end:vertical?y+h:x+w,
       left:x,right:x+w,centerY:y+h/2,
       mid:vertical?x+w/2:y+h/2,outer:vertical?x+w:y+h,
@@ -201,7 +202,7 @@ function connect(frame?:Frame){
     const x=to.centerX,tip=to.top-4;
     const d='M'+from.centerX+' '+from.bottom+' V'+(from.bottom+tip)/2+' H'+x+' V'+tip;
     const state=progress(to);
-    connection(d,'lead',baselineKey,state);
+    connection(d,from.key??'lead',to.key??baselineKey,state);
     line('M'+(x-4)+' '+(tip-6)+' L'+x+' '+tip+' L'+(x+4)+' '+(tip-6),colors[state],2);
   }
   const acceptance=rows.length-2;
@@ -439,7 +440,7 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   signal.setAttribute('aria-hidden','true');
   if(phase(i)===2){
     const text=node('span',c.title);
-    if(c.waitReason)text.append(node('span',c.waitReason,'waitReason'));
+    if(c.waitReason)text.append(node('span',c.waitReason,j?.workers?.advisory&&i===column(j.stage)?'liveAction':'waitReason'));
     if((c.state==='active'&&c.status!=='В работе')||c.status==='Ждёт руководителя')text.append(node('span',c.status,'liveAction'));
     if(counts)text.append(node('span',counts,'sessionCounts'));
     if(detail)text.append(node('span',detail,'liveDetail'));
@@ -453,12 +454,13 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
   const title=i===5&&!local?'GitHub':c.title;
   const sub=counts?counts:
     c.signal?'Без инструментов':c.key===baselineKey?'До разработки':
+    c.key==='advisor#recovery'?'Приглашён':
     i===0?(j?.stage==='assess'?'Оценка улучшения':'План и критерии'):
     i===5?(local?'Ветка improvement':j?.pr?'PR #'+j.pr:'Pull request'):
     c.files.length?c.files[0].split('/').at(-1)!+(c.files.length>1?' +'+(c.files.length-1):''):
     i===1&&!c.key.startsWith('developer')?'По файлам':
     c.invited?'Приглашён':'В команде';
-  const status=c.state==='passed'?(c.key==='lead'?'План готов':c.key===baselineKey?'Готово':i===5&&j?label(j):'Готово'):(c.waitReason??c.status).replace(/^[↶!] /,'');
+  const status=c.state==='passed'?(c.key==='lead'?'План готов':c.key==='advisor#recovery'?c.status:c.key===baselineKey?'Готово':i===5&&j?label(j):'Готово'):(c.waitReason??c.status).replace(/^[↶!] /,'');
   const state=node('small','');
   state.append(node('span',status,'reason'));
   button.replaceChildren(node('strong',title),node('span',sub,counts?'sub sessionCounts':'sub'),state);
@@ -1122,12 +1124,19 @@ function conversation(t:Team,j?:Job,historical=false){
     const advice=!start&&!locked&&!j?.improvement&&j?.state==='paused';
     el('resumeAdvice').hidden=!advice;
     el('clarification').hidden=!advice||!j?.needs_clarification;
+    const last=j?.history.at(-1);
+    el('clarification').textContent=last?.kind==='advisory_question'?last.text:
+      'Бюджет возвратов исчерпан. Какой результат считать правильным? Опишите ожидаемое поведение или приведите пример для проверки.';
+    const adaptive=el('adaptiveRecovery') as HTMLInputElement;
     const limit=el('returnLimit') as HTMLInputElement;
-    const limitScope=JSON.stringify([scope,start,start?null:j?.return_limit]);
+    const limitScope=JSON.stringify([scope,start,start?null:j?.return_limit,start?null:j?.adaptive_recovery]);
     if(limit.dataset.scope!==limitScope){
+      adaptive.checked=start||!!j?.adaptive_recovery;
       limit.value=String(start?3:(j?.return_limit??3));
       limit.dataset.scope=limitScope;
     }
+    adaptive.disabled=locked;
+    el('recoveryField').hidden=locked;
     limit.disabled=locked;
     el('returnField').hidden=locked;
     input('message').placeholder=start?'Опишите требования для новой задачи…':advice?
@@ -1366,16 +1375,17 @@ el('send').onsubmit=e=>{
   e.preventDefault();
   if(mode==='replay')return;
   const message=input('message').value;
+  const adaptive_recovery=(el('adaptiveRecovery') as HTMLInputElement).checked;
   const return_limit=(el('returnLimit') as HTMLInputElement).valueAsNumber;
   const project=select('destination').value||undefined;
   if(select('intent').value==='start'){
     const part=preparation.selected(team!.id,project);
     if(!part){el('error').textContent='Назначение изменилось. Выберите часть заново.';return}
-    void send('start',{team:team!.id,message,return_limit,project,...part,category:select("category").value,fix_check:select('fixCheck').disabled?undefined:select('fixCheck').value});
+    void send('start',{team:team!.id,message,adaptive_recovery,return_limit,project,...part,category:select("category").value,fix_check:select('fixCheck').disabled?undefined:select('fixCheck').value});
   }
   else if(job){
     const advice=!el('resumeAdvice').hidden&&(e as SubmitEvent).submitter!==btn('submit');
-    void send(advice?'resume':'message',{job:job.id,rev:job.rev,message,return_limit});
+    void send(advice?'resume':'message',{job:job.id,rev:job.rev,message,adaptive_recovery,return_limit});
   }
 };
 el('stop').onclick=()=>{if(mode!=='replay'&&job)void send('stop',{job:job.id,rev:job.rev})};

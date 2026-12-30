@@ -639,6 +639,26 @@ test('protected optional context keeps the assignment and empty work returns to 
   assert.equal(git('show',done.merged+':extra.ts'),'untouched');
 });
 
+test('repeated empty work gets a specialist recommendation and still requires acceptance',async t=>{
+  const {answers,request,until,git}=await developmentFixture(t);
+  const plan={criteria:['fixed'],files:['index.ts']};
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    plan,{ready:true},plan,{ready:true},
+    {strategy:'diagnose',approach:'trace entry point',question:'what was missed?'},
+    {finding:'unchanged value',recommendation:'edit index',verification:'assert fixed'},
+    {summary:'edit',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const done=await until(job.id,j=>j.state==='merged');
+  assert.equal(done.iteration,3);
+  assert.equal(done.history.filter((e:any)=>e.kind==='specialist_advice').length,1);
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
+  assert.equal(answers.length,0);
+});
+
 test('repeated empty work pauses before publication and a clarification refreshes an untouched base',async t=>{
   const {answers,request,until,git}=await developmentFixture(t);
   const plan={criteria:['fixed'],files:['index.ts']};
@@ -647,7 +667,7 @@ test('repeated empty work pauses before publication and a clarification refreshe
     plan,{ready:true},plan,{ready:true},{question:'Hold'}
   ].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
-  const job=await request('api/factories/start',{team:team.id,message:'fix index'});
+  const job=await request('api/factories/start',{team:team.id,message:'fix index',adaptive_recovery:false});
   const paused=await until(job.id,j=>j.state==='paused');
   assert.equal(paused.iteration,2);
   assert.ok(!paused.pr);
@@ -885,12 +905,14 @@ test('factory keeps a connected assignment together across switches and setbacks
 });
 
 test('factory rejects reordered and partial file requests without counting context switches',async t=>{
-  const {answers,request,until,git}=await developmentFixture(t);
+  const {answers,calls,request,until,git}=await developmentFixture(t);
   const pass={verdicts:[true],reason:'ok'};
   answers.push(...[
     {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
     {criteria:['update index'],files:['index.ts','extra.ts']},
     {files:['extra.ts','index.ts']},{files:['index.ts']},
+    {strategy:'compare',approach:'reuse the existing files',question:'which file needs changes?'},
+    {finding:'extra.ts is optional',recommendation:'edit index directly',verification:'check the new value'},
     {summary:'fixed',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},pass,pass,
   ].map(x=>JSON.stringify(x)));
   const team=await request('api/factories/create',{message:'build a software team'});
@@ -898,9 +920,36 @@ test('factory rejects reordered and partial file requests without counting conte
   const done=await until(job.id,j=>j.state==='merged');
   const repeats=done.history.filter((e:any)=>e.kind==='retry'&&e.text.includes('Повторный запрос тех же файлов'));
   assert.equal(repeats.length,2);
+  assert.ok(repeats.every((e:any)=>e.repeated_files));
+  assert.equal(done.adaptive_recovery,true);
+  const data=calls.map(c=>JSON.parse(c.messages[1].content));
+  assert.deepEqual(data.slice(4,7).map(d=>d.specialist),['lead','advisor#recovery','developer']);
+  assert.equal(data[5].context.strategy,'compare');
+  assert.equal(data[5].context.question,'which file needs changes?');
+  assert.match(JSON.stringify(data[6]),/reuse the existing files.*edit index directly.*check the new value/);
+  assert.equal(done.history.filter((e:any)=>e.kind==='specialist_advice').length,1);
   assert.ok(!done.history.some((e:any)=>e.text==='Уточнил набор файлов.'));
   assert.equal(git('show',done.merged+':index.ts'),'fixed');
   assert.equal(answers.length,0);
+});
+
+test('factory asks a focused owner question instead of buying another attempt',async t=>{
+  const {answers,calls,request,mcp,until}=await developmentFixture(t);
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['update index'],files:['index.ts']},
+    {files:['index.ts']},{files:['index.ts']},
+    {strategy:'owner',question:'Which value is authoritative?'},
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'update index'});
+  const paused=await until(job.id,j=>j.state==='paused');
+  assert.equal(paused.history.at(-1).kind,'advisory_question');
+  assert.equal(paused.history.at(-1).text,'Which value is authoritative?');
+  assert.equal(paused.needs_clarification,true);
+  assert.equal(paused.returns_used,0);
+  assert.ok(mcp('factory_resume',{job:job.id,rev:paused.rev}).isError);
+  assert.equal(calls.length,5);
 });
 
 test('one developer retains the whole patch across review and recovery',async t=>{
@@ -2724,6 +2773,16 @@ function finish(answer){
   process.exit(0);
 }
 if(role==='lead'){
+  if(a.context?.recent_attempts){
+    const attempts=a.context.recent_attempts.join(' ');
+    if(mode==='permanent failure'){
+      assert.match(attempts,/после двух консультаций/);
+      finish({strategy:'owner',question:'Соединение недоступно после двух консультаций. Когда можно повторить запрос?'});
+    }
+    if(mode==='no edits')assert.match(a.context.feedback,/missed prerequisite/);
+    else for(const text of ['rejected first','Add a boundary check','rejected second'])assert.ok(attempts.includes(text));
+    finish({strategy:'counterexample',approach:'use a boundary case',question:'which input distinguishes the paths?'});
+  }
   if(a.context?.requester){
     assert.equal(a.context.retry.retries,3);
     finish({action:'advise',message:'Focus on the failed example'});
@@ -2747,6 +2806,12 @@ if(role==='lead'){
 }
 call('read_file');
 const current=fs.readFileSync('index.ts','utf8');
+if(role==='advisor#recovery'){
+  assert.equal(current,mode==='no edits'?'rejected':'second');
+  assert.ok(!tools.includes('edit')&&!tools.includes('write_file'));
+  assert.equal(a.context.strategy,'counterexample');
+  finish({finding:'missed edge',recommendation:'handle the upper bound',verification:'repeat the edge case'});
+}
 if(a.context?.boundary_review){
   assert.equal(role,'tester');
   assert.ok(!tools.includes('edit'));
@@ -2758,6 +2823,7 @@ if(a.context?.boundary_review){
 }
 if(repair)assert.deepEqual(repair.cases,invalid?[]:[vector]);
 if(role==='developer'){
+  if(current==='second'&&!invalid)assert.match(a.context.feedback,/handle the upper bound/);
   if(mode==='no edits'&&current==='initial'){
     assert.equal(Number(args[args.indexOf('--max-session-turns')+1]),42);
     call('edit');
@@ -2767,6 +2833,7 @@ if(role==='developer'){
   if(mode==='no edits'&&a.assignment){
     assert.equal(current,'rejected');
     assert.match(a.feedback,/missed prerequisite/);
+    assert.match(a.feedback,/handle the upper bound/);
   }
   const interrupted=recoveryRetries&&(resumed||(a.assignment&&!a.feedback.includes('Пересмотри назначение')));
   if(interrupted||(!recurring&&(!a.assignment||mode==='permanent failure'))){
@@ -2791,7 +2858,7 @@ finish({verdicts:[true],reason:'checked '+current});
     const created=await request('api/factories/create',{message:'build a software team',client:'work'});
     const recurring=scenario==='recurring criteria'||scenario==='invalid examples'||scenario==='recovery retries';
     // These cases intentionally cross three review returns to exercise specialist recovery.
-    const job=await request('api/factories/start',{team:created.id,message:'fix index.ts',return_limit:recurring?5:3});
+    const job=await request('api/factories/start',{team:created.id,message:'fix index.ts',return_limit:recurring?5:3,adaptive_recovery:scenario!=='invalid examples'});
     const stopped=scenario==='permanent failure';
     const done=await until(job.id,j=>j.state===(stopped?'paused':'merged'));
     const events=(kind:string)=>done.history.filter((e:any)=>e.kind===kind);
@@ -2802,9 +2869,15 @@ finish({verdicts:[true],reason:'checked '+current});
       assert.equal(ops.filter((o:any)=>o.role==='developer'&&o.session?.retries===3&&!o.ok).length,3);
       assert.ok(done.history.some((e:any)=>e.text.includes('попытка 2 из 3')));
     }
+    const invited=Number(scenario==='no edits'||recurring&&scenario!=='invalid examples');
+    assert.equal(events('specialist_advice').length,invited);
+    assert.equal(ops.filter((o:any)=>o.role==='advisor#recovery'&&o.ok).length,invited);
     assert.equal(events('boundary_review').length,Number(recurring));
     if(stopped){
-      assert.match(done.history.at(-1).text,/после двух консультаций/);
+      assert.equal(done.needs_clarification,true);
+      assert.equal(events('strategy_started').length,1);
+      assert.equal(done.history.at(-1).kind,'advisory_question');
+      assert.match(done.history.at(-1).text,/Соединение недоступно после двух консультаций/);
       assert.equal(git('show','main:index.ts'),'initial');
       return;
     }
@@ -2821,8 +2894,9 @@ finish({verdicts:[true],reason:'checked '+current});
   });
 }
 
-for(const scenario of ['turns','missing result','retries','pause','blocked tool'])test('native factory session limits '+scenario,async t=>{
-  const pause=scenario==='pause',retry=scenario==='retries',missing=scenario==='missing result';
+for(const scenario of ['turns','missing result','retries','pause','specialist','blocked tool'])test('native factory session limits '+scenario,async t=>{
+  const specialist=scenario==='specialist';
+  const pause=scenario==='pause'||specialist,retry=scenario==='retries',missing=scenario==='missing result';
   const blocked=scenario==='blocked tool';
   const {profiles,settings}=native(t);
   const gate=profiles.clients.work.bin+'.turn';
@@ -2881,7 +2955,10 @@ let result=JSON.stringify({verdicts:[true],reason:'checked'});
 const file=fs.readFileSync('index.ts','utf8');
 if(role==='lead'){
   const {requester,limit,previous}=assignment.context;
-  if(!requester)result=JSON.stringify({criteria:['fixed'],files:['index.ts']});
+  if(assignment.context.recent_attempts){
+    assert.equal(assignment.context.recipient,'tester');
+    result=JSON.stringify({strategy:'diagnose',approach:'inspect the diff',question:'what evidence is enough?'});
+  }else if(!requester)result=JSON.stringify({criteria:['fixed'],files:['index.ts']});
   else if(requester==='developer'){
     assert.equal(file,'initial');
     assert.deepEqual(assignment.context.tools,['read_file','edit']);
@@ -2932,6 +3009,13 @@ if(role==='lead'){
   assert.deepEqual(assignment.draft_files,['index.ts']);
   assert.deepEqual(assignment.draft_ranges,[{path:'index.ts',first_line:1,last_line:1}]);
   result=JSON.stringify({ready:true});
+}else if(role==='advisor#recovery'){
+  assert.equal(file,'fixed');
+  assert.deepEqual(tools,['read_file']);
+  result=JSON.stringify({finding:'patch supplied',recommendation:'use the patch',verification:'compare the changed line'});
+}else if(role==='tester'&&assignment.context.specialist_advice){
+  assert.match(assignment.context.specialist_advice.recommendation,/use the patch/);
+  assert.equal(limits.max_tools,1);
 }else if(role==='tester'){
   assert.equal(file,'fixed');
   assert.equal(assignment.workspace.root_manifests['package.json'],false);
@@ -2961,7 +3045,7 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
     cursor=data.match(/^id: *(.*)$/m)![1];
     await stream.cancel();
   }
-  const job=await request('api/factories/start',{team:created.id,message:'fix index.ts'});
+  const job=await request('api/factories/start',{team:created.id,message:'fix index.ts',adaptive_recovery:scenario!=='pause'});
   let liveId:string|undefined;
   if(!pause)for(const turn of [1,2]){
     let usage;
@@ -2981,7 +3065,7 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
     assert.ok(!report.ops.some((o:any)=>o.role==='developer'));
     writeFileSync(gate+turn,'ok');
   }
-  const done=await until(job.id,j=>j.state===(pause?'paused':'merged'));
+  const done=await until(job.id,j=>j.state===(pause&&!specialist?'paused':'merged'));
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
   const dev=ops.filter((o:any)=>o.role==='developer');
   assert.equal(!!dev[1].session.resumed,!retry);
@@ -3019,14 +3103,20 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
     assert.deepEqual(dev[0].session.tools.map(x=>x.turn),[1,2]);
   }
   const reviews=ops.filter((o:any)=>o.role==='tester');
-  assert.deepEqual(reviews.map(o=>!!o.session.resumed),[false,true,true]);
-  assert.deepEqual(reviews.map(o=>o.session.setup.max_tools),[1,1,pause?1:3]);
+  assert.deepEqual(reviews.map(o=>!!o.session.resumed),specialist?[false,true,true,false]:[false,true,true]);
+  assert.deepEqual(reviews.map(o=>o.session.setup.max_tools),specialist?[1,1,1,1]:[1,1,pause?1:3]);
   assert.equal(reviews[0].error,'Исчерпан лимит вызовов инструментов');
   assert.deepEqual([reviews[0].input_tokens,reviews[0].cached_tokens,reviews[0].output_tokens,reviews[0].tokens],[80,30,6,86]);
   assert.equal(done.history.filter(e=>e.kind==='consultation'&&e.recipient==='tester').length,2);
   assert.ok(!done.history.some(e=>e.kind==='retry'));
   assert.equal(done.iteration,1);
-  if(pause)assert.match(JSON.stringify(done.history.at(-1)),/после двух консультаций/);
+  if(specialist){
+    const consultations=ops.filter((o:any)=>o.role==='advisor#recovery');
+    assert.equal(consultations.length,1);
+    assert.equal(consultations[0].cached_tokens,50);
+    assert.equal(done.history.find(e=>e.kind==='specialist_advice').recipient,'tester');
+  }
+  if(pause&&!specialist)assert.match(JSON.stringify(done.history.at(-1)),/после двух консультаций/);
   else assert.equal(git('show',done.merged+':index.ts'),'fixed');
 });
 
@@ -3556,6 +3646,8 @@ test('lead consultation returns to testing then replans from the saved patch wit
     {summary:'draft',edits:[{path:'index.ts',old:'initial',new:'draft'}]},
     pass,question,back,question,replan,
     {criteria:['final value'],files:['index.ts']},
+    {strategy:'compare',approach:'Compare the draft to the final criterion',question:'Which value satisfies the new plan?'},
+    {finding:'The draft is provisional',recommendation:'Use the final value',verification:'Check the resulting text'},
     {summary:'complete',edits:[{path:'index.ts',old:'draft',new:'fixed'}]},
     pass,pass
   ].map(x=>JSON.stringify(x)));
@@ -3563,13 +3655,16 @@ test('lead consultation returns to testing then replans from the saved patch wit
   const job=await request('api/factories/start',{team:team.id,message:'fix index'});
   const done=await until(job.id,j=>j.state==='merged');
   const steps=calls.slice(1).map(call=>JSON.parse(call.messages[1].content));
-  assert.deepEqual(steps.map(d=>d.specialist),['lead','developer','tester','critic','lead','tester','lead','lead','developer','tester','critic']);
+  assert.deepEqual(steps.map(d=>d.specialist),['lead','developer','tester','critic','lead','tester','lead','lead','lead','advisor#recovery','developer','tester','critic']);
   assert.deepEqual(steps[4].task.allowed_returns,['develop','check','test']);
   assert.equal(steps[5].task.lead_guidance,back.message);
   assert.deepEqual(steps[5].context,steps[2].context);
   assert.equal(steps[7].task.lead_guidance,replan.message);
-  assert.equal(steps[8].context.files['index.ts'],'draft');
-  assert.deepEqual(steps[10].task.criteria,['final value']);
+  assert.equal(steps[9].context.strategy,'compare');
+  assert.deepEqual(steps[9].task.criteria,['final value']);
+  assert.equal(steps[10].context.files['index.ts'],'draft');
+  assert.match(JSON.stringify(steps[10]),/Use the final value/);
+  assert.deepEqual(steps[12].task.criteria,['final value']);
   assert.deepEqual(done.history.filter(e=>e.kind==='redirect').map(e=>e.target),['test','plan']);
   for(const frame of done.timeline){
     for(const stage of ['test','critic']){

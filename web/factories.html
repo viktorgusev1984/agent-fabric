@@ -26,7 +26,8 @@
     .items .title {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
     [aria-current=true] {border-color:var(--blue);background:#eff3ff}
     label {display:grid;gap:6px;min-width:0}
-    #returnField {display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14px}
+    #adaptiveRecovery {width:auto;accent-color:#1860bc}
+    #returnField, #recoveryField {display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14px}
     #returnLimit {width:5.5em}
     #clarification {padding:10px 14px;border-left:3px solid #b6530c;background:#fff5e8;color:#703700}
     textarea {border:1px solid #cfd7e5;border-radius:10px;padding:13px;font:inherit;width:100%;resize:vertical;color:inherit}
@@ -151,8 +152,8 @@
     .snapshot {padding:12px 6px;border:1px solid #aebfe0;border-radius:10px;text-align:center;background:#eaf0fc;color:#395178;font-weight:600;align-self:center}
     #checksTotal {font-size:.84em;white-space:nowrap;margin-left:auto}
     .check-panel > strong {display:flex;flex-wrap:wrap;gap:4px;justify-content:space-between;align-items:center;font-size:1.26em;letter-spacing:-.03em}
-    .check-panel button > span:nth-child(2) {flex:1;min-width:0}
-    .check-panel .nodeUsage {font-size:.95em}
+    .check-panel button > span:nth-child(2) {flex:1 1 10em;min-width:0}
+    #workspace .check-panel .nodeUsage {font-size:.95em;white-space:normal;text-align:right}
     .check-panel .planned {color:var(--muted)}
     .task-map:has(.work + .work) .work .tier small {gap:4px}
     @media(min-width:761px){
@@ -519,8 +520,9 @@
             </details>
             <div id="specPicked" hidden><span></span> <button type="button" id="specDetach">Отвязать часть</button></div>
           </div>
-          <div id="clarification" role="status" hidden>Бюджет возвратов исчерпан. Какой результат считать правильным? Опишите ожидаемое поведение или приведите пример для проверки.</div>
+          <div id="clarification" role="status" hidden></div>
           <label id="returnField">Возвратов до паузы<input id="returnLimit" type="number" min="1" max="100" step="1" required value="3" aria-describedby="returnHint"><small id="returnHint">После этого числа доработок и смен этапа команда запросит уточнение.</small></label>
+          <label id="recoveryField"><input id="adaptiveRecovery" type="checkbox" checked aria-describedby="recoveryHint">Менять подход и приглашать специалиста<small id="recoveryHint">Если повторяются возвраты, запросы файлов, пустые правки или не помогли две консультации. Один раз до вашего ответа, в пределах лимитов.</small></label>
           <textarea id="message" rows="3" placeholder="Напишите требования или уточните задачу…" aria-label="Сообщение" required></textarea>
           <div class="row"><p id="consent" class="fill"></p><button type="submit" class="primary" id="resumeAdvice" hidden>Продолжить с рекомендацией</button><button type="submit" class="primary" id="submit"></button></div>
         </form>

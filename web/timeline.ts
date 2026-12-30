@@ -4,7 +4,7 @@ type Finding = {
   stage:string;base:string;tree:string;evaluator?:string|null;files:string[];
   criteria:{number:number;text:string}[];
 };
-export type Log = {finding?:Finding;recipient?:string;parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string;round?:number};
+export type Log = {title?:string;finding?:Finding;recipient?:string;parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string;round?:number};
 type Workers = Record<string,Worker[]>;
 type Batch = {completed?:number[];running?:number[];failed?:number[];depends_on?:number[][]};
 export type Setup={skills:string[];tools:string[];max_turns:number;max_tools:number};
@@ -53,7 +53,7 @@ export function budgetTerms(budget?:Budget|null){
   const model=budget?.model;
   return time+(model?' Бюджет модели · '+providerUnits(model.total_micros)+' Резерв на вызов · '+providerUnits(model.reserve_micros):'');
 }
-type Balance={return_limit?:number;returns_used?:number;needs_clarification?:boolean;deadline_ms?:number;remaining_iterations?:number;remaining_seconds?:number;remaining_micros?:number|null;reserved_micros?:number};
+type Balance={adaptive_recovery?:boolean;return_limit?:number;returns_used?:number;needs_clarification?:boolean;deadline_ms?:number;remaining_iterations?:number;remaining_seconds?:number;remaining_micros?:number|null;reserved_micros?:number};
 export function budgetBadges(b:Balance,now=Date.now()){
   const seconds=b.deadline_ms===undefined?b.remaining_seconds:Math.max(0,Math.ceil((b.deadline_ms-now)/1000));
   return [
@@ -388,7 +388,7 @@ export function liveAction(c:Card,j:Job,signal?:Signal){
   if(c.key==='check#diff')return 'Сверяет изменения';
   if(c.key==='check#project')return 'Проверяет проект';
   switch(c.key.split('#')[0]){
-    case 'lead':return j.workers?.consultation?.length?'Отвечает на вопрос':j.stage==='assess'?'Оценивает задачу':'Составляет план';
+    case 'lead':return j.workers?.advisory?.[0]?.key==='lead'?'Меняет подход':j.workers?.consultation?.length?'Отвечает на вопрос':j.stage==='assess'?'Оценивает задачу':'Составляет план';
     case 'developer':return j.timeline?.some(f=>movement(f)==='rework')?'Дорабатывает код':'Готовит правки';
     case 'tester':return 'Сверяет критерии';
     case 'critic':return 'Проверяет решение';
@@ -673,6 +673,20 @@ export function graph(roles:string[],j?:Job):Card[][] {
     workers('check',[card(2,'system','Общие проверки')]),
     workers('test',[card(3,'tester','Тестировщик')]),
     workers('critic',reviewers),[card(5,'github',result)]];
+  const advisory=j?.state==='running'?j.workers?.advisory?.[0]:undefined;
+  if(advisory){
+    const choosing=advisory.key==='lead';
+    Object.assign(plan[0],{state:choosing?'active':'hold',status:choosing?'Меняет подход':'Ждёт рекомендацию'});
+    for(const c of rows[active]??[])if(c.state!=='passed')Object.assign(c,{state:'',status:'Ожидает',waitReason:'Ждёт разбора'});
+  }
+  const invitation=j?.history.map(e=>e.kind).lastIndexOf('strategy_selected')??-1;
+  if(j&&invitation>=0){
+    const answered=j.history.slice(invitation+1).some(e=>e.kind==='specialist_advice');
+    const running=advisory?.key==='advisor#recovery';
+    plan.push({...card(1,'advisor#recovery',j.history[invitation].title??'Специалист'),invited:true,
+      state:running?'active':answered?'passed':'hold',
+      status:running?'Разбирает проблему':answered?'Совет передан':'Разбор прерван'});
+  }
   if(boundary){
     const tester=card(1,'tester','Тестировщик',[],boundary.status);
     if(tester.state==='active')tester.status='Проверяет границы';
@@ -690,7 +704,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
     if(j)c.consultation=consultationLabel(j,c.key,i);
     if(c.state||!j)return;
     if(j.state!=='running')c.waitReason=label(j);
-    else if(i>=2)c.waitReason=i===active?'В очереди на запуск':gate[i];
+    else if(i>=2&&!c.waitReason)c.waitReason=i===active?'В очереди на запуск':gate[i];
   }));
   // Пауза держит статус на карточке текущего этапа, а причину показывает
   // только в его ряду, не помечая работу активной и не перенося её дальше.
