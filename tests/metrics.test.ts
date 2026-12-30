@@ -5,6 +5,7 @@ import {
   metrics,
   cumulative,
   projection,
+  retryRemainder,
   totals,
   defaults,
   estimate,
@@ -14,7 +15,7 @@ import {
   elapsed,
   closed,
 } from '../dist/metrics.js';
-import { badge, contextGrowth, missingUsage, renderTask, roleTokenCosts, tasks, sessionEstimate, turnDetail, avgSamples, avgLabel, lacksBreakdown, versionTable, openStats, initAnalytics } from '../dist/analytics.js';
+import { badge, contextGrowth, missingUsage, renderTask, retryDetail, roleTokenCosts, tasks, sessionEstimate, turnDetail, avgSamples, avgLabel, lacksBreakdown, versionTable, openStats, initAnalytics } from '../dist/analytics.js';
 
 test('context growth skips missing observations and distinguishes previous output',()=>{
   const row=(turns:number,input_tokens:number,output_tokens:number)=>({turns,input_tokens,output_tokens,cached_tokens:null,tokens:input_tokens+output_tokens,time:''});
@@ -219,6 +220,33 @@ test('a single poll can recover multiple turns without billing the operation twi
   assert.deepEqual(cumulative({...task,ops:[adjusted]},defaults).points,[{at:start+3,value:260}]);
 });
 
+test('a billed retry preserves the eight measured R28 turns and settles the difference once', () => {
+  const usage_by_turn = [
+    [8164,0,248],[8443,8192,192],[9703,0,239],[11318,8448,430],
+    [12441,11520,24000],[36772,12288,3076],[39906,35328,1790],[42935,39680,446],
+  ].map(([input_tokens,cached_tokens,output_tokens],i)=>({
+    turns:i+1,time:iso(i+1),input_tokens,cached_tokens,output_tokens,tokens:input_tokens+output_tokens,
+  }));
+  const session = {turns:8,retries:1,usage_by_turn};
+  const op = {...sample,time:iso(9),session,input_tokens:205219,cached_tokens:125184,output_tokens:31749,tokens:236968};
+  const report = {...task,ops:[op]};
+  assert.deepEqual(retryRemainder(op),{input_tokens:35537,cached_tokens:9728,output_tokens:1328,tokens:36865});
+  const cost = cumulative(report,defaults);
+  assert.equal(cost.points.length,9);
+  assert.deepEqual(cost.points.slice(-2),[{at:start+8,value:3183},{at:start+9,value:3814}]);
+  assert.equal(estimate(report.ops,defaults).kopecks,3814);
+  assert.equal(cumulative(report).points.at(-1)?.value,236968);
+  const fees = defaults.slice();
+  fees[5] = 1;
+  assert.deepEqual(cumulative(report,fees).points,[{at:start+9,value:3914}]);
+  for (const change of [{cached_tokens:115455},{cached_tokens:155000},{tokens:236967},
+    {partial_tokens:true},{session:{...session,turns:9}},{session:{...session,retries:0}},
+    {session:{...session,usage_by_turn:usage_by_turn.map(t=>({...t,cached_tokens:null}))}}]) {
+    assert.equal(retryDetail({...op,...change}),'');
+    assert.equal(cumulative({...task,ops:[{...op,...change}]},defaults).points.length,1);
+  }
+});
+
 test('the last cost step uses the same rounding as the task total', () => {
   const ops = Array.from({ length: 100 }, (_, i) => ({
     ...sample, time: iso(i), input_tokens: 1, cached_tokens: 0, output_tokens: 0,
@@ -370,6 +398,9 @@ test('Live keeps the developer subtotal after a tool limit without usage and exp
       ...task, rev:1, iteration:1, history:[], timeline:[], usage:{...task,ops,partial:false},
     }, 'limit-cost');
     render([limit, op, op]);
+    assert.match(retryDetail({...op,session:{turns:1,retries:1,usage_by_turn:[
+      {turns:1,time:iso(1),input_tokens:5500,cached_tokens:1000,output_tokens:500,tokens:6000},
+    ]}}),/без разбивки по ходам .*1,20 ₽/);
     assert.equal(badge('developer',1), '≥ 4,80 ₽');
     assert.match(getElementById('liveTotal').innerHTML, /Нет данных о токенах в 1 из 3 сеансов/);
     assert.match(getElementById('liveBars').innerHTML, /width:100%/);

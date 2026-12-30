@@ -1,5 +1,5 @@
 import {planning} from './planning.js';
-import {badge,checksTotal,contextGrowth,missingUsage,initAnalytics,openStats,renderTask,roleTokenCosts,sessionEstimate,turnDetail} from './analytics.js';
+import {badge,checksTotal,contextGrowth,missingUsage,initAnalytics,openStats,renderTask,retryDetail,roleTokenCosts,sessionEstimate,turnDetail} from './analytics.js';
 import {projection,type Report} from './metrics.js';
 import {findingDetails,tune,ruleDetails,roleCounts,sessionCounts,TurnFeed,type TurnEvent,cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
 import {observed,pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
@@ -654,6 +654,8 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
       if(op.session)entry.append(node('p',sessionCounts(op.session)),node('p',toolTrace(op.session)),node('p','Навыки · '+op.session.setup.skills.join(', ')));
       entry.append(node('p',(op.partial_tokens?'Учтена часть токенов · ':'Токены · ')+(op.tokens??'нет данных')+' · вход '+(op.input_tokens??'—')+
         ' · из кэша '+(op.cached_tokens??'—')+' · выход '+(op.output_tokens??'—')));
+      const remainder=retryDetail(op);
+      if(remainder)entry.append(node('p',remainder));
       turnHistory(entry,op.session,false,op.partial_tokens);
       const cost=op.cost_micros;
       entry.append(node('p','Стоимость провайдера · '+(cost==null?'нет данных':String(cost))+' · миллионные доли расчётной единицы провайдера'));

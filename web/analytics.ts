@@ -12,6 +12,7 @@ import {
   metrics,
   projection,
   quantities,
+  retryRemainder,
   selectPeriod,
   series,
   sum,
@@ -120,6 +121,15 @@ const price = (a: Sample[], r = rates) => costText(estimate(a, r));
 export function sessionEstimate(op: Operation) {
   if (!cash || op.name !== 'model') return '';
   return price([{ ...op, time:'', seq:op.seq ?? null, stage:op.stage ?? '', rework:op.rework ?? false }]);
+}
+export function retryDetail(op: Operation) {
+  const remainder = retryRemainder(op);
+  if (!remainder) return '';
+  const sample = { ...op, ...remainder, time: '', seq: null, stage: '', rework: false };
+  const amount = cash ? ' · ' + price([sample], rates.map((r, i) => i < 3 ? r : 0)) : '';
+  return 'После повтора в итог сеанса вошли токены без разбивки по ходам · вход ' +
+    fmt(remainder.input_tokens) + ' · из кэша ' + fmt(remainder.cached_tokens) +
+    ' · выход ' + fmt(remainder.output_tokens) + amount;
 }
 export function missingUsage(count:number, turns:readonly TurnUsage[] = []) {
   const measured = new Set(turns.map(t=>t.turns));

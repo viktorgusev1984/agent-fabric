@@ -250,6 +250,25 @@ export function estimate(ops: Sample[], rates: number[]): { kopecks: number; max
   return { kopecks: rounded(raw), partial };
 }
 
+// A retry may be billed in the session total without a separate turn event.
+// Only subtract complete, consistent measurements. Never invent another turn.
+export function retryRemainder(op: Operation) {
+  const session = op.session, turns = session?.usage_by_turn;
+  if (op.name !== 'model' || !session?.retries || op.partial_tokens || !turns?.length ||
+      turns.length !== session.turns || op.input_tokens == null || op.cached_tokens == null ||
+      op.output_tokens == null || op.tokens !== op.input_tokens + op.output_tokens) return;
+  let input = op.input_tokens, cache = op.cached_tokens, output = op.output_tokens;
+  for (const [i, t] of turns.entries()) {
+    if (t.turns !== i + 1 || t.cached_tokens == null || t.cached_tokens > t.input_tokens ||
+        t.tokens !== t.input_tokens + t.output_tokens) return;
+    input -= t.input_tokens;
+    cache -= t.cached_tokens;
+    output -= t.output_tokens;
+  }
+  if (input < cache || cache < 0 || output < 0 || input + output <= 0) return;
+  return { input_tokens: input, cached_tokens: cache, output_tokens: output, tokens: input + output };
+}
+
 // Expand only reconciled measurements for the chart. The operation remains
 // the sole billing record, including any client retries and per-call fees.
 function chartSamples(op: Sample, rates?: number[]): Sample[] {
@@ -257,6 +276,9 @@ function chartSamples(op: Sample, rates?: number[]): Sample[] {
   if (op.name !== 'model' || !turns?.length || rates?.slice(4, 7).some(Boolean)) return [op];
   if (turns.some(t => !Number.isFinite(Date.parse(t.time)))) return [op];
   const rows = turns.map(t => ({ ...op, ...t, partial_tokens: false }));
+  const remainder = retryRemainder(op);
+  if (remainder && turns.every(t => Date.parse(t.time) <= Date.parse(op.time)))
+    return [...rows, { ...op, ...remainder }];
   const m = totals(rows);
   if (m.total.value !== tokens(op) || m.input.value !== op.input_tokens ||
       m.output.value !== op.output_tokens || m.cache.missing || m.cache.value !== op.cached_tokens) return [op];
