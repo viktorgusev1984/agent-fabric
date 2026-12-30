@@ -78,6 +78,10 @@ pub(super) struct RecoveryPlan {
 }
 
 impl RecoveryPlan {
+    pub(super) fn has_followup_attempt(&self) -> bool {
+        self.paused.is_none() && self.attempts.len() + 1 < MAX_ATTEMPTS
+    }
+
     pub(super) fn for_job(j: &Job, requested: Vec<String>) -> Result<Self> {
         let part = stalled_part(&j.adaptation)?;
         let files = part.map_or(&j.files, |i| &j.adaptation.parts[i]);
@@ -1330,6 +1334,7 @@ mod tests {
         let (mut plan, team, files) = fixture();
         let decision = assign(vec![assignment("tester", 1, "a.rs")]);
         for i in 0..MAX_ATTEMPTS {
+            assert_eq!(plan.has_followup_attempt(), i + 1 < MAX_ATTEMPTS);
             let reply = json!({"verdicts":[false,true],"reason":format!("Отказ {i}")});
             let saved = serde_json::to_vec(&plan)?;
             let mut replay: RecoveryPlan = serde_json::from_slice(&saved)?;
@@ -2013,7 +2018,10 @@ pub(super) fn recover(
             parallel::report(j, w, db, event)
         },
     );
-    if desk.finish(j) {
+    if desk.redirected() {
+        // The interrupted attempt already consumed a slot. Keep its evidence
+        // and any prior proposals if the lead revises this assignment.
+        desk.finish_with_plan(j, Some(plan));
         return Ok(());
     }
     j.workers.get_mut("recovery").unwrap()[0]["status"] =
