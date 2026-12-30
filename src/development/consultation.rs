@@ -591,7 +591,7 @@ mod tests {
             (tools, increase(Some(49), None)),
             (tools, increase(Some(24), Some(11))),
             (turns, increase(Some(15), Some(24))),
-            (turns, increase(None, Some(33))),
+            (turns, increase(None, Some(43))),
             (
                 turns,
                 Decision::Replan {
@@ -610,11 +610,11 @@ mod tests {
             .is_err()
         );
         resolve(increase(Some(48), None), tools, &mut setup)?;
-        resolve(increase(None, Some(32)), turns, &mut setup)?;
+        resolve(increase(None, Some(42)), turns, &mut setup)?;
         assert_eq!(
             setup,
             Setup {
-                max_turns: 32,
+                max_turns: 42,
                 max_tools: 48,
                 ..original
             }

@@ -2692,6 +2692,7 @@ if(a.context?.boundary_review){
 if(repair)assert.deepEqual(repair.cases,invalid?[]:[vector]);
 if(role==='developer'){
   if(mode==='no edits'&&current==='initial'){
+    assert.equal(Number(args[args.indexOf('--max-session-turns')+1]),42);
     call('edit');
     fs.writeFileSync('index.ts','rejected');
     finish({summary:'First attempt'});
@@ -2817,6 +2818,7 @@ if(role==='lead'){
     assert.deepEqual(limit.used,{tools:1,turns:2});
     assert.equal(limit.max_tools,1);
     assert.equal(limit.ceiling.max_tools,48);
+    assert.equal(limit.ceiling.max_turns,42);
     result=JSON.stringify(!previous||${pause}
       ?{action:'advise',message:'Focus on index.ts'}
       :{action:'increase',max_tools:3,message:'Check both files'});
