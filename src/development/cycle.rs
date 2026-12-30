@@ -126,10 +126,23 @@ pub(super) fn review_instruction(count: usize, parts: usize) -> String {
 pub(super) fn accepted(v: &V, count: usize) -> Result<bool> {
     let a = list(&v["verdicts"])?;
     ensure!(
-        a.len() == count
-            && a.iter().all(|x| x.is_boolean())
-            && !text(&v["reason"])?.trim().is_empty(),
-        "Нужен ответ по каждому критерию"
+        a.len() == count,
+        "Ожидалось {count} вердиктов, получено {}",
+        a.len()
+    );
+    if let Some((index, value)) = a.iter().enumerate().find(|(_, x)| !x.is_boolean()) {
+        bail!(
+            "Критерий №{} имеет недопустимый тип {}",
+            index + 1,
+            json_type_name(value)
+        );
+    }
+    let reason = v["reason"]
+        .as_str()
+        .context("Поле reason должно быть непустой строкой")?;
+    ensure!(
+        !reason.trim().is_empty(),
+        "Поле reason не должно быть пустым"
     );
     Ok(a.iter().all(|x| x == true))
 }
@@ -1475,6 +1488,39 @@ mod tests {
             assert!(accepted(&json!({"verdicts":values,"reason":"checked"}), 2).is_err());
         }
         assert!(!accepted(&json!({"verdicts":[true,false],"reason":"missing"}), 2).unwrap());
+    }
+    #[test]
+    fn accepted_reports_expected_and_actual_verdict_counts() {
+        let v = json!({"verdicts":[true,false],"reason":"checked"});
+        let error = accepted(&v, 3).unwrap_err().to_string();
+        assert!(error.contains("Ожидалось 3"), "ожидаемое количество: {error}");
+        assert!(error.contains("получено 2"), "фактическое количество: {error}");
+    }
+    #[test]
+    fn accepted_reports_criterion_number_and_type_without_contents() {
+        let object = json!({"verdicts":[true,{"ok":true}],"reason":"checked"});
+        let error = accepted(&object, 2).unwrap_err().to_string();
+        assert!(error.contains("№2"), "номер критерия: {error}");
+        assert!(error.contains("объект"), "тип значения: {error}");
+        assert!(!error.contains("ok"), "содержимое не раскрывается: {error}");
+        let text_value = json!({"verdicts":[true,"yes"],"reason":"checked"});
+        let error = accepted(&text_value, 2).unwrap_err().to_string();
+        assert!(error.contains("№2"), "номер критерия: {error}");
+        assert!(error.contains("строка"), "тип значения: {error}");
+        assert!(!error.contains("yes"), "содержимое не раскрывается: {error}");
+    }
+    #[test]
+    fn accepted_reports_empty_reason_field() {
+        for reason in [V::Null, json!(""), json!("   ")] {
+            let v = json!({"verdicts":[true,false],"reason":reason});
+            let error = accepted(&v, 2).unwrap_err().to_string();
+            assert!(error.contains("reason"), "поле reason: {error}");
+        }
+    }
+    #[test]
+    fn accepted_preserves_result_for_correct_verdicts() {
+        assert!(accepted(&json!({"verdicts":[true,true],"reason":"всё готово"}), 2).unwrap());
+        assert!(!accepted(&json!({"verdicts":[true,false],"reason":"нет тестов"}), 2).unwrap());
     }
     #[test]
     fn rework_reason_names_failed_criteria() {
