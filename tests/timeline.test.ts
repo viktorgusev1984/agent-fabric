@@ -624,6 +624,9 @@ test('R21 shows the budget before dispatch and distinguishes unknown from zero',
   assert.equal(budgetTerms(), '');
   assert.match(budgetTerms({seconds:456,model:{total_micros:500000000,reserve_micros:23000000}}), /456.*500.*23/);
   assert.deepEqual(budgetBadges({}), []);
+  assert.deepEqual(budgetBadges({returns_used:2,return_limit:5}), ['Возвраты · 2 из 5']);
+  assert.deepEqual(budgetBadges({returns_used:2,return_limit:2,needs_clarification:true}),
+    ['Возвраты · 2 из 2','Нужно ваше уточнение']);
   assert.deepEqual(budgetBadges({deadline_ms:3000},1001), ['Осталось времени · 2 с']);
   assert.deepEqual(budgetBadges({deadline_ms:3000},3001), ['Осталось времени · 0 с']);
   assert.deepEqual(budgetBadges({remaining_micros:null}), ['Расход неизвестен']);

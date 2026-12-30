@@ -1034,7 +1034,7 @@ function conversation(t:Team,j?:Job,historical=false){
   const newJob=!j||['merged','stopped','ready','skipped'].includes(j.state);
   el('candidate').hidden=historical||!j?.patch;
   el('candidate').querySelector('pre')!.textContent=j?.patch??'';
-  el('stop').hidden=historical||newJob;el('resume').hidden=historical||j?.state!=='paused';
+  el('stop').hidden=historical||newJob;el('resume').hidden=historical||j?.state!=='paused'||!!j.needs_clarification;
   const link=el('pr') as HTMLAnchorElement;link.hidden=historical||!j?.url;
   if(j?.url&&!historical){link.href=j.url;link.textContent='PR #'+j.pr+' ↗'}
   else{link.removeAttribute('href');link.textContent=''}
@@ -1121,6 +1121,15 @@ function conversation(t:Team,j?:Job,historical=false){
     const locked=!start&&!!j&&['publish','merge'].includes(j.stage);
     const advice=!start&&!locked&&!j?.improvement&&j?.state==='paused';
     el('resumeAdvice').hidden=!advice;
+    el('clarification').hidden=!advice||!j?.needs_clarification;
+    const limit=el('returnLimit') as HTMLInputElement;
+    const limitScope=JSON.stringify([scope,start,start?null:j?.return_limit]);
+    if(limit.dataset.scope!==limitScope){
+      limit.value=String(start?3:(j?.return_limit??3));
+      limit.dataset.scope=limitScope;
+    }
+    limit.disabled=locked;
+    el('returnField').hidden=locked;
     input('message').placeholder=start?'Опишите требования для новой задачи…':advice?
       'Дайте рекомендацию для продолжения с текущего этапа…':'Уточните требования к текущей задаче…';
     el('categoryLabel').hidden=!start;
@@ -1357,15 +1366,16 @@ el('send').onsubmit=e=>{
   e.preventDefault();
   if(mode==='replay')return;
   const message=input('message').value;
+  const return_limit=(el('returnLimit') as HTMLInputElement).valueAsNumber;
   const project=select('destination').value||undefined;
   if(select('intent').value==='start'){
     const part=preparation.selected(team!.id,project);
     if(!part){el('error').textContent='Назначение изменилось. Выберите часть заново.';return}
-    void send('start',{team:team!.id,message,project,...part,category:select("category").value,fix_check:select('fixCheck').disabled?undefined:select('fixCheck').value});
+    void send('start',{team:team!.id,message,return_limit,project,...part,category:select("category").value,fix_check:select('fixCheck').disabled?undefined:select('fixCheck').value});
   }
   else if(job){
     const advice=!el('resumeAdvice').hidden&&(e as SubmitEvent).submitter!==btn('submit');
-    void send(advice?'resume':'message',{job:job.id,rev:job.rev,message});
+    void send(advice?'resume':'message',{job:job.id,rev:job.rev,message,return_limit});
   }
 };
 el('stop').onclick=()=>{if(mode!=='replay'&&job)void send('stop',{job:job.id,rev:job.rev})};

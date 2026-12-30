@@ -599,20 +599,6 @@ fn route(j: &mut Job, decision: Decision) {
     event["kind"] = json!("redirect");
     event["target"] = json!(to);
     event["guidance"] = json!(message);
-    if j.history
-        .iter()
-        .rev()
-        .take_while(|e| e["role"] != "owner")
-        .filter(|e| e["kind"] == "redirect")
-        .count()
-        >= 3
-    {
-        j.state = "paused".into();
-        j.log(
-            "system",
-            "Три возврата по вопросам исполнителей. Нужна рекомендация владельца.",
-        );
-    }
 }
 
 #[cfg(test)]

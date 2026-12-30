@@ -1065,3 +1065,93 @@ fn restored_job_rejects_replaced_checker_and_reviewer() -> Result<()> {
     assert!(authorize(&t, &restored, Some(&registry), no_legacy).is_err());
     Ok(())
 }
+
+#[test]
+fn return_budget_stops_mixed_rework_before_another_call_and_requires_owner() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let db = f.db()?;
+    let t = factory_team();
+    let p = assignment("owner/base");
+    insert_team(&db, &t, &p)?;
+    let mut j = Job::new(&f, &t, &p, "Сравнить суммы".into())?;
+    j.log("owner", "Сравнить суммы");
+    for (role, tree, reason) in [
+        ("critic", "first", "Дробные суммы"),
+        ("tester", "second", "Переполнение"),
+    ] {
+        j.stage = Stage::Test;
+        j.tree = tree.into();
+        j.rework(role, reason);
+        j.adaptation.reset();
+        assert!(!j.pause_for_owner());
+    }
+    j.history.push(json!({"role":"developer","kind":"consultation"}));
+    j.history.push(json!({"role":"lead","kind":"consultation","session":"continue"}));
+    assert!(!j.pause_for_owner());
+    j.history.push(json!({"role":"lead","kind":"redirect","target":"develop","text":"Большие целые"}));
+    j.after = 0;
+    let mut legacy = json!(j);
+    legacy.as_object_mut().unwrap().remove("return_limit");
+    let mut j: Job = serde_json::from_value(legacy)?;
+    j.save(&db)?;
+
+    // The restarted worker has no model or repository configured.
+    assert!(tick(&f, false)?);
+    assert!(!tick(&f, false)?);
+    let paused = status(&f, &j.id)?;
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(paused["returns_used"], 3);
+    assert_eq!(paused["return_limit"], 3);
+    assert_eq!(paused["needs_clarification"], true);
+    let last = paused["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["kind"], "owner_clarification");
+    assert!(last["text"].as_str().unwrap().contains("Большие целые"));
+    let mut body = json!({"job":j.id,"rev":paused["rev"]});
+    assert!(dispatch(&f, "resume", &body).is_err());
+    body["return_limit"] = json!(5);
+    assert!(dispatch(&f, "resume", &body).is_err());
+    body["message"] = json!(" ");
+    assert!(dispatch(&f, "resume", &body).is_err());
+    body["message"] = json!("Равные суммы не дают улучшения");
+    body["return_limit"] = json!(1);
+    let resumed = dispatch(&f, "resume", &body)?;
+    assert_eq!(resumed["state"], "running");
+    assert_eq!(resumed["stage"], "develop");
+    assert_eq!(resumed["tree"], "second");
+    assert_eq!(resumed["returns_used"], 0);
+    assert_eq!(resumed["return_limit"], 1);
+    assert!(resumed.get("needs_clarification").is_none());
+    let mut j = job(&db, &j.id)?;
+    assert_eq!(j.recommendation(), Some("Равные суммы не дают улучшения"));
+    j.rework("system", "Не удалось применить изменения");
+    assert!(!j.pause_for_owner());
+    j.stage = Stage::Critic;
+    j.rework("critic", "Не учтены одинаковые суммы");
+    assert!(j.pause_for_owner());
+    j.save(&db)?;
+    let replanned = dispatch(&f, "message", &json!({
+        "job":j.id, "rev":j.rev, "message":"Обновить критерии", "return_limit":6
+    }))?;
+    assert_eq!(replanned["stage"], "plan");
+    assert_eq!(replanned["returns_used"], 0);
+    assert_eq!(replanned["return_limit"], 6);
+    Ok(())
+}
+
+#[test]
+fn return_budget_accepts_only_bounded_integers_and_can_exceed_three() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let mut j = Job::new(&f, &factory_team(), &assignment("owner/base"), "Тест".into())?;
+    for bad in [json!(0), json!(-1), json!(101), json!(2.5), json!("2"), V::Null] {
+        assert!(j.configure_returns(&json!({"return_limit":bad})).is_err());
+        assert_eq!(j.return_limit, 3);
+    }
+    j.configure_returns(&json!({"return_limit":4}))?;
+    for count in 1..=4 {
+        j.history.push(json!({"role":"lead","kind":"redirect","target":"develop"}));
+        assert_eq!(j.pause_for_owner(), count == 4);
+    }
+    Ok(())
+}

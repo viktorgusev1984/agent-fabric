@@ -26,6 +26,9 @@
     .items .title {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
     [aria-current=true] {border-color:var(--blue);background:#eff3ff}
     label {display:grid;gap:6px;min-width:0}
+    #returnField {display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14px}
+    #returnLimit {width:5.5em}
+    #clarification {padding:10px 14px;border-left:3px solid #b6530c;background:#fff5e8;color:#703700}
     textarea {border:1px solid #cfd7e5;border-radius:10px;padding:13px;font:inherit;width:100%;resize:vertical;color:inherit}
     .canvas {overflow:auto}
     #workspace {
@@ -516,6 +519,8 @@
             </details>
             <div id="specPicked" hidden><span></span> <button type="button" id="specDetach">Отвязать часть</button></div>
           </div>
+          <div id="clarification" role="status" hidden>Бюджет возвратов исчерпан. Какой результат считать правильным? Опишите ожидаемое поведение или приведите пример для проверки.</div>
+          <label id="returnField">Возвратов до паузы<input id="returnLimit" type="number" min="1" max="100" step="1" required value="3" aria-describedby="returnHint"><small id="returnHint">После этого числа доработок и смен этапа команда запросит уточнение.</small></label>
           <textarea id="message" rows="3" placeholder="Напишите требования или уточните задачу…" aria-label="Сообщение" required></textarea>
           <div class="row"><p id="consent" class="fill"></p><button type="submit" class="primary" id="resumeAdvice" hidden>Продолжить с рекомендацией</button><button type="submit" class="primary" id="submit"></button></div>
         </form>

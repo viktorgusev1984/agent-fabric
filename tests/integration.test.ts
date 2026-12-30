@@ -918,6 +918,35 @@ test('one developer retains the whole patch across review and recovery',async t=
   assert.equal(answers.length,0);
 });
 
+test('return budget asks the owner before the next lead call and resumes the saved patch',async t=>{
+  const {answers,calls,request,mcp,until,git}=await developmentFixture(t);
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['value'],files:['index.ts']},
+    {summary:'draft',edits:[{path:'index.ts',old:'initial',new:'draft'}]},
+    {verdicts:[false],reason:'ambiguous value'},
+    {instructions:'use the agreed value'},
+    {summary:'fixed',edits:[{path:'index.ts',old:'draft',new:'final'}]},pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'update value',return_limit:1});
+  const paused=await until(job.id,j=>j.state==='paused');
+  assert.equal(paused.needs_clarification,true);
+  assert.equal(paused.returns_used,1);
+  assert.match(paused.history.at(-1).text,/ambiguous value/);
+  const body={job:job.id,rev:paused.rev};
+  assert.ok(mcp('factory_resume',body).isError);
+  assert.equal(calls.length,4);
+  const resumed=await request('api/factories/resume',{...body,message:'use final',return_limit:5});
+  assert.equal(resumed.return_limit,5);
+  assert.equal(resumed.returns_used,0);
+  const done=await until(job.id,j=>j.state==='merged');
+  assert.equal(git('show',done.merged+':index.ts'),'final');
+  assert.match(calls[4].messages[1].content,/use final/);
+  assert.equal(answers.length,0);
+});
+
 test('rework waits for lead instructions through a failed response and a clarification',async t=>{
   const {answers,calls,request,until}=await developmentFixture(t);
   answers.push(...[
@@ -2735,14 +2764,15 @@ finish({verdicts:[true],reason:'checked '+current});
 `);
     const {request,until,git}=await developmentFixture(t,undefined,[],undefined,settings.FABRIC_CLIENTS_FILE);
     const created=await request('api/factories/create',{message:'build a software team',client:'work'});
-    const job=await request('api/factories/start',{team:created.id,message:'fix index.ts'});
+    const recurring=scenario==='recurring criteria'||scenario==='invalid examples'||scenario==='recovery retries';
+    // These cases intentionally cross three review returns to exercise specialist recovery.
+    const job=await request('api/factories/start',{team:created.id,message:'fix index.ts',return_limit:recurring?5:3});
     const stopped=scenario==='permanent failure';
     const done=await until(job.id,j=>j.state===(stopped?'paused':'merged'));
     const events=(kind:string)=>done.history.filter((e:any)=>e.kind===kind);
     const ops=done.timeline.flatMap((f:any)=>f.operations);
     assert.equal(events('retry_reassignment').length,Number(stopped||scenario==='no edits'||scenario==='recovery retries'));
     assert.equal(events('draft_submitted').length,Number(scenario==='saved draft'));
-    const recurring=scenario==='recurring criteria'||scenario==='invalid examples'||scenario==='recovery retries';
     if(scenario==='recovery retries'){
       assert.equal(ops.filter((o:any)=>o.role==='developer'&&o.session?.retries===3&&!o.ok).length,3);
       assert.ok(done.history.some((e:any)=>e.text.includes('попытка 2 из 3')));
