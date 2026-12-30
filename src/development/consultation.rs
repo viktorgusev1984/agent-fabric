@@ -271,7 +271,7 @@ impl<'a> Desk<'a> {
             can_reassign: j.stage == Stage::Develop
                 && j.improvement.is_none()
                 && j.adaptation.parts.is_empty()
-                && !j.needs_recovery()
+                && j.recovery.as_ref().is_none_or(|plan| plan.has_followup_attempt())
                 && !j.history.iter().any(|e| e["kind"] == "retry_reassignment" && e["base"] == j.base),
             lead: Mutex::new(()),
             redirect: OnceLock::new(),
@@ -523,16 +523,24 @@ impl<'a> Desk<'a> {
     }
 
     pub(super) fn finish(self, j: &mut Job) -> bool {
+        self.finish_with_plan(j, None)
+    }
+
+    pub(super) fn finish_with_plan(
+        self,
+        j: &mut Job,
+        current: Option<recovery_plan::RecoveryPlan>,
+    ) -> bool {
         match self.redirect.into_inner() {
             Some(Handoff::Route(decision)) => route(j, decision),
             Some(Handoff::Reassign) => {
-                let reason = "Три сеанса разработчика прерваны после повторов без правок. Пересмотри назначение в том же слоте. Укажи первую точечную правку текущей версии и проверку замечаний.";
+                let reason = "Три попытки разработчика прерваны после повторов без правок. Пересмотри назначение в том же слоте. Укажи первую точечную правку текущей версии и проверку замечаний.";
                 let feedback = format!("{reason}\n{}", j.feedback);
                 j.rework("system", &feedback);
                 let event = j.history.last_mut().unwrap();
                 event["kind"] = json!("retry_reassignment");
                 event["base"] = json!(j.base);
-                match recovery_plan::RecoveryPlan::for_job(j, vec![]) {
+                match current.map_or_else(|| recovery_plan::RecoveryPlan::for_job(j, vec![]), Ok) {
                     Ok(plan) => j.recovery = Some(plan),
                     Err(e) => {
                         j.state = "paused".into();

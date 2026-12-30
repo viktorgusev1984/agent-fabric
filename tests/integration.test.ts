@@ -2634,7 +2634,7 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   assert.equal(git('show',done.merged+':index.ts'),'fixed');
 });
 
-for(const scenario of ['no edits','saved draft','recurring criteria','invalid examples','permanent failure']){
+for(const scenario of ['no edits','saved draft','recurring criteria','invalid examples','recovery retries','permanent failure']){
   test('native factory autonomous repair '+scenario,async t=>{
     const {profiles,settings}=native(t);
     const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}};
@@ -2649,7 +2649,8 @@ if(args[args.indexOf('--max-tool-calls')+1]==='0'){
 const {assignment:a,tools}=JSON.parse(fs.readFileSync(0,'utf8'));
 const role=a.specialist??a.assignment?.role??'lead';
 const mode=${JSON.stringify(scenario)}, invalid=mode==='invalid examples';
-const recurring=mode==='recurring criteria'||invalid;
+const recoveryRetries=mode==='recovery retries';
+const recurring=mode==='recurring criteria'||invalid||recoveryRetries;
 const repair=a.task?.repair??a.repair;
 const vector={criterion:1,input:'upper bound',expected:'fixed'};
 const resumed=args.includes('--resume');
@@ -2675,6 +2676,13 @@ if(role==='lead'){
   }
   if(a.catalog){
     if(recurring)assert.deepEqual(repair.cases,invalid?[]:[vector]);
+    if(recoveryRetries&&a.attempts.length){
+      assert.equal(a.remaining,1);
+      assert.equal(a.attempts.length,1);
+      assert.ok(a.attempts[0].refusals.length);
+      assert.match(a.feedback,/Пересмотри назначение/);
+      assert.match(a.feedback,/rejected third/);
+    }
     finish({strategy:'assign',assignments:[{role:'developer',slot:1,files:['index.ts'],instructions:'fix index',reason:'repair'}]});
   }
   if(a.context?.feedback){
@@ -2706,7 +2714,8 @@ if(role==='developer'){
     assert.equal(current,'rejected');
     assert.match(a.feedback,/missed prerequisite/);
   }
-  if(!recurring&&(!a.assignment||mode==='permanent failure')){
+  const interrupted=recoveryRetries&&(resumed||(a.assignment&&!a.feedback.includes('Пересмотри назначение')));
+  if(interrupted||(!recurring&&(!a.assignment||mode==='permanent failure'))){
     if(mode==='saved draft'&&!a.lead_reply){
       call('edit');
       fs.writeFileSync('index.ts','fixed');
@@ -2731,9 +2740,13 @@ finish({verdicts:[true],reason:'checked '+current});
     const done=await until(job.id,j=>j.state===(stopped?'paused':'merged'));
     const events=(kind:string)=>done.history.filter((e:any)=>e.kind===kind);
     const ops=done.timeline.flatMap((f:any)=>f.operations);
-    assert.equal(events('retry_reassignment').length,Number(stopped||scenario==='no edits'));
+    assert.equal(events('retry_reassignment').length,Number(stopped||scenario==='no edits'||scenario==='recovery retries'));
     assert.equal(events('draft_submitted').length,Number(scenario==='saved draft'));
-    const recurring=scenario==='recurring criteria'||scenario==='invalid examples';
+    const recurring=scenario==='recurring criteria'||scenario==='invalid examples'||scenario==='recovery retries';
+    if(scenario==='recovery retries'){
+      assert.equal(ops.filter((o:any)=>o.role==='developer'&&o.session?.retries===3&&!o.ok).length,3);
+      assert.ok(done.history.some((e:any)=>e.text.includes('попытка 2 из 3')));
+    }
     assert.equal(events('boundary_review').length,Number(recurring));
     if(stopped){
       assert.match(done.history.at(-1).text,/после двух консультаций/);
