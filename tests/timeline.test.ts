@@ -124,6 +124,18 @@ test('developer activity cannot redirect or replay a return to the lead',()=>{
   }
 });
 
+test('the boundary review lights up the tester without advancing the acceptance stage',()=>{
+  const review={...frame,seq:3,from:'develop',kind:'workers',parts:0,running:[],completed:[],
+    workers:{revision:[{key:'tester',title:'Проверка границ',status:'running'}]}};
+  const source={...job,timeline:[frame,review]};
+  const rows=graph(roles,atFrame(source,review));
+  assert.deepEqual(rows.flat().filter(c=>c.state==='active').map(c=>c.key),['tester']);
+  assert.equal(rows[3][0].status,'Проверяет границы');
+  assert.equal(liveAction(rows[3][0],atFrame(source,review),{phase:'tool',session:{tools:[{name:'read_file'}]}}),'Читает файл');
+  assert.equal(rows[1][0].waitReason,'Ждёт проверки границ');
+  assert.equal(rows[2][0].state,'');
+});
+
 test('the lead receives the rejection before handing it to the developer',()=>{
   const back={...frame,seq:3,from:'test',kind:'rework',parts:0,running:[],completed:[],rework_to:['lead']};
   const reviewing={...back,seq:4,from:'develop',kind:'workers',

@@ -157,6 +157,7 @@ fn question(response: &Result<V>) -> Result<Option<String>> {
 pub(super) enum Event {
     Operation(timeline::Operation),
     DraftCheck(String, String),
+    DraftSubmitted(String),
     Ask(String, String),
     Advice(String, String),
     End,
@@ -172,6 +173,11 @@ impl Event {
             Self::Operation(op) => {
                 j.pending_operations.push(op);
                 return Ok(());
+            }
+            Self::DraftSubmitted(role) => {
+                j.log(&role, "После повторных срывов сеанса передаю сохранённый черновик на проверку.");
+                j.history.last_mut().unwrap()["kind"] = json!("draft_submitted");
+                return j.save(db);
             }
             Self::DraftCheck(role, message) => {
                 j.log(&role, &message);
@@ -214,6 +220,7 @@ impl Event {
 #[derive(Debug)]
 enum Handoff {
     Route(Decision),
+    Reassign,
     Pause(String),
 }
 
@@ -226,6 +233,7 @@ pub(super) struct Desk<'a> {
     memory: Option<V>,
     stage: Stage,
     tree: String,
+    can_reassign: bool,
     lead: Mutex<()>,
     redirect: OnceLock<Handoff>,
 }
@@ -239,6 +247,11 @@ impl<'a> Desk<'a> {
             tree: j.tree.clone(),
             memory: j.memory_context(),
             task: json!({"owner_messages":j.messages,"owner_advice":j.recommendation(),"criteria":j.requirements,"files":j.files,"parts":j.adaptation.parts,"feedback":j.feedback,"stage":j.stage,"allowed_returns":targets(j.stage)}),
+            can_reassign: j.stage == Stage::Develop
+                && j.improvement.is_none()
+                && j.adaptation.parts.is_empty()
+                && !j.needs_recovery()
+                && !j.history.iter().any(|e| e["kind"] == "retry_reassignment" && e["base"] == j.base),
             lead: Mutex::new(()),
             redirect: OnceLock::new(),
         }
@@ -311,12 +324,23 @@ impl<'a> Desk<'a> {
         }
         let mut remaining = 2u8;
         let mut round = 0;
+        let mut stalled = 0;
         loop {
             ensure!(!self.redirected(), "Руководитель меняет маршрут");
             if draft_workspace.is_some() {
                 data["test_runs_remaining"] = json!(remaining);
             }
             let (response, op) = self.meter.model(key, || call(&data, &setup), Ok);
+            let limit = response
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<SessionLimit>())
+                .copied();
+            if draft_workspace.is_some() && limit == Some(SessionLimit::Retries) {
+                stalled += 1;
+            } else {
+                stalled = 0;
+            }
             if let Some(w) = draft_workspace
                 && let Ok(request) = &response
                 && request["run_tests"] == true
@@ -330,11 +354,6 @@ impl<'a> Desk<'a> {
             let last_error = op.last_tool_error().cloned();
             let draft = response.as_ref().err().and_then(|e| e.downcast_ref::<developer::DraftSaved>());
             let granted = op.session.as_ref().map(|session| session.setup.tools.clone());
-            let limit = response
-                .as_ref()
-                .err()
-                .and_then(|e| e.downcast_ref::<SessionLimit>())
-                .copied();
             let escalation = limit.zip(op.session.as_ref()).map(|(reason, session)| {
                 let tools = session.tools.len();
                 let turns = session.turns.min(u64::from(setup.max_turns));
@@ -382,6 +401,18 @@ impl<'a> Desk<'a> {
             }
             let _lead = self.lead.lock().unwrap();
             ensure!(!self.redirected(), "Руководитель меняет маршрут");
+            if stalled == 3 {
+                // Only collect() validated edits from this isolated writer. The
+                // failed operation stays failed and no acceptance gate is skipped.
+                if let Some(saved) = draft.filter(|saved| !saved.edits.is_empty()) {
+                    report(Event::DraftSubmitted(key.into()))?;
+                    return Ok(json!({"summary":"Черновик после прерывания сеанса","edits":saved.edits}));
+                }
+                if self.can_reassign {
+                    self.redirect.set(Handoff::Reassign).unwrap();
+                    bail!("Требуется новое назначение разработчика");
+                }
+            }
             if round == 2 {
                 let reason = response.as_ref().err()
                     .map(|e| timeline::diagnostic("model", e))
@@ -457,6 +488,21 @@ impl<'a> Desk<'a> {
     pub(super) fn finish(self, j: &mut Job) -> bool {
         match self.redirect.into_inner() {
             Some(Handoff::Route(decision)) => route(j, decision),
+            Some(Handoff::Reassign) => {
+                let reason = "Три сеанса разработчика прерваны после повторов без правок. Пересмотри назначение в том же слоте. Укажи первую точечную правку текущей версии и проверку замечаний.";
+                let feedback = format!("{reason}\n{}", j.feedback);
+                j.rework("system", &feedback);
+                let event = j.history.last_mut().unwrap();
+                event["kind"] = json!("retry_reassignment");
+                event["base"] = json!(j.base);
+                match recovery_plan::RecoveryPlan::for_job(j, vec![]) {
+                    Ok(plan) => j.recovery = Some(plan),
+                    Err(e) => {
+                        j.state = "paused".into();
+                        j.log("system", &format!("Не удалось передать назначение. {e}"));
+                    }
+                }
+            }
             Some(Handoff::Pause(message)) => {
                 j.state = "paused".into();
                 j.log("system", &message);

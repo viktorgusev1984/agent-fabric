@@ -28,6 +28,7 @@ mod orchestration;
 pub(crate) mod project_memory;
 mod projects;
 mod recovery_plan;
+mod repair;
 mod regression;
 pub(crate) mod specialists;
 pub(crate) mod specification;
