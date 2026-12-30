@@ -53,10 +53,12 @@ export function budgetTerms(budget?:Budget|null){
   const model=budget?.model;
   return time+(model?' Бюджет модели · '+providerUnits(model.total_micros)+' Резерв на вызов · '+providerUnits(model.reserve_micros):'');
 }
-type Balance={deadline_ms?:number;remaining_iterations?:number;remaining_seconds?:number;remaining_micros?:number|null;reserved_micros?:number};
+type Balance={return_limit?:number;returns_used?:number;needs_clarification?:boolean;deadline_ms?:number;remaining_iterations?:number;remaining_seconds?:number;remaining_micros?:number|null;reserved_micros?:number};
 export function budgetBadges(b:Balance,now=Date.now()){
   const seconds=b.deadline_ms===undefined?b.remaining_seconds:Math.max(0,Math.ceil((b.deadline_ms-now)/1000));
   return [
+    b.return_limit===undefined?'':'Возвраты · '+(b.returns_used??0)+' из '+b.return_limit,
+    b.needs_clarification?'Нужно ваше уточнение':'',
     b.remaining_iterations===undefined?'':'Осталось итераций · '+b.remaining_iterations,
     seconds===undefined?'':'Осталось времени · '+seconds+' с',
     b.remaining_micros===undefined?'':b.remaining_micros===null?'Расход неизвестен':'Доступно · '+providerUnits(b.remaining_micros),

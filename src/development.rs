@@ -30,6 +30,7 @@ mod projects;
 mod recovery_plan;
 mod repair;
 mod regression;
+mod return_budget;
 pub(crate) mod specialists;
 pub(crate) mod specification;
 mod task_graph;
@@ -167,6 +168,8 @@ struct Job {
     patch: Option<String>,
     #[serde(default)]
     setbacks_total: usize,
+    #[serde(default = "return_budget::default_limit")]
+    return_limit: usize,
     id: String,
     #[serde(default)]
     policy: String,
@@ -236,6 +239,7 @@ impl Job {
             improvement: None,
             patch: None,
             setbacks_total: 0,
+            return_limit: return_budget::default_limit(),
             id: uuid::Uuid::new_v4().simple().to_string(),
             adaptation: adaptation::Adaptation {
                 experience: adaptation::Experience::load(f, &scope),
@@ -284,6 +288,10 @@ impl Job {
 
     fn resume(&mut self, body: &V) -> Result<()> {
         ensure!(self.state == "paused", "Задача не на паузе");
+        ensure!(
+            !self.needs_owner() || body.get("message").is_some(),
+            "Бюджет возвратов исчерпан. Уточните ожидаемый результат перед продолжением."
+        );
         if body.get("message").is_some() {
             ensure!(
                 self.improvement.is_none() && !matches!(self.stage, Stage::Merge | Stage::Publish),
@@ -295,8 +303,11 @@ impl Job {
                 self.messages.iter().map(String::len).sum::<usize>() + note.len() <= 32768,
                 "Слишком длинная переписка"
             );
+            self.configure_returns(body)?;
             self.log("owner", &note);
             self.history.last_mut().unwrap()["kind"] = json!("recommendation");
+        } else {
+            ensure!(body.get("return_limit").is_none(), "Для смены лимита нужна рекомендация");
         }
         self.workers.remove("consultation");
         self.recovery = self.recovery.take()
@@ -339,6 +350,7 @@ impl Job {
                 v["remaining_iterations"] = json!(limit.saturating_sub(self.iteration));
             }
         }
+        self.show_returns(&mut v);
         v["url"] = self
             .pr
             .map(|n| format!("https://github.com/{repository}/pull/{n}"))
@@ -739,6 +751,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
         j
     };
     if matches!(action, "start" | "message") {
+        j.configure_returns(b)?;
         j.log("owner", &j.messages.last().unwrap().clone())
     }
     j.save(&tx)?;
@@ -843,6 +856,10 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
     }
     let t = team(&db, &j.team)?;
     let result = (|| -> Result<()> {
+        // Older jobs may already be over the limit when a worker restarts.
+        if j.pause_for_owner() {
+            return Ok(());
+        }
         let p = projects::resolve(&t, &j)?;
         if j.strong.is_some() {
             ensure!(
@@ -927,8 +944,9 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
         }
     }
     if job(&db, &j.id)?.rev == j.rev {
+        j.pause_for_owner();
         j.save(&db)?;
-        if !background && let Err(e) = maintenance::schedule(f, &db, &t, &j) {
+        if !background && !j.needs_owner() && let Err(e) = maintenance::schedule(f, &db, &t, &j) {
             eprintln!("Фоновое улучшение — {e}");
         }
     }
@@ -993,7 +1011,7 @@ pub fn tools() -> V {
             "start",
             "Start a separate job, even when other jobs in this project are open. Explain the selected project merge policy before starting. For bug fixes use category fix and a project fix_check ID agreed with the owner. Never substitute an independent check without consent. Publication opens a GitHub PR. Only local or github mode allows automatic merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
-            "project category fix_check specification part rev",
+            "project category fix_check specification part rev return_limit",
         ),
         (
             "prepare",
@@ -1023,7 +1041,7 @@ pub fn tools() -> V {
             "message",
             "Append owner clarification, replan and resume the job using the latest revision.",
             "job rev message",
-            "",
+            "return_limit",
         ),
         (
             "stop",
@@ -1033,9 +1051,9 @@ pub fn tools() -> V {
         ),
         (
             "resume",
-            "Resume the saved stage, optionally giving advice without revising criteria.",
+            "Resume the saved stage. When needs_clarification is true, the owner must provide a message. Changing return_limit also requires a message.",
             "job rev",
-            "message",
+            "message return_limit",
         ),
     ] {
         let keys = required.split_whitespace().collect::<Vec<_>>();
@@ -1044,7 +1062,9 @@ pub fn tools() -> V {
             .split_whitespace()
             .chain(optional.split_whitespace())
         {
-            if key == "spec" {
+            if key == "return_limit" {
+                props[key] = json!({"type":"integer","minimum":1,"maximum":100,"description":"Pause for owner clarification on this many returns since the last owner message. Defaults to 3 on start."});
+            } else if key == "spec" {
                 props[key] = json!({"type":"object","required":["goal","scope"],"additionalProperties":true});
             } else if key == "roles" {
                 props[key] = json!({"type":"object","additionalProperties":{"type":"string"}});
