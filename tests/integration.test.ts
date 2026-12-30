@@ -855,13 +855,15 @@ test('maintenance evaluates only aggregate signals while the source job continue
 });
 
 test('factory keeps a connected assignment together across switches and setbacks',async t=>{
-  const {answers,calls,request,git,until}=await developmentFixture(t);
+  const {answers,calls,request,git,until,policy}=await developmentFixture(t);
   const files=['index.ts','extra.ts'];
+  const additional=['types.ts','module.ts','tests.ts'];
+  writeFileSync(policy,JSON.stringify({...JSON.parse(readFileSync(policy,'utf8')),paths:[...files,...additional]}));
   const pass={verdicts:[true],reason:'ok'};
   const bad={summary:'missing',edits:[{path:'index.ts',old:'missing',new:'one'}]};
   answers.push(...[
     {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
-    {criteria:['both'],files,split:true},{files:['index.ts']},{files:['extra.ts']},{files:['index.ts']},
+    {criteria:['both'],files,split:true},...additional.map(path=>({files:[path]})),
     bad,bad,{summary:'both',edits:[{path:'index.ts',old:'initial',new:'one'},{path:'extra.ts',old:'untouched',new:'two'}]},
     pass,pass
   ].map(x=>JSON.stringify(x)));
@@ -870,11 +872,34 @@ test('factory keeps a connected assignment together across switches and setbacks
   const done=await until(j.id,j=>j.state==='merged');
   const devs=calls.map(c=>JSON.parse(c.messages[1].content)).filter(d=>d.specialist?.startsWith('developer'));
   assert.equal(devs.length,6);
-  for(const d of devs)assert.deepEqual(Object.keys(d.context.files).sort(),[...files].sort());
+  for(const [i,d] of devs.entries()){
+    assert.deepEqual(Object.keys(d.context.files).sort(),[...files,...additional.slice(0,i)].sort());
+  }
+  assert.equal(done.history.filter((e:any)=>e.text==='Уточнил набор файлов.').length,2);
+  assert.equal(done.history.filter((e:any)=>e.text==='Зафиксировал общий набор файлов для разработчика.').length,1);
   assert.deepEqual(done.adaptation.parts,[]);
   assert.ok(devs.every(d=>d.specialist==='developer'));
   assert.equal(git('show',done.merged+':index.ts'),'one');
   assert.equal(git('show',done.merged+':extra.ts'),'two');
+  assert.equal(answers.length,0);
+});
+
+test('factory rejects reordered and partial file requests without counting context switches',async t=>{
+  const {answers,request,until,git}=await developmentFixture(t);
+  const pass={verdicts:[true],reason:'ok'};
+  answers.push(...[
+    {title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}},
+    {criteria:['update index'],files:['index.ts','extra.ts']},
+    {files:['extra.ts','index.ts']},{files:['index.ts']},
+    {summary:'fixed',edits:[{path:'index.ts',old:'initial',new:'fixed'}]},pass,pass,
+  ].map(x=>JSON.stringify(x)));
+  const team=await request('api/factories/create',{message:'build a software team'});
+  const job=await request('api/factories/start',{team:team.id,message:'update index'});
+  const done=await until(job.id,j=>j.state==='merged');
+  const repeats=done.history.filter((e:any)=>e.kind==='retry'&&e.text.includes('Повторный запрос тех же файлов'));
+  assert.equal(repeats.length,2);
+  assert.ok(!done.history.some((e:any)=>e.text==='Уточнил набор файлов.'));
+  assert.equal(git('show',done.merged+':index.ts'),'fixed');
   assert.equal(answers.length,0);
 });
 
