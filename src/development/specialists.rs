@@ -38,7 +38,7 @@ const SKILLS: &[(&str, &str)] = &[
 ];
 pub(super) fn catalog() -> V {
     json!({"skills":SKILLS.iter().map(|(id,_)|id).collect::<Vec<_>>(),"tools":TOOLS,
-        "rules":"Select 1-4 skills. Include read_file. Only developer must have edit or write_file. Other roles are read-only. max_turns 2-32, max_tools 1-48. No other settings.",
+        "rules":"Select 1-4 skills. Include read_file. Only developer must have edit or write_file. Other roles are read-only. max_turns 2-42 (default developer 42), max_tools 1-48. No other settings.",
         "example":{"skills":["review","testing"],"tools":["read_file","grep_search"],"max_turns":10,"max_tools":12}})
 }
 
@@ -51,7 +51,7 @@ pub(crate) struct Setup {
     pub max_tools: u8,
 }
 impl Setup {
-    pub(super) const MAX_TURNS: u8 = 32;
+    pub(super) const MAX_TURNS: u8 = 42;
     pub(super) const MAX_TOOLS: u8 = 48;
     pub(crate) fn standard(role: &str) -> Self {
         let skills = match role {
@@ -71,7 +71,7 @@ impl Setup {
                 .filter(|&&t| writer || !matches!(t, "edit" | "write_file"))
                 .map(|&s| s.to_string())
                 .collect(),
-            max_turns: if writer { 24 } else { 12 },
+            max_turns: if writer { Self::MAX_TURNS } else { 12 },
             max_tools: if writer { 32 } else { 16 },
         }
     }
@@ -190,6 +190,7 @@ mod tests {
         let profiles = provision(&roles, BTreeMap::from([("tester".into(), tester.clone())]))?;
         assert_eq!(profiles["tester"], tester);
         assert!(profiles["developer"].writes());
+        assert_eq!(profiles["developer"].max_turns, 42);
         assert_eq!(tester.instructions().as_array().unwrap().len(), 2);
         let mut plan = json!({"specialists":[{"title":"UX","instructions":"Review accessibility","setup":tester}]});
         assert_eq!(guests(&plan)?[0].setup, tester);
@@ -197,7 +198,7 @@ mod tests {
             ("tools", json!(["read_file", "write_file"])),
             ("tools", json!(["read_file", "run_shell_command"])),
             ("skills", json!(["../local"])),
-            ("max_turns", json!(33)),
+            ("max_turns", json!(43)),
             ("max_tools", json!(0)),
             ("bin", json!("untrusted")),
         ] {
