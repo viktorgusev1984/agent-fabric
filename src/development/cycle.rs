@@ -66,6 +66,7 @@ impl Job {
             self.history.last_mut().unwrap()["kind"] = json!("rework");
         }
         if let Some(key) = rejection {
+            let contract = repair::contract(self);
             let event = self.history.last_mut().unwrap();
             event["rejection"] = json!(key);
             // Snapshot the rejected revision before a replan replaces the criteria.
@@ -74,7 +75,7 @@ impl Job {
                 self.requirements.get(index).map(|text| json!({"number":index+1,"text":text}))
             }).collect();
             event["finding"] = json!({
-                "stage":stage,"base":self.base,"tree":self.tree,
+                "stage":stage,"base":self.base,"tree":self.tree,"contract":contract,
                 "evaluator":self.evaluator,"criteria":criteria,
                 "files":self.files
             });
@@ -1034,6 +1035,15 @@ pub(super) fn step(
         .filter(|e| e["target"] == json!(j.stage)) {
         request["lead_guidance"] = event["guidance"].clone();
     }
+    if matches!(j.stage, Develop | Test | Critic)
+        && let Some(context) = repair::context(j)
+    {
+        request["repair"] = context;
+        if j.stage == Develop && j.adaptation.awaiting_lead {
+            repair::review(t, j, w, db, meter, &request)?;
+            request["repair"] = repair::context(j).unwrap_or_default();
+        }
+    }
     let ask_role =
         |role: &str, instruction: &str, context: V, project: Option<&tempfile::TempDir>| {
             let mut data =
@@ -1692,6 +1702,61 @@ mod tests {
             "pr": null
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn repair_reports_survive_recovery_but_not_new_contracts() {
+        let mut j = sample_job();
+        j.base = "base".into();
+        j.requirements = vec!["compare totals".into(), "validate inputs".into()];
+        for (tree, index) in [("a", 0), ("b", 1), ("c", 1)] {
+            j.stage = Critic;
+            j.tree = tree.into();
+            j.return_with_evidence("critic", tree, &[index]);
+            j.adaptation.setbacks = 0;
+            match tree {
+                "a" => assert!(repair::context(&j).is_none()),
+                "b" => assert_eq!(repair::context(&j).unwrap()["repeated"], json!([])),
+                _ => assert_eq!(repair::context(&j).unwrap()["repeated"], json!([2])),
+            }
+        }
+        let id = repair::contract(&j);
+        j.history.push(json!({"kind":"boundary_review","contract":id,"cases":[]}));
+        j.history.push(json!({"role":"owner","kind":"recommendation"}));
+        let ctx = repair::context(&j).unwrap();
+        assert_eq!(ctx["cases"], json!([]));
+        assert_eq!(ctx["reports"].as_array().unwrap().len(), 3);
+        j.base = "new".into();
+        assert!(repair::context(&j).is_none());
+        j.base = "base".into();
+        j.files.reverse();
+        assert!(repair::context(&j).is_none());
+        j.files.reverse();
+        j.requirements[0] = "changed".into();
+        assert!(repair::context(&j).is_none());
+        j.requirements[0] = "compare totals".into();
+        j.history.push(json!({"role":"owner","kind":"clarification"}));
+        assert!(repair::context(&j).is_none());
+    }
+
+    #[test]
+    fn repair_reports_are_bounded_and_count_each_tree_once() {
+        let mut j = sample_job();
+        j.base = "base".into();
+        j.requirements = vec!["check dates".into()];
+        for i in 0..14 {
+            j.stage = Test;
+            j.tree = format!("tree{}", i / 2);
+            j.return_with_evidence("tester", &format!("{i} {}", "я".repeat(900)), &[0]);
+            if i == 1 {
+                assert!(repair::context(&j).is_none());
+            }
+        }
+        let ctx = repair::context(&j).unwrap();
+        assert_eq!(ctx["reports"].as_array().unwrap().len(), 5);
+        let reason = ctx["reports"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("13 "));
+        assert_eq!(reason.chars().count(), 520);
     }
 
     // Изолированный процесс позволяет подменить только транспорт Git, не

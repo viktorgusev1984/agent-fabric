@@ -368,7 +368,7 @@ export function liveDetail(signal?:Signal){
   return [action,count,retry?.turn===s.turns?retry.reason:'',updated].filter(Boolean).join(' · ');
 }
 export function liveAction(c:Card,j:Job,signal?:Signal){
-  if(j.state!=='running'||c.state!=='active'||(c.status!=='В работе'&&!(signal&&c.status==='↻ Повтор')))return c.status;
+  if(j.state!=='running'||c.state!=='active'||(c.status!=='В работе'&&!(signal&&['↻ Повтор','Проверяет границы'].includes(c.status))))return c.status;
   if(signal){
     const tool=signal.session?.tools.at(-1);
     if(signal.phase==='retrying')return 'Повторяет запрос'+(signal.session?.retries?' №'+signal.session.retries:'');
@@ -543,7 +543,9 @@ export function graph(roles:string[],j?:Job):Card[][] {
   const frame=j?.timeline?.at(-1);
   const returning=movement(frame)==='rework'&&j?.state==='running';
   const recipients=returning&&frame?recipientsFor(frame):undefined;
-  const revision=j?.stage==='develop'?j.workers?.revision?.find(w=>w.key==='lead'):undefined;
+  const revisions=j?.stage==='develop'?j.workers?.revision:undefined;
+  const revision=revisions?.find(w=>w.key==='lead');
+  const boundary=revisions?.find(w=>w.key==='tester');
   const active=!j?-1:['merged','ready'].includes(j.state)?6:column(j.stage);
   function card(i:number,key:string,title:string,files:string[]=[],worker?:string):Card {
     let status=j?'Ожидает':'По плану',state='';
@@ -581,7 +583,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
     const status=passed?'passed':a?.failed?.includes(i)?'failed':a?.running?.includes(i)?'running':'waiting';
     return parts.length===1?card(1,'developer','Разработчик',files,status):
       card(1,'developer#'+n,'Разработчик '+n,files,status);
-  }):[card(1,'developer','Разработчик',j?.files,returning||revision?'waiting':undefined)];
+  }):[card(1,'developer','Разработчик',j?.files,returning||revision||boundary?'waiting':undefined)];
   // Recovery takes place during development. Do not mark the later test
   // or approval stages complete when a temporary specialist participates.
   const recovery=j?.stage==='develop'?j.workers?.recovery:undefined;
@@ -597,6 +599,7 @@ export function graph(roles:string[],j?:Job):Card[][] {
       if(c.state)return;
       const parents=a?.depends_on?.[i]?.filter(n=>!a.completed?.includes(n-1))??[];
       if(active===0)c.waitReason=assigned?'Ждёт входной проверки':'Ждёт плана';
+      else if(boundary)c.waitReason='Ждёт проверки границ';
       else if(nextRound)c.waitReason='До раунда '+nextRound;
       else if(revision||recipients?.includes('lead')||recovery?.some(w=>w.key==='lead'&&w.status==='running'))c.waitReason='Ждёт решения руководителя';
       else if(recovery?.length){
@@ -667,6 +670,11 @@ export function graph(roles:string[],j?:Job):Card[][] {
     workers('check',[card(2,'system','Общие проверки')]),
     workers('test',[card(3,'tester','Тестировщик')]),
     workers('critic',reviewers),[card(5,'github',result)]];
+  if(boundary){
+    const tester=card(1,'tester','Тестировщик',[],boundary.status);
+    if(tester.state==='active')tester.status='Проверяет границы';
+    rows[3]=[tester];
+  }
   if(merged)rows[5][0].status=observed(j?.observation);
   const requester=j?.workers?.consultation?.[0]?.requester;
   if(requester&&j?.state==='running'){

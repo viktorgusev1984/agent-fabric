@@ -255,17 +255,22 @@ fn draft_ranges(edit: &V) -> Vec<V> {
     ranges
 }
 
-#[derive(Debug)]
 pub(super) struct DraftSaved {
-    files: usize,
+    pub edits: Vec<V>,
     pub changed: bool,
+}
+// Diagnostics must never contain a source file, even for debug formatting.
+impl std::fmt::Debug for DraftSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 impl std::fmt::Display for DraftSaved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.files == 0 {
+        if self.edits.is_empty() {
             return f.write_str("Черновик возвращён к исходной версии");
         }
-        write!(f, "Сохранён черновик, файлов {}", self.files)
+        write!(f, "Сохранён черновик, файлов {}", self.edits.len())
     }
 }
 
@@ -316,7 +321,7 @@ pub(super) fn write(
             if draft.is_empty() && !changed {
                 return Err(e);
             }
-            return Err(e.context(DraftSaved { files: draft.len(), changed }));
+            return Err(e.context(DraftSaved { edits: draft.clone(), changed }));
         }
         result => result?,
     };

@@ -1924,6 +1924,7 @@ pub(super) fn recover(
     j.save(db)?;
     let sources = std::sync::OnceLock::new();
     let advice = j.recommendation().map(str::to_owned);
+    let repair = repair::context(j);
     let desk = consultation::Desk::new(t, j, meter);
     let result = plan.observed_attempt(
         t,
@@ -1931,9 +1932,14 @@ pub(super) fn recover(
         &feedback,
         &|_, rule, data, report| {
             let mut advised;
-            let data = if let Some(note) = &advice {
+            let data = if advice.is_some() || repair.is_some() {
                 advised = data.clone();
-                advised["owner_advice"] = json!(note);
+                if let Some(note) = &advice {
+                    advised["owner_advice"] = json!(note);
+                }
+                if let Some(context) = &repair {
+                    advised["repair"] = context.clone();
+                }
                 &advised
             } else {
                 data
