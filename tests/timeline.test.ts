@@ -843,3 +843,22 @@ test('queue identifies capacity and the file owner without hiding pauses',()=>{
   assert.match(label(task),/src\/a\.ts.*#abcdef/);
   assert.equal(label({...task,state:'paused'}),label({...base,state:'paused'}));
 });
+
+test('live shows the change of approach, the specialist and the advice in replay',()=>{
+  const choosing={...job,...frame,workers:{advisory:[{key:'lead',status:'running'}]}};
+  const rows=graph(roles,choosing);
+  assert.equal(rows[0][0].status,'Меняет подход');
+  assert.equal(rows[1][0].waitReason,'Ждёт разбора');
+  const invitation={role:'lead',recipient:'advisor#recovery',kind:'strategy_selected',title:'Диагностика',text:'why?'};
+  const investigating={...choosing,history:[invitation],workers:{advisory:[{key:'advisor#recovery',status:'running'}]}};
+  const [lead,advisor]=graph(roles,investigating)[0];
+  assert.equal(lead.status,'Ждёт рекомендацию');
+  assert.equal(advisor.title,'Диагностика');
+  assert.equal(advisor.state,'active');
+  assert.ok(advisor.invited);
+  const advice={role:'advisor#recovery',recipient:'developer',kind:'specialist_advice',text:'step'};
+  const done={...investigating,workers:{},history:[invitation,advice]};
+  assert.equal(graph(roles,done)[0][1].state,'passed');
+  assert.deepEqual(cardEvents(done,'advisor#recovery',0),[invitation,advice]);
+  assert.deepEqual(cardEvents(done,'developer',1),[advice]);
+});

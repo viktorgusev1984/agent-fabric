@@ -242,7 +242,7 @@ impl Event {
 enum Handoff {
     Route(Decision),
     Reassign,
-    Pause(String),
+    Pause(String, String),
 }
 
 // One lead at a time even when several independent workers ask concurrently.
@@ -447,8 +447,8 @@ impl<'a> Desk<'a> {
                 let reason = response.as_ref().err()
                     .map(|e| timeline::diagnostic("model", e))
                     .unwrap_or_else(|| "Повторный вопрос исполнителя".into());
-                self.redirect.set(Handoff::Pause(format!(
-                    "{key}. {reason} после двух консультаций. Нужна рекомендация владельца."
+                self.redirect.set(Handoff::Pause(key.into(), format!(
+                    "{key}. {reason} после двух консультаций."
                 ))).unwrap();
                 bail!("Исполнитель не смог продолжить после двух рекомендаций");
             }
@@ -548,9 +548,17 @@ impl<'a> Desk<'a> {
                     }
                 }
             }
-            Some(Handoff::Pause(message)) => {
-                j.state = "paused".into();
-                j.log("system", &message);
+            Some(Handoff::Pause(key, message)) => {
+                if current.as_ref().is_none_or(|plan| plan.has_followup_attempt())
+                    && advisory::stalled(j, &key, &message)
+                {
+                    if current.is_some() {
+                        j.recovery = current;
+                    }
+                } else {
+                    j.state = "paused".into();
+                    j.log("system", &format!("{message} Нужна рекомендация владельца."));
+                }
             }
             None => return false,
         }

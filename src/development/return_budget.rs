@@ -6,6 +6,9 @@ pub(super) fn default_limit() -> usize {
 
 impl Job {
     pub(super) fn configure_returns(&mut self, body: &V) -> Result<()> {
+        if let Some(value) = body.get("adaptive_recovery") {
+            self.adaptive_recovery = value.as_bool().context("Укажите режим восстановления")?;
+        }
         if let Some(value) = body.get("return_limit") {
             let limit = value
                 .as_u64()
@@ -18,7 +21,7 @@ impl Job {
 
     // Only an owner's message opens another window. Replanning, new trees,
     // successful intermediate checks and replacement workers do not.
-    fn returns(&self) -> impl Iterator<Item = &V> {
+    pub(super) fn returns(&self) -> impl Iterator<Item = &V> {
         self.history
             .iter()
             .rev()
@@ -32,6 +35,9 @@ impl Job {
     }
 
     pub(super) fn needs_owner(&self) -> bool {
+        if self.history.last().is_some_and(|e| e["kind"] == "advisory_question") {
+            return true;
+        }
         self.improvement.is_none()
             && !matches!(self.stage, Stage::Publish | Stage::Merge)
             && self.returns().count() >= self.return_limit
@@ -66,6 +72,7 @@ impl Job {
     pub(super) fn show_returns(&self, view: &mut V) {
         if self.improvement.is_some() {
             view.as_object_mut().unwrap().remove("return_limit");
+            view.as_object_mut().unwrap().remove("adaptive_recovery");
             return;
         }
         view["returns_used"] = json!(self.returns().count());

@@ -80,7 +80,7 @@ impl Job {
                 "files":self.files
             });
         }
-        if repeated {
+        if repeated && !advisory::needed(self) {
             self.state = "paused".into();
             self.log("system", "Те же изменения повторно отклонены по той же причине. Уточните задачу или проверьте условия приёмки.");
         }
@@ -614,6 +614,15 @@ fn review_return(
     Ok(())
 }
 
+#[derive(Debug)]
+struct RepeatedFiles;
+impl std::fmt::Display for RepeatedFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Повторный запрос тех же файлов")
+    }
+}
+impl std::error::Error for RepeatedFiles {}
+
 fn select_files(
     j: &mut Job,
     paths: &[String],
@@ -634,7 +643,7 @@ fn select_files(
         );
         return Ok(());
     }
-    ensure!(combined != j.files, "Повторный запрос тех же файлов");
+    ensure!(combined != j.files, RepeatedFiles);
     ensure!(combined.len() <= 24, "Слишком много запрошенных файлов");
     j.files = combined;
     j.adaptation.switches += 1;
@@ -755,6 +764,7 @@ fn develop(
             BTreeMap::new()
         };
         let desk = Desk::new(t, j, meter);
+        let mut repeated_files = false;
         let mut handoffs = vec![];
         let mut unavailable = false;
         std::thread::scope(|scope| -> Result<()> {
@@ -853,6 +863,7 @@ fn develop(
                     Ok(())
                 });
                 if let Err(e) = result {
+                    repeated_files |= e.is::<RepeatedFiles>();
                     w.git(&["read-tree", &j.tree], "")?;
                     if split {
                         j.adaptation.failed.push(i);
@@ -901,6 +912,9 @@ fn develop(
                 bail!("{}", joined_errors)
             }
             j.rework("system", &joined_errors);
+            if repeated_files {
+                j.history.last_mut().unwrap()["repeated_files"] = json!(true);
+            }
             return Ok(());
         }
         if !split && (j.adaptation.switches > 0 || j.adaptation.context_limited) {
@@ -918,9 +932,12 @@ fn develop(
             .take_while(|e| e["role"] != "owner" || e["kind"] == "recommendation")
             .any(|e| e["kind"] == "empty_patch");
         if retried {
-            j.state = "paused".into();
             j.adaptation.restart();
-            j.log("system", "Пауза · После пересмотра плана исполнители повторно не внесли изменений");
+            let reason = "После пересмотра плана исполнители повторно не внесли изменений";
+            if !advisory::stalled(j, "developer", reason) {
+                j.state = "paused".into();
+                j.log("system", &format!("Пауза · {reason}"));
+            }
             return Ok(());
         }
         j.feedback =
@@ -1069,6 +1086,9 @@ pub(super) fn step(
             repair::review(t, j, w, db, meter, &request)?;
             request["repair"] = repair::context(j).unwrap_or_default();
         }
+    }
+    if advisory::needed(j) || j.workers.contains_key("advisory") {
+        return advisory::run(t, j, w, db, &request, meter);
     }
     let ask_role =
         |role: &str, instruction: &str, context: V, project: Option<&tempfile::TempDir>| {
@@ -1329,6 +1349,13 @@ pub(super) fn step(
                         key.as_str()
                     };
                     let mut context = json!({"parts":j.adaptation.parts,"patch":diff,"check_exit":0,"check_output":j.tests});
+                    if let Some(advice) = j.history.last().filter(|e| {
+                        e["kind"] == "specialist_advice" && e["recipient"] == key.as_str()
+                    }) {
+                        context["specialist_advice"] = json!({
+                            "approach":advice["approach"], "recommendation":advice["text"]
+                        });
+                    }
                     if let Some(reason) = review_reason(j) {
                         context["previous_rejection"] = json!(reason.chars().take(1200).collect::<String>());
                     }
@@ -1670,6 +1697,35 @@ mod tests {
         assert_eq!(finding["stage"], "critic");
         assert_eq!(finding["tree"], "original");
         assert_eq!(finding["criteria"], json!([{"number":2,"text":"limit ordinary jobs"}]));
+        Ok(())
+    }
+
+    #[test]
+    fn change_strategy_once_per_owner_reply_below_the_hard_limit() -> Result<()> {
+        let mut j = sample_job();
+        assert!(!j.adaptive_recovery); // old saved job
+        assert!(j.configure_returns(&json!({"adaptive_recovery":1})).is_err());
+        j.configure_returns(&json!({"adaptive_recovery":true}))?;
+        j.tree = "draft".into();
+        j.stage = Test;
+        j.rework("tester", "missing zero");
+        assert!(!advisory::needed(&j));
+        j.stage = Test;
+        j.rework("tester", "missing zero");
+        assert_ne!(j.state, "paused");
+        assert!(advisory::needed(&j));
+        j.return_limit = 2;
+        assert!(j.needs_owner());
+        assert!(!advisory::needed(&j));
+        j.return_limit = 5;
+        j.history.push(json!({"role":"lead","kind":"strategy_started"}));
+        let mut restored: Job = serde_json::from_value(json!(j))?;
+        assert!(!advisory::needed(&restored));
+        restored.log("owner", "new evidence");
+        assert!(!advisory::needed(&restored));
+        restored.rework("tester", "one");
+        restored.rework("critic", "two");
+        assert!(advisory::needed(&restored));
         Ok(())
     }
 

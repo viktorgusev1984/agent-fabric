@@ -3,6 +3,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 pub(crate) mod activity;
 mod adaptation;
+mod advisory;
 mod admission;
 pub(crate) mod analytics;
 mod budget;
@@ -170,6 +171,9 @@ struct Job {
     setbacks_total: usize,
     #[serde(default = "return_budget::default_limit")]
     return_limit: usize,
+    // Preserve the spending policy of jobs saved before this option existed.
+    #[serde(default)]
+    adaptive_recovery: bool,
     id: String,
     #[serde(default)]
     policy: String,
@@ -240,6 +244,7 @@ impl Job {
             patch: None,
             setbacks_total: 0,
             return_limit: return_budget::default_limit(),
+            adaptive_recovery: true,
             id: uuid::Uuid::new_v4().simple().to_string(),
             adaptation: adaptation::Adaptation {
                 experience: adaptation::Experience::load(f, &scope),
@@ -290,7 +295,7 @@ impl Job {
         ensure!(self.state == "paused", "Задача не на паузе");
         ensure!(
             !self.needs_owner() || body.get("message").is_some(),
-            "Бюджет возвратов исчерпан. Уточните ожидаемый результат перед продолжением."
+            "Уточните ожидаемый результат перед продолжением."
         );
         if body.get("message").is_some() {
             ensure!(
@@ -307,7 +312,7 @@ impl Job {
             self.log("owner", &note);
             self.history.last_mut().unwrap()["kind"] = json!("recommendation");
         } else {
-            ensure!(body.get("return_limit").is_none(), "Для смены лимита нужна рекомендация");
+            ensure!(body.get("return_limit").is_none() && body.get("adaptive_recovery").is_none(), "Для смены настроек восстановления нужна рекомендация");
         }
         self.workers.remove("consultation");
         self.recovery = self.recovery.take()
@@ -1011,7 +1016,7 @@ pub fn tools() -> V {
             "start",
             "Start a separate job, even when other jobs in this project are open. Explain the selected project merge policy before starting. For bug fixes use category fix and a project fix_check ID agreed with the owner. Never substitute an independent check without consent. Publication opens a GitHub PR. Only local or github mode allows automatic merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
-            "project category fix_check specification part rev return_limit",
+            "project category fix_check specification part rev return_limit adaptive_recovery",
         ),
         (
             "prepare",
@@ -1041,7 +1046,7 @@ pub fn tools() -> V {
             "message",
             "Append owner clarification, replan and resume the job using the latest revision.",
             "job rev message",
-            "return_limit",
+            "return_limit adaptive_recovery",
         ),
         (
             "stop",
@@ -1051,9 +1056,9 @@ pub fn tools() -> V {
         ),
         (
             "resume",
-            "Resume the saved stage. When needs_clarification is true, the owner must provide a message. Changing return_limit also requires a message.",
+            "Resume the saved stage. When needs_clarification is true, the owner must provide a message. Changing return_limit or adaptive_recovery also requires a message.",
             "job rev",
-            "message return_limit",
+            "message return_limit adaptive_recovery",
         ),
     ] {
         let keys = required.split_whitespace().collect::<Vec<_>>();
@@ -1064,6 +1069,8 @@ pub fn tools() -> V {
         {
             if key == "return_limit" {
                 props[key] = json!({"type":"integer","minimum":1,"maximum":100,"description":"Pause for owner clarification on this many returns since the last owner message. Defaults to 3 on start."});
+            } else if key == "adaptive_recovery" {
+                props[key] = json!({"type":"boolean","description":"Let the lead change strategy and invite a read-only specialist once before a pause. Enabled for new tasks."});
             } else if key == "spec" {
                 props[key] = json!({"type":"object","required":["goal","scope"],"additionalProperties":true});
             } else if key == "roles" {
