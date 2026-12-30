@@ -2558,7 +2558,9 @@ assert.equal(option('--approval-mode'),role==='developer'?'auto-edit':'default')
 for(const name of ['read_file','grep_search','glob','edit','write_file','run_shell_command']){
   assert.equal(args.includes(name),!tools.includes(name));
 }
-emit({type:'system',subtype:'init',model:'local',tools});
+const resumed=args.includes('--resume');
+const session_id=args[args.indexOf(resumed?'--resume':'--session-id')+1];
+emit({type:'system',subtype:'init',model:'local',tools,session_id});
 const assistant=b=>emit({type:'assistant',message:{model:'local',content:[b]}});
 let turns=1;
 function call(name,missing=false){
@@ -2597,7 +2599,8 @@ const result=asking?JSON.stringify({ask_lead:'Which file?'})
   :lead?JSON.stringify(${JSON.stringify(plan)}):writer?JSON.stringify({summary:'Fixed addition',save_project_memory:'index.ts owns addition.'}):JSON.stringify({verdicts:[true],reason:'checked'});
 assistant({type:'text',text:result});
 emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_denials:[],result,
-  usage:{input_tokens:100,cache_read_input_tokens:50,output_tokens:8}});
+  usage:resumed?{input_tokens:200,cache_read_input_tokens:100,output_tokens:16}
+    :{input_tokens:100,cache_read_input_tokens:50,output_tokens:8}});
 `);
   const {request,until,git,policy}=await developmentFixture(t,['/bin/sh','-c','cat index.ts && grep -q fixed index.ts'],[],undefined,settings.FABRIC_CLIENTS_FILE);
   const project=JSON.parse(readFileSync(policy,'utf8'));
@@ -2649,7 +2652,9 @@ const mode=${JSON.stringify(scenario)}, invalid=mode==='invalid examples';
 const recurring=mode==='recurring criteria'||invalid;
 const repair=a.task?.repair??a.repair;
 const vector={criterion:1,input:'upper bound',expected:'fixed'};
-emit({type:'system',subtype:'init',model:'local',tools});
+const resumed=args.includes('--resume');
+const session_id=args[args.indexOf(resumed?'--resume':'--session-id')+1];
+emit({type:'system',subtype:'init',model:'local',tools,session_id});
 let turns=1;
 function call(name){
   const id=String(turns++);
@@ -2768,7 +2773,25 @@ if(option('--max-tool-calls')===0){
 const {assignment,tools,limits}=JSON.parse(input),role=assignment.specialist;
 assert.equal(option('--max-tool-calls'),limits.max_tools);
 assert.equal(option('--max-session-turns'),limits.max_turns);
-emit({type:'system',subtype:'init',model:'local',tools});
+const resumed=args.includes('--resume');
+const session_id=args[args.indexOf(resumed?'--resume':'--session-id')+1];
+emit({type:'system',subtype:'init',model:'local',tools,session_id});
+assert.equal(args.includes('--session-id'),!resumed);
+assert.ok(!args.includes('--continue'));
+assert.match(session_id,/^[0-9a-f-]{36}$/);
+if(role==='developer'||role==='tester'){
+  const record=${JSON.stringify(gate)}+role;
+  if(assignment.lead_reply){
+    const original=JSON.parse(fs.readFileSync(record,'utf8'));
+    const reuse=role!=='developer'||!${retry};
+    assert.equal(resumed,reuse);
+    assert.equal(session_id===original.id,reuse);
+    if(reuse)assert.equal(process.cwd(),original.path);
+  }else{
+    assert.ok(!resumed);
+    fs.writeFileSync(record,JSON.stringify({id:session_id,path:process.cwd()}));
+  }
+}else assert.ok(!resumed);
 const assistant=b=>emit({type:'assistant',message:{model:'local',content:[b],
   usage:b.id==='1'?{prompt_tokens:40,prompt_cache_hit_tokens:15,completion_tokens:3}
     :{input_tokens:40,cache_read_input_tokens:15,output_tokens:3}}});
@@ -2802,11 +2825,10 @@ if(role==='lead'){
     }else if(${retry}){
       assert.equal(limit,undefined);
       assert.equal(assignment.context.retry.retries,3);
-      assert.equal(assignment.context.resume.fresh_session,true);
-      assert.equal(assignment.context.resume.previous_tool_outputs,false);
+      assert.deepEqual(assignment.context.resume,{default:'continue',choices:['continue','new']});
       assert.equal(assignment.context.retry.recent_calls.at(-1).name,'edit');
       assert.match(assignment.context.question,/Ошибка соединения/);
-      result=JSON.stringify({action:'advise',message:'Verify the draft'});
+      result=JSON.stringify({action:'advise',session:'new',message:'Verify the draft'});
     }else{
       assert.equal(limit.exhausted,'turns');
       assert.equal(limit.max_turns,2);
@@ -2821,7 +2843,7 @@ if(role==='lead'){
     assert.equal(limit.ceiling.max_turns,42);
     result=JSON.stringify(!previous||${pause}
       ?{action:'advise',message:'Focus on index.ts'}
-      :{action:'increase',max_tools:3,message:'Check both files'});
+      :{action:'increase',max_tools:3,session:'continue',message:'Check both files'});
   }
 }else if(role==='developer'){
   if(!assignment.lead_reply){
@@ -2894,6 +2916,10 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   const done=await until(job.id,j=>j.state===(pause?'paused':'merged'));
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
   const dev=ops.filter((o:any)=>o.role==='developer');
+  assert.equal(!!dev[1].session.resumed,!retry);
+  assert.equal(done.history.find(e=>e.kind==='consultation'&&e.recipient==='developer').session,retry?'new':'continue');
+  // On resume, ignore the CLI's cumulative result and charge just two fresh turns.
+  assert.deepEqual([dev[1].input_tokens,dev[1].cached_tokens,dev[1].output_tokens],retry?[100,50,8]:[80,30,6]);
   assert.deepEqual(dev.map(o=>o.session.setup.max_turns),retry||blocked?[4,4]:[2,5]);
   assert.deepEqual(dev[0].session.usage_by_turn.map(u=>[u.turns,u.tokens,u.cached_tokens]),
     blocked?[[1,43,15],[2,43,15],[3,43,15]]:[[1,43,15],[2,43,15]]);
@@ -2925,6 +2951,7 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
     assert.deepEqual(dev[0].session.tools.map(x=>x.turn),[1,2]);
   }
   const reviews=ops.filter((o:any)=>o.role==='tester');
+  assert.deepEqual(reviews.map(o=>!!o.session.resumed),[false,true,true]);
   assert.deepEqual(reviews.map(o=>o.session.setup.max_tools),[1,1,pause?1:3]);
   assert.equal(reviews[0].error,'Исчерпан лимит вызовов инструментов');
   assert.deepEqual([reviews[0].input_tokens,reviews[0].cached_tokens,reviews[0].output_tokens,reviews[0].tokens],[80,30,6,86]);

@@ -1985,7 +1985,7 @@ pub(super) fn recover(
                     .map(serde_json::from_value)
                     .transpose()?
                     .unwrap_or_else(|| t.setup(role));
-                desk.run(&key, setup, data.clone(), context, (role == "developer" && meter.native(model)).then_some(w), |event| report(Event::Consultation(event)), |data, setup| {
+                desk.run(&key, setup, data.clone(), context, (role == "developer" && meter.native(model)).then_some(w), |event| report(Event::Consultation(event)), |data, setup, conversation| {
                     if meter.native(model) {
                         if role == "developer" {
                             developer::write(
@@ -1995,9 +1995,10 @@ pub(super) fn recover(
                                 "Complete only your assigned work.",
                                 context.context("Нет снимка проекта для разработки")?,
                                 &mut draft,
+                                conversation,
                             )
                         } else {
-                            developer::inspect(model, setup, data, rule, directory)
+                            developer::inspect_in(model, setup, data, rule, directory, conversation)
                         }
                     } else {
                         developer::single(model, setup, data, rule, directory)

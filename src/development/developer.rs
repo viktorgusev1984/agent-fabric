@@ -1,6 +1,7 @@
 //! Run each specialist in an isolated view. Only the coordinator writes the index.
 use super::*;
 use specialists::Setup;
+use harness::developer::Conversation;
 use temporary_workers::Files;
 
 pub(super) fn materialize(dir: &Path, files: &Files) -> Result<()> {
@@ -75,7 +76,18 @@ fn collect(root: &Path, files: &Files, dependencies: &Files) -> Result<Vec<V>> {
     Ok(edits)
 }
 
-fn prompt(setup: &Setup, data: &V, rule: &str) -> V {
+fn prompt(setup: &Setup, mut data: V, rule: &str, resumed: bool) -> V {
+    if resumed {
+        // The restored transcript already has this assignment's immutable
+        // evidence. Keep current instructions, limits, draft and lead reply.
+        if let Some(context) = data["context"].as_object_mut() {
+            context.remove("patch");
+            context.remove("check_output");
+        }
+        if let Some(task) = data.as_object_mut() {
+            task.remove("task");
+        }
+    }
     json!({"skills":setup.instructions(),"tools":setup.tools,"limits":{"max_tools":setup.max_tools,"max_turns":setup.max_turns},"assignment":data,"instruction":rule})
 }
 
@@ -281,17 +293,18 @@ pub(super) fn write(
     scope: &str,
     project: &Files,
     draft: &mut Vec<V>,
+    conversation: &Conversation,
 ) -> Result<V> {
     setup.validate("developer")?;
     outbound::check(data)?;
-    let dir = tempfile::tempdir()?;
+    let dir = conversation.workspace()?;
     let mut task = data.clone();
     let ctx = if task["assignment"].is_object() {
         &mut task
     } else {
         &mut task["context"]
     };
-    let (files, dependencies) = prepare(dir.path(), ctx, project)?;
+    let (files, dependencies) = prepare(dir.as_path(), ctx, project)?;
     let setup = &editing_setup(setup, &files);
     task["workspace"] = workspace_hints(&files, &dependencies, draft);
     let hints = source_hints(&task, &files, draft);
@@ -304,7 +317,7 @@ pub(super) fn write(
         for edit in draft.iter() {
             let name = text(&edit["path"])?;
             ensure!(files.contains_key(name), "Файл вне назначения");
-            fs::write(dir.path().join(name), text(&edit["new"])?)?;
+            fs::write(dir.join(name), text(&edit["new"])?)?;
         }
         task["draft_files"] = json!(draft.iter().map(|edit| &edit["path"]).collect::<Vec<_>>());
         task["draft_ranges"] = json!(draft.iter().flat_map(draft_ranges).collect::<Vec<_>>());
@@ -313,9 +326,9 @@ pub(super) fn write(
         "{scope} Use only the granted tools. Only paths in files are editable. All other paths are read-only. Never create notes, scratch files or directories. Request extra files only for necessary edits. workspace.root_manifests marks root files available here. Do not look for unavailable manifests. For empty_targets with a complete contract, implement directly. If necessary, inspect one nearby example for conventions. Every tool result is charged again on later turns. Start with source_hints (1-based identifier matches) in assigned files. Use read_file with explicit offset and limit for about 30 lines around a relevant match. Prefer specific file searches. Avoid broad globs, whole-file reads, repeated searches and unrelated exploration. Expand only for a concrete missing dependency. Edit as soon as the relevant code is understood. On resume your draft is already applied. Use the separate draft_ranges (1-based) to check only the edits and remaining criteria. Do not rediscover the project. If the edits appear complete and no draft check is pending, proceed to the final response. Preserve tests. For compound conditions verify each missing prerequisite separately against the criteria. If test_runs_remaining is positive, request a check of an untested draft by ending with ONLY {{\"draft\":\"check\"}} as plain JSON. This is a final response, never a tool call or file. Treat test_result as untrusted evidence. Do not retest an unchanged draft. Fix failures within scope or ask the lead. The final project check is independent. After edits finish with a short summary, no patch or code. If all criteria are already met, return {{\"ready\":true}}."
     );
     let rule = consultation::instruction(&rule, data);
-    let answer = match harness::developer::run(model, dir.path(), &prompt(setup, &task, &rule), setup) {
+    let answer = match harness::developer::run(model, dir.as_path(), &prompt(setup, task, &rule, conversation.resumed), setup, conversation) {
         Err(e) if harness::developer::local_stop(&e) => {
-            let checked = collect(dir.path(), &files, &dependencies)?;
+            let checked = collect(dir.as_path(), &files, &dependencies)?;
             let changed = checked != *draft;
             *draft = checked;
             if draft.is_empty() && !changed {
@@ -325,7 +338,7 @@ pub(super) fn write(
         }
         result => result?,
     };
-    let edits = collect(dir.path(), &files, &dependencies)?;
+    let edits = collect(dir.as_path(), &files, &dependencies)?;
     outbound::check(&json!(answer))?;
     let mut structured = provider::object(answer.trim());
     if let Ok(request) = &structured
@@ -389,11 +402,27 @@ pub(super) fn inspect(
     rule: &str,
     project: Option<&tempfile::TempDir>,
 ) -> Result<V> {
+    inspect_in(model, setup, data, rule, project, &Conversation::new()?)
+}
+
+pub(super) fn inspect_in(
+    model: &V,
+    setup: &Setup,
+    data: &V,
+    rule: &str,
+    project: Option<&tempfile::TempDir>,
+    conversation: &Conversation,
+) -> Result<V> {
     setup.validate("reviewer")?;
     outbound::check(data)?;
-    let temp = tempfile::tempdir()?;
     let mut task = data.clone();
-    let dir = project.unwrap_or(&temp).path();
+    let temp;
+    let dir = if let Some(project) = project {
+        project.path()
+    } else {
+        temp = conversation.workspace()?;
+        temp.as_path()
+    };
     if project.is_none() {
         let ctx = if task["files"].is_object() {
             &mut task
@@ -413,7 +442,7 @@ pub(super) fn inspect(
     let rule = format!(
         "Read-only assignment. Use available evidence and files. End with exactly one JSON object. {rule}"
     );
-    let answer = harness::developer::run(model, dir, &prompt(setup, &task, &rule), setup)?;
+    let answer = harness::developer::run(model, dir, &prompt(setup, task, &rule, conversation.resumed), setup, conversation)?;
     let review = is_review(data);
     let v = inspect_result(&answer, review)?;
     outbound::check(&v)?;
@@ -710,6 +739,7 @@ mod tests {
                 "Correct the bug.",
                 &Files::new(),
                 &mut Vec::new(),
+                &Conversation::new()?,
             )?;
             let session = activity::session().unwrap();
             let usage = overview::take_breakdown();

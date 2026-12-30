@@ -18,6 +18,8 @@ pub(crate) enum Phase {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Session {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resumed: bool,
     pub turns: u64,
     // Per-turn deltas for replay. Only the aggregate is billed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
