@@ -1,4 +1,5 @@
-import {badge,checksTotal,initAnalytics,openStats,renderTask,sessionEstimate,turnDetail} from './analytics.js';
+import {planning} from './planning.js';
+import {badge,checksTotal,contextGrowth,missingUsage,initAnalytics,openStats,renderTask,roleTokenCosts,sessionEstimate,turnDetail} from './analytics.js';
 import {projection,type Report} from './metrics.js';
 import {findingDetails,tune,ruleDetails,roleCounts,sessionCounts,TurnFeed,type TurnEvent,cardEvents,returnedToLead,reworkRoute,latestAssignments,matchesAssignment,assignmentChains,type Link,atFrame,baselineKey,column,phase,planRoute,handoffRows,label,labels,liveHandoff,transition,movement,movementTitle,type Card,type Frame,type Job} from './timeline.js';
 import {observed,pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
@@ -117,6 +118,7 @@ let mode:Mode='current',selected='',cursor=0,timer=0,zoom=100;
 let teams:Team[]=[],recording:Job|undefined;
 const seek=el('seek') as HTMLInputElement;
 const btn=(id:string)=>el(id) as HTMLButtonElement;
+const preparation=planning(request);
 const svg=el('flow').querySelector('svg')!;
 const verticalLayout=matchMedia('(max-width:760px)');
 const motion=matchMedia('(prefers-reduced-motion: reduce)');
@@ -536,13 +538,18 @@ function draw(rows:Card[][],j?:Job){
     existing.forEach(b=>b.remove());
   });
 }
-function turnHistory(box:HTMLElement,session:Card['session'],open=false){
+function turnHistory(box:HTMLElement,session:Card['session'],open=false,partial=false){
   const turns=session?.usage_by_turn;
-  if(!session||!turns?.length)return;
+  if(!session)return;
+  const missing=partial?missingUsage(session.turns,turns):'';
+  if(missing)box.append(node('p',missing));
+  if(!turns?.length)return;
   const history=document.createElement('details');
   history.className='turnHistory';
   history.open=open;
   history.append(node('summary','Расход токенов по ходам · '+turns.length+' из '+session.turns));
+  const growth=contextGrowth(turns);
+  if(growth)history.append(node('p',growth));
   for(const turn of [...turns].reverse()){
     const tools=session.tools.filter(tool=>tool.turn===turn.turns).map(tool=>tool.name+(tool.ok===false?' ×':''));
     history.append(node('p',[turnDetail(turn),tools.join(', ')].filter(Boolean).join(' · ')));
@@ -569,7 +576,8 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   const guest=c.key.startsWith('guest#')?j?.adaptation?.specialists?.[Number(c.key.split('#')[1])-1]:undefined;
   const setup=c.session?.setup??guest?.setup??(mode==='design'?t.setups?.[role]:undefined);
   const notes=j?.project_memory?.saved.filter(n=>n.role===c.key)??[];
-  const key=JSON.stringify([selected,t.id,j?.id,mode,c,snapshot,authors,notes,events.length,calls.length,calls.at(-1),t.roles[role],setup]);
+  const tokenCosts=roleTokenCosts(c.key,stage);
+  const key=JSON.stringify([selected,t.id,j?.id,mode,c,snapshot,authors,notes,events.length,calls.length,calls.at(-1),t.roles[role],setup,tokenCosts]);
   if(box.dataset.key===key&&box.childElementCount)return;
   box.dataset.key=key;
   const threadId=JSON.stringify([j?.id,selected]);
@@ -577,6 +585,7 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   const turnsOpen=box.dataset.thread===threadId&&!!box.querySelector(':scope > details.turnHistory[open]');
   box.dataset.thread=threadId;
   box.replaceChildren(node('strong',c.title+' · '+(c.waitReason??c.status)));
+  if(tokenCosts)box.append(node('p',tokenCosts));
   for(const note of notes)box.append(node('p',(note.source==='merge'?'Опыт после слияния':'Заметка в памяти проекта')+' · '+note.text));
   if(c.consultation){
     const thread=document.createElement('details');
@@ -631,9 +640,10 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   for(const {op,time,iteration} of calls.reverse()){
     const entry=node('details','');
     const name=op.session?'Сеанс агента':op.name==='model'?'Запрос модели':op.name==='diff'?'Проверка патча':op.name==='github'?'GitHub API':op.name==='check'&&op.stage==='develop'?'Проверка черновика':'Проверка проекта';
-    const result=op.ok?(op.name==='model'?'Ответ получен':'Пройдено'):operationError(j,op);
+    const result=op.ok?(op.name==='model'?'Ответ получен':'Пройдено'):operationError(j,op,time);
     const incident=op.session?.incidents?.filter(e=>e.kind==='tool_error').at(-1);
-    const issue=op.ok?(incident?' · '+incidentText(incident):''):' · Ошибка · '+result;
+    const issue=op.ok?(incident?' · '+incidentText(incident):''):
+      (result==='Остановлено владельцем'?' · ':' · Ошибка · ')+result;
     const ms=(op.elapsed_us/1000).toLocaleString('ru',{maximumFractionDigits:2});
     const gap=op.name==='model'&&(op.input_tokens==null||op.output_tokens==null)?' · Нет данных о токенах для расчёта':'';
     const estimate=sessionEstimate(op);
@@ -644,7 +654,7 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
       if(op.session)entry.append(node('p',sessionCounts(op.session)),node('p',toolTrace(op.session)),node('p','Навыки · '+op.session.setup.skills.join(', ')));
       entry.append(node('p',(op.partial_tokens?'Учтена часть токенов · ':'Токены · ')+(op.tokens??'нет данных')+' · вход '+(op.input_tokens??'—')+
         ' · из кэша '+(op.cached_tokens??'—')+' · выход '+(op.output_tokens??'—')));
-      turnHistory(entry,op.session);
+      turnHistory(entry,op.session,false,op.partial_tokens);
       const cost=op.cost_micros;
       entry.append(node('p','Стоимость провайдера · '+(cost==null?'нет данных':String(cost))+' · миллионные доли расчётной единицы провайдера'));
     }
@@ -970,6 +980,11 @@ function deliveryView(j?:Job){
       node('small','Записано '+new Date(record.recorded).toLocaleString('ru')));
     if(record.from&&record.until)line.append(node('div',record.from+' — '+record.until));
     if(record.note)line.append(node('div',record.note));
+    if(record.outcome==='incident'){
+      const link=node('a','Подготовить контрольный пример','link') as HTMLAnchorElement;
+      link.href='/opportunities#'+new URLSearchParams({incident:record.event,job:j.id,version:record.version});
+      line.append(link);
+    }
     if(record.followup){
       const link=node('a','Открыть задачу #'+record.followup.slice(0,6),'link') as HTMLAnchorElement;
       link.href='#'+record.followup;
@@ -1070,6 +1085,7 @@ function conversation(t:Team,j?:Job,historical=false){
     const diagnosis=el('diagnosis'),doctor=btn('doctor');
     el('preflight').hidden=!start;
     const key=JSON.stringify([t.id,target?.id,start]);
+    preparation.select(JSON.stringify([scope,key]),start&&(!picker.required||target)?{team:t.id,project:target?.id}:undefined);
     if(diagnosis.dataset.key!==key){
       diagnosis.dataset.key=key;
       diagnosis.replaceChildren();
@@ -1340,7 +1356,11 @@ el('send').onsubmit=e=>{
   if(mode==='replay')return;
   const message=input('message').value;
   const project=select('destination').value||undefined;
-  if(select('intent').value==='start')void send('start',{team:team!.id,message,project,category:select("category").value,fix_check:select('fixCheck').disabled?undefined:select('fixCheck').value});
+  if(select('intent').value==='start'){
+    const part=preparation.selected(team!.id,project);
+    if(!part){el('error').textContent='Назначение изменилось. Выберите часть заново.';return}
+    void send('start',{team:team!.id,message,project,...part,category:select("category").value,fix_check:select('fixCheck').disabled?undefined:select('fixCheck').value});
+  }
   else if(job){
     const advice=!el('resumeAdvice').hidden&&(e as SubmitEvent).submitter!==btn('submit');
     void send(advice?'resume':'message',{job:job.id,rev:job.rev,message});

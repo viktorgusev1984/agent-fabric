@@ -1,6 +1,8 @@
 import {repeats,type Example} from './repeats.js';
 import {payback} from './payback.js';
-import {assess,type Trial} from './specialization.js';
+import {regression} from './regression.js';
+import {shadow} from './shadow.js';
+import {CaseConflict,compareAlternatives,sampleAlternatives,parseCases,parseSamples,sampleCases,sampleComparison} from './controls.js';
 
 const el=(id:string)=>document.getElementById(id)!;
 const input=(id:string)=>el(id) as HTMLInputElement;
@@ -43,7 +45,7 @@ function consent(){
   (el('analyze') as HTMLButtonElement).disabled=off;
   if(off){
     reset();
-    for(const field of scope.querySelectorAll('input'))field.value='';
+    for(const field of scope.querySelectorAll<HTMLInputElement|HTMLTextAreaElement>('input,textarea'))field.value='';
   }
 }
 input('enabled').onchange=consent;
@@ -52,7 +54,8 @@ input('enabled').checked=false;
 consent();
 const period=()=>{
   const from=input('from').valueAsNumber, until=input('until').valueAsNumber+86400000;
-  return {project:input('project').value.trim(),client:input('client').value.trim(),from,until};
+  const names=(id:string)=>input(id).value.split('\n').map(s=>s.trim()).filter(Boolean);
+  return {project:names('project'),client:names('client'),from,until};
 };
 function renderGroups(){
   const target=el('groups');
@@ -88,7 +91,7 @@ el('analyze').onclick=async()=>{
   const version=ticket;
   if(!input('enabled').checked)return;
   const {project,client,from,until}=period();
-  if(!project||!client||!(from<until)){
+  if(!project.length||!client.length||!(from<until)){
     el('groups').textContent='Укажите проект, клиент и период в UTC.';
     return;
   }
@@ -139,18 +142,95 @@ el('example').onclick=()=>{
 };
 update();
 
-input('trials').onchange=async()=>{
-  const file=input('trials').files?.[0];
-  const out=el('verdict');out.replaceChildren();
-  try{
-    const rows=await readFile(file);
-    if(file!==input('trials').files?.[0])return;
-    if(!rows.every(r=>hasFields(r,['id','expected','baseline'],['training','inScope','usedCandidate'])&&typeof (r as Trial).candidate==='string'))throw Error();
-    const result=assess(rows as Trial[]);
-    out.append(node('strong',result.allowed?'Примеры пройдены':'Пилот заблокирован'),
-      node('p','Внутри области · '+result.inside+'   /   Вне области · '+result.outside));
-    if(!result.inside||!result.outside)out.append(node('p','Нужны независимые примеры внутри и вне области.'));
-    if(result.failures.length)out.append(node('p','Ошибки · '+result.failures.join(', ')));
-  }catch{if(file===input('trials').files?.[0])out.textContent='Проверьте размер и формат результатов.'}
+function save(name:string,data:unknown){
+  const link=node('a');
+  link.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  link.download=name+'.json';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+}
+const fixture=el('fixture') as HTMLFormElement;
+function loadIncident(){
+  fixture.reset();
+  el('fixtureStatus').textContent='';
+  input('cases').value='';
+  el('caseResult').replaceChildren();
+  const incident=new URLSearchParams(location.hash.slice(1)).get('incident');
+  if(incident){
+    input('incident').value=incident;
+    input('caseId').value='example-1';
+    el('controls').scrollIntoView();
+  }
+}
+loadIncident();
+window.addEventListener('hashchange',loadIncident);
+fixture.oninput=e=>{
+  el('fixtureStatus').textContent='';
+  if(e.target!==input('confirmed'))input('confirmed').checked=false;
 };
+el('fixture').onsubmit=e=>{
+  e.preventDefault();
+  const source=new URLSearchParams(location.hash.slice(1));
+  const incident=source.get('incident');
+  const id=input('caseId').value.trim(),event=input('incident').value.trim();
+  const data={
+    incident:event,confirmed:input('confirmed').checked,counterexample:id,
+    ...(event===incident?{job:source.get('job'),version:source.get('version')}:{}),
+    cases:[{id,training:true,required:true,given:input('given').value,
+      expected:input('expected').value,prior:input('prior').value,candidate:input('candidate').value,cost:null}]
+  };
+  try{parseCases(data)}catch{
+    el('fixtureStatus').textContent='Заполните все поля примера.';return;
+  }
+  save('counterexample',data);
+  el('fixtureStatus').textContent='Пример подготовлен. Добавьте независимые проверки в массив cases.';
+};
+el('sampleCases').onclick=()=>save('cases',sampleCases());
+el('sampleRoute').onclick=()=>save('route',sampleComparison('route'));
+el('sampleOperation').onclick=()=>save('operation',sampleComparison('operation'));
 
+function importResult(id:string,target:string,run:(data:unknown)=>string[]){
+  const field=input(id),output=el(target);
+  field.onchange=async()=>{
+    output.replaceChildren();
+    const file=field.files?.[0];
+    if(!file)return;
+    try{
+      if(file.size>2*1024*1024)throw Error();
+      const raw=await file.text();
+      if(file!==field.files?.[0])return;
+      const [decision,...evidence]=run(JSON.parse(raw));
+      output.append(node('strong',decision),...evidence.map(text=>node('div',text)));
+      output.append(button('Скачать разбор',()=>save(target,{decision,evidence,input:JSON.parse(raw)})));
+    }catch(error){
+      if(file===field.files?.[0])output.textContent=error instanceof CaseConflict?error.message:'Проверьте размер и формат файла по образцу.';
+    }
+  };
+}
+importResult('cases','caseResult',data=>{
+  const c=parseCases(data),r=regression(c);
+  const title={review:'Предложить проверку для новых запусков',blocked:'Есть регрессия или ошибка данных',proposal:'Недостаточно данных для принятия проверки'};
+  return [title[r.decision],'Событие · '+c.incident,'Независимые случаи · '+(r.evidence.join(', ')||'нет'),
+    'Расходы на независимую проверку · '+(r.cost??'неизвестны'),
+    'Нарушения · '+(r.failures.join(', ')||'нет'),
+    ...c.cases.map(v=>v.id+(v.training?' (обучение)':'')+' · '+(v.before?'успех':'ошибка')+' → '+(v.after?'успех':'ошибка'))];
+});
+importResult('samples','shadowResult',data=>{
+  const s=parseSamples(data),r=shadow(s);
+  const title={pilot:'Можно предложить пилот',blocked:'Изменение заблокировано',insufficient:'Недостаточно оснований для пилота'};
+  return [title[r.decision],(s.metric==='time'?'Время, с':'Расходы')+' · '+(r.before??'нет данных')+' → '+(r.after??'нет данных'),
+    'Нарушения · '+(r.failures.join(', ')||'нет'),'Риск · '+s.risk,'Период · '+s.window,'Откат · '+s.rollback];
+});
+
+el('sampleAlternatives').onclick=()=>save('alternatives',sampleAlternatives());
+importResult('trials','verdict',data=>{
+  const {results,rollback}=compareAlternatives(data);
+  const labels:Record<string,string>={agent:'Специалист',skill:'Навык',operation:'Операция'};
+  return [rollback?'Откат · '+rollback:'Проверка примеров без указания версии отката',
+    ...results.map(r=>[
+      labels[r.kind],r.allowed?'Примеры пройдены':'Пилот заблокирован',
+      'Внутри области · '+r.inside,'Вне области · '+r.outside,
+      !r.inside||!r.outside?'Нужны независимые примеры внутри и вне области.':'',
+      r.failures.length?'Ошибки · '+r.failures.join(', '):''
+    ].filter(Boolean).join(' / '))];
+});

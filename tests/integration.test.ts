@@ -180,7 +180,7 @@ test('CLI and HTTP share event identity and the server drains queued goals with 
 
 test('decision, release, workbook download, rollback and replay', async (t) => {
   const { request, wait } = await start(t);
-  for (const path of ['', 'app.css', 'app.js', 'agents', 'agents.js', 'opportunities', 'opportunities.js', 'repeats.js', 'specialization.js', 'payback.js'])
+  for (const path of ['', 'app.css', 'app.js', 'agents', 'agents.js', 'opportunities', 'opportunities.js', 'repeats.js', 'specialization.js', 'planning.js', 'controls.js', 'regression.js', 'shadow.js', 'payback.js'])
     assert.ok((await request(path)).length > 500);
   const body = { base: 1, example: 's3', mode: 'ask', header: 'Прошло, ч' };
   const create = () => request('api/runs', body, 200, { 'idempotency-key': 'once' });
@@ -2685,6 +2685,8 @@ if(role==='lead'){
     }else if(${retry}){
       assert.equal(limit,undefined);
       assert.equal(assignment.context.retry.retries,3);
+      assert.equal(assignment.context.resume.fresh_session,true);
+      assert.equal(assignment.context.resume.previous_tool_outputs,false);
       assert.equal(assignment.context.retry.recent_calls.at(-1).name,'edit');
       assert.match(assignment.context.question,/Ошибка соединения/);
       result=JSON.stringify({action:'advise',message:'Verify the draft'});
@@ -2717,12 +2719,14 @@ if(role==='lead'){
     process.exit(1);
   }
   assert.equal(limits.max_turns,${retry||blocked}?4:5);
+  if(${retry})assert.equal(assignment.lead_reply.retry.retries,3);
   assert.equal(file,'fixed');
   assert.deepEqual(assignment.draft_files,['index.ts']);
   assert.deepEqual(assignment.draft_ranges,[{path:'index.ts',first_line:1,last_line:1}]);
   result=JSON.stringify({ready:true});
 }else if(role==='tester'){
   assert.equal(file,'fixed');
+  assert.equal(assignment.workspace.root_manifests['package.json'],false);
   assert.deepEqual(tools,['read_file']);
   if(limits.max_tools===1){
     if(assignment.lead_reply)assert.equal(assignment.lead_reply.message,'Focus on index.ts');
@@ -3558,7 +3562,7 @@ test('prepared work blocks premature publication and issues each independent att
   answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
   const team=await request('api/factories/create',{message:'build a software team'});
   const event={source:'local',event:'case-1'};
-  const spec={goal:'Addition',scope:'project',criteria:['sum'],architecture:'module',
+  const spec={goal:'Addition',scope:'project',team:team.id,criteria:['sum'],architecture:'module',
     contract:{inputs:[],output:'number',client:'local'},budget:2,critical:true,
     parts:[{id:'sample',result:'simulation',criteria:['sum'],mocks:['input']},
       {id:'real',result:'sum',criteria:['sum'],after:['sample']}]};
@@ -3567,6 +3571,14 @@ test('prepared work blocks premature publication and issues each independent att
   const run='api/factories/start';
   await request(run,start('real'),400);
   const owner='api/factories/decision';
+  for(const [eventId,change] of [['team',{team:'other'}],['project',{project:'other'}]] as const){
+    const wrong=await request('api/factories/prepare',{source:'local',event:eventId,
+      spec:{...spec,...change,critical:false,parts:[{id:'real',result:'sum',criteria:['sum']}]}});
+    assert.deepEqual(wrong.available,['real']);
+    await request(run,{...start('real'),specification:wrong.id,rev:wrong.rev},400);
+    const unchanged=await request('api/factories/prepare',{source:'local',event:eventId});
+    assert.equal(unchanged.rev,wrong.rev);
+  }
   for(const stage of ['goal','architecture','contract','parts'])
     v=await request(owner,{id:v.id,rev:v.rev,stage,input:v.inputs[stage]});
   await request(run,start('sample'),400);

@@ -82,7 +82,8 @@ pub(super) fn diagnostic(name: &str, error: &anyhow::Error) -> String {
     }
     let message = error.to_string();
     let reason = match message.as_str() {
-        "Nessy завершил сеанс с ошибкой"
+        "Остановлено владельцем"
+        | "Nessy завершил сеанс с ошибкой"
         | "Nessy отклонил доступ к инструменту"
         | "Незавершённый сеанс Nessy"
         | "Нарушена последовательность событий сеанса Nessy"
@@ -311,6 +312,10 @@ mod tests {
     use super::*;
     #[test]
     fn diagnostics_only_store_known_reasons_and_accept_legacy_operations() -> Result<()> {
+        let (_, stopped) = measure("lead", "model", || -> Result<()> {
+            bail!("Остановлено владельцем")
+        });
+        assert_eq!(json!(stopped)["error"], "Остановлено владельцем");
         let (_, op) = measure("tester", "model", || -> Result<()> {
             bail!("Невалидный JSON модели")
         });

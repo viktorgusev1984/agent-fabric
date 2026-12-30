@@ -23,6 +23,14 @@ const filter = (over: Partial<Filter> = {}): Filter => ({
   ...over,
 });
 
+test('one task may recur across explicitly included clients and projects',()=>{
+  const rows=[ex('a','p1','c1','report',base),ex('a','p1','c2','report',base),
+    ex('b','p2','c2','report',base),ex('c','p2','c3','report',base)];
+  assert.deepEqual(repeats(()=>rows,filter({project:['p1','p2'],client:['c1','c2']})),
+    [{task:'report',ids:['a','b']}]);
+  assert.deepEqual(repeats(()=>assert.fail(),filter({client:[]})),[]);
+});
+
 test('three weeks with two retries after failures give three cases of one task', () => {
   const rows = [
     ex('a', 'p1', 'c1', 'deploy', base),

@@ -301,11 +301,17 @@ export function withSessionDetails(j:Job,report:NonNullable<Job['usage']>){
   return {...report,ops:report.ops.map(op=>op.id&&sessions.has(op.id)?{...op,session:sessions.get(op.id)}:op)};
 }
 
-export function operationError(j:Job,op:Operation){
+export function operationError(j:Job,op:Operation,time?:string){
   if(op.error&&op.error!=='Не удалось получить или проверить ответ модели')return op.error;
   // Older sessions recorded the cause only in the system log. A worker
   // checkpoint can be followed by a separate retry/pause without another call.
   const frames=j.timeline??[];
+  // A legacy late receipt has no checkpoint. Timing alone cannot establish
+  // whether the stop or a provider error interrupted the request.
+  const last=frames.at(-1);
+  if(j.state==='stopped'&&last?.state==='stopped'&&op.name==='model'&&op.seq==null&&time&&
+      Date.parse(time)>=Date.parse(last.time))
+    return 'Сеанс завершился после остановки задачи. Причина не сохранена';
   const i=frames.findIndex(f=>f.seq===op.seq);
   if(i>=0){
     const frame=frames[i],next=frames[i+1];
@@ -342,7 +348,7 @@ export function jobJournal(j:Job,activity?:Summary['activity']){
   }
   for(const op of operations){
     if(op.name==='model')append(op.role,op.stage,op.iteration??0,op.session,
-      op.ok?undefined:operationError(j,op),op.time);
+      op.ok?undefined:operationError(j,op,op.time),op.time);
     else if(!op.ok&&!(op.name==='check'&&op.stage==='develop'))entries.push({role:op.role,iteration:op.iteration??0,time:op.time,kind:'diagnostic',
       text:(labels[op.stage]??op.stage)+' · '+operationError(j,op)});
   }
