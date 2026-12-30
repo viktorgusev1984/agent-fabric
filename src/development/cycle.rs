@@ -614,6 +614,39 @@ fn review_return(
     Ok(())
 }
 
+fn select_files(
+    j: &mut Job,
+    paths: &[String],
+    available: &[String],
+    role: &str,
+    readable: impl FnOnce(&[String]) -> bool,
+) -> Result<()> {
+    let mut combined = j.files.clone();
+    combined.extend(available.iter().filter(|p| !j.files.contains(p)).cloned());
+    if available.len() != paths.len() {
+        if combined.len() <= 24 && readable(&combined) {
+            j.files = combined;
+        }
+        j.adaptation.context_limited = true;
+        j.log(
+            role,
+            "Часть контекста недоступна. Продолжаю с проверенными файлами.",
+        );
+        return Ok(());
+    }
+    ensure!(combined != j.files, "Повторный запрос тех же файлов");
+    ensure!(combined.len() <= 24, "Слишком много запрошенных файлов");
+    j.files = combined;
+    j.adaptation.switches += 1;
+    if j.adaptation.switches >= 3 {
+        j.adaptation.context_limited = true;
+        j.log("lead", "Зафиксировал общий набор файлов для разработчика.");
+    } else {
+        j.log(role, "Уточнил набор файлов.");
+    }
+    Ok(())
+}
+
 fn develop(
     t: &Team,
     j: &mut Job,
@@ -785,30 +818,10 @@ fn develop(
                         );
                         let paths = unique_paths(&v["files"])?;
                         let available = w.requested_files(&paths)?;
-                        let mut combined = j.files.clone();
-                        combined.extend(available.iter().filter(|p| !j.files.contains(p)).cloned());
-                        if available.len() != paths.len() {
-                            if combined.len() <= 24 && (meter.native(j.developer_model(t, i)) || w.read(&combined).is_ok()) {
-                                j.files = combined;
-                            }
-                            j.adaptation.context_limited = true;
-                            j.log(
-                                &role,
-                                "Часть контекста недоступна. Продолжаю с проверенными файлами.",
-                            );
-                            return Ok(());
-                        }
-                        ensure!(paths != j.files, "Повторный запрос тех же файлов");
-                        ensure!(combined.len() <= 24, "Слишком много запрошенных файлов");
-                        j.files = combined;
-                        j.adaptation.switches += 1;
-                        if j.adaptation.switches >= 3 {
-                            j.adaptation.context_limited = true;
-                            j.log("lead", "Зафиксировал общий набор файлов для разработчика.");
-                        } else {
-                            j.log(&role, "Уточнил набор файлов.");
-                        }
-                        return Ok(());
+                        let uses_tools = meter.native(j.developer_model(t, i));
+                        return select_files(j, &paths, &available, &role, |files| {
+                            uses_tools || w.read(files).is_ok()
+                        });
                     }
 
                     let files = if split {
@@ -2592,5 +2605,82 @@ fn main() {
     fn single_development_error_is_preserved_unchanged() {
         let single = joined_development_errors(vec![(0, "tester — ошибка части 1".to_string())]);
         assert_eq!(single, "tester — ошибка части 1");
+    }
+
+    #[test]
+    fn repeated_file_request_rejects_identical_list_without_state_change() {
+        let mut job = sample_job();
+        let paths = job.files.clone();
+        let error = select_files(&mut job, &paths, &paths, "developer", |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Повторный запрос тех же файлов"));
+        assert_eq!(job.files, paths);
+        assert_eq!(job.adaptation.switches, 0);
+    }
+
+    #[test]
+    fn repeated_file_request_rejects_permutation_without_state_change() {
+        let mut job = sample_job();
+        let mut paths = job.files.clone();
+        paths.reverse();
+        let error = select_files(&mut job, &paths, &paths, "developer", |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Повторный запрос тех же файлов"));
+        assert_eq!(job.files, sample_job().files);
+        assert_eq!(job.adaptation.switches, 0);
+    }
+
+    #[test]
+    fn repeated_file_request_rejects_subset_without_state_change() {
+        let mut job = sample_job();
+        let paths = job.files[..2].to_vec();
+        let error = select_files(&mut job, &paths, &paths, "developer", |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Повторный запрос тех же файлов"));
+        assert_eq!(job.files, sample_job().files);
+        assert_eq!(job.adaptation.switches, 0);
+    }
+
+    #[test]
+    fn new_file_request_extends_files_and_increments_switches_by_one() -> Result<()> {
+        let mut job = sample_job();
+        let mut paths = job.files.clone();
+        paths.push("src/extra.rs".into());
+        select_files(&mut job, &paths, &paths, "developer", |_| true)?;
+        let mut expected = sample_job().files;
+        expected.push("src/extra.rs".into());
+        assert_eq!(job.files, expected);
+        assert_eq!(job.adaptation.switches, 1);
+        // Повторный запрос расширенного набора снова отклоняется без
+        // изменения состояния.
+        let repeated = job.files.clone();
+        let error = select_files(&mut job, &repeated, &repeated, "developer", |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Повторный запрос тех же файлов"));
+        assert_eq!(job.files, expected);
+        assert_eq!(job.adaptation.switches, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_files_keep_context_limited_handling_without_repeat_error() -> Result<()> {
+        let mut job = sample_job();
+        let mut paths = job.files.clone();
+        paths.push("src/missing.rs".into());
+        let available = job.files.clone();
+        select_files(&mut job, &paths, &available, "developer", |_| true)?;
+        assert!(job.adaptation.context_limited);
+        assert_eq!(job.files, available);
+        assert_eq!(job.adaptation.switches, 0);
+        assert!(job.history.iter().any(|event| {
+            event["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Часть контекста недоступна"))
+        }));
+        Ok(())
     }
 }
