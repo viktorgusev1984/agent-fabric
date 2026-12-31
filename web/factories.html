@@ -11,7 +11,16 @@
   <style>
     .wrap {width: calc(100% - 2 * clamp(12px, 2vw, 40px)); max-width: none}
     main.wrap {width:100%;padding:0 0 48px}
-    .mast {border:none}
+    .mast {position:sticky;top:0;z-index:20;border-bottom:1px solid var(--line)}
+    #stopAll {background:var(--danger);color:white;border-color:var(--danger);font-weight:650;white-space:nowrap}
+    #stopAll::before {content:'';width:10px;height:10px;background:currentColor;border-radius:2px}
+    #stopAll:hover {background:#9e2531}
+    #haltBanner {background:#fff1f1;color:#902633;border-top:1px solid #f1c7cb}
+    #haltBanner .wrap {gap:12px}
+    #haltBanner strong {display:block}
+    #haltError {width:94%;margin:auto;color:var(--danger)}
+    body.halted :is(#build,#submit,#resumeAdvice,#resume) {display:none!important}
+    @media(max-width:760px){#stopAll,#allowStarts {padding:5px 9px;min-height:32px}#haltBanner {font-size:12px}}
     .mast .wrap {height:auto;min-height:56px;width:94%;padding:8px 0}
     .brand {display:flex;align-items:center;font-size:23px}
     #workspace.card {border:0;box-shadow:none;border-radius:0}
@@ -325,11 +334,20 @@
   <a class="brand" href="/"><svg width="32" height="22" viewBox="0 0 32 22" aria-hidden="true"><path fill="#142341" d="M0 22 11 0h6L6 22z"/><path fill="#3155e6" d="M10 22 21 0h6L16 22z"/><path fill="#889ffa" d="M20 22 26 10l6 12z"/></svg>Agent Fabric</a>
   <h1 class="fill" id="title">Фабрики разработки</h1>
   <small id="live" role="status"></small>
+  <button id="stopAll" title="Прервать работу агентов всех команд этого профиля и заблокировать новые запуски">Остановить всё</button>
   <button id="navigation" aria-controls="sidebar" aria-expanded="false">Фабрики и задачи</button>
   <button id="new" class="primary">Создать фабрику</button>
   <a class="link" href="/opportunities">Оценка автоматизации</a>
   <a class="link" href="/agents">Все агенты</a>
-</div></header>
+</div>
+  <div id="haltBanner" hidden>
+    <div class="wrap row">
+      <div class="fill" role="status"><strong id="haltTitle"></strong>Новые запуски заблокированы. После разблокировки продолжите нужные задачи вручную.</div>
+      <button id="allowStarts">Разрешить запуски</button>
+    </div>
+  </div>
+  <p id="haltError" role="alert"></p>
+</header>
 <main class="wrap">
   <p id="error" role="alert"></p>
   <div class="layout">

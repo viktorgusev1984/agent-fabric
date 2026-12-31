@@ -38,8 +38,8 @@ const SKILLS: &[(&str, &str)] = &[
 ];
 pub(super) fn catalog() -> V {
     json!({"skills":SKILLS.iter().map(|(id,_)|id).collect::<Vec<_>>(),"tools":TOOLS,
-        "rules":"Select 1-4 skills. Include read_file. Only developer must have edit or write_file. Other roles are read-only. max_turns 2-42 (default developer 42), max_tools 1-48. No other settings.",
-        "example":{"skills":["review","testing"],"tools":["read_file","grep_search"],"max_turns":10,"max_tools":12}})
+        "rules":"Select 1-4 skills. Include read_file. Only developer must have edit or write_file. Other roles are read-only. max_turns 2-42 (default developer 42). No other settings.",
+        "example":{"skills":["review","testing"],"tools":["read_file","grep_search"],"max_turns":10}})
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,11 +48,16 @@ pub(crate) struct Setup {
     pub skills: Vec<String>,
     pub tools: Vec<String>,
     pub max_turns: u8,
-    pub max_tools: u8,
+    // Older teams, checkpoints and invited specialists include this field.
+    // Discard it on input so reloaded assignments compare equal to new ones.
+    #[serde(default, rename = "max_tools", skip_serializing, deserialize_with = "discard_tool_limit")]
+    legacy_tool_limit: (),
+}
+fn discard_tool_limit<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<(), D::Error> {
+    u8::deserialize(d).map(drop)
 }
 impl Setup {
     pub(super) const MAX_TURNS: u8 = 42;
-    pub(super) const MAX_TOOLS: u8 = 48;
     pub(crate) fn standard(role: &str) -> Self {
         let skills = match role {
             "lead" => vec!["planning"],
@@ -72,7 +77,7 @@ impl Setup {
                 .map(|&s| s.to_string())
                 .collect(),
             max_turns: if writer { Self::MAX_TURNS } else { 12 },
-            max_tools: if writer { 32 } else { 16 },
+            legacy_tool_limit: (),
         }
     }
     pub(crate) fn writes(&self) -> bool {
@@ -108,8 +113,7 @@ impl Setup {
             "Инструменты не соответствуют роли"
         );
         ensure!(
-            (2..=Self::MAX_TURNS).contains(&self.max_turns)
-                && (1..=Self::MAX_TOOLS).contains(&self.max_tools),
+            (2..=Self::MAX_TURNS).contains(&self.max_turns),
             "Проверьте лимиты сеанса"
         );
         Ok(())
@@ -194,12 +198,16 @@ mod tests {
         assert_eq!(tester.instructions().as_array().unwrap().len(), 2);
         let mut plan = json!({"specialists":[{"title":"UX","instructions":"Review accessibility","setup":tester}]});
         assert_eq!(guests(&plan)?[0].setup, tester);
+        plan["specialists"][0]["setup"]["max_tools"] = json!(1);
+        let legacy = guests(&plan)?;
+        assert_eq!(legacy[0].setup, tester);
+        assert!(json!(legacy[0].setup).get("max_tools").is_none());
         for (field, bad) in [
             ("tools", json!(["read_file", "write_file"])),
             ("tools", json!(["read_file", "run_shell_command"])),
             ("skills", json!(["../local"])),
             ("max_turns", json!(43)),
-            ("max_tools", json!(0)),
+            ("max_tools", json!("bad")),
             ("bin", json!("untrusted")),
         ] {
             let mut denied = plan.clone();

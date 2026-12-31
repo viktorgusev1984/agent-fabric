@@ -7,7 +7,7 @@ type Finding = {
 export type Log = {title?:string;finding?:Finding;recipient?:string;parts?:string[][];role:string;text:string;iteration:number;time:string;kind?:string;round?:number};
 type Workers = Record<string,Worker[]>;
 type Batch = {completed?:number[];running?:number[];failed?:number[];depends_on?:number[][]};
-export type Setup={skills:string[];tools:string[];max_turns:number;max_tools:number};
+export type Setup={skills:string[];tools:string[];max_turns:number};
 type Incident={time:string;turn:number}&(
   {kind:'retry';number:number;delay_ms?:number|null;reason?:string}|{kind:'tool_error';tool:string;file?:string;reason?:string}
 );
@@ -265,7 +265,7 @@ export class TurnFeed {
 
 export function sessionCounts(s:Session){
   const turn=s.turns>s.setup.max_turns?'Лимит ходов '+s.setup.max_turns:'Ход '+s.turns+'/'+s.setup.max_turns;
-  return (s.resumed?'Продолжение · ':'')+turn+' · вызовы '+s.tools.length+'/'+s.setup.max_tools;
+  return (s.resumed?'Продолжение · ':'')+turn+' · вызовы '+s.tools.length;
 }
 
 export function roleCounts(ops:Operation[],key:string,stage:number,signal?:Signal){

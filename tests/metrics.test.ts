@@ -1091,11 +1091,11 @@ test('card totals include earlier sessions, limits belong only to the active one
   const counts=roleCounts(calls,'developer',1).counts.replaceAll(' ',' ');
   assert.equal(counts,'Всего · сеансов 3 · ходов 53 · вызовов 76');
   const current=roleCounts(calls,'developer',1,{session:calls[2].session,usage:{id:'live'}});
-  assert.equal(current.counts.replaceAll(' ',' '),counts+' · Сейчас · Ход 17/24 · вызовы 20/32');
+  assert.equal(current.counts.replaceAll(' ',' '),counts+' · Сейчас · Ход 17/24 · вызовы 20');
   const starting=roleCounts(calls.slice(0,2),'developer',1,{session:calls[2].session});
   assert.equal(starting.counts,current.counts);
   const resumed=roleCounts(calls.slice(0,2),'developer',1,{session:{...calls[2].session,resumed:true}});
-  assert.equal(resumed.counts.replaceAll(' ',' '),'Всего · сеансов 2 · ходов 53 · вызовов 76 · Сейчас · Продолжение · Ход 17/24 · вызовы 20/32');
+  assert.equal(resumed.counts.replaceAll(' ',' '),'Всего · сеансов 2 · ходов 53 · вызовов 76 · Сейчас · Продолжение · Ход 17/24 · вызовы 20');
   const reviewers=calls.map((o,i)=>({...o,role:'tester#1',stage:i?'test':'develop'}));
   assert.match(roleCounts(reviewers,'tester#1',1).counts,/ходов 24/);
   assert.match(roleCounts(reviewers,'tester#1',3).counts,/ходов 29/);

@@ -305,6 +305,7 @@ pub fn development_request(config: &V, messages: &V, project: Option<&Path>) -> 
             None,
         );
     }
+    development::emergency::check_process()?()?;
     provider::http_request(config, messages, true, false, DEVELOPMENT_IDLE)
 }
 

@@ -201,6 +201,9 @@ fn restore(f: &Factory, db: &Connection, id: &str) -> Result<()> {
 
 pub(in crate::development) fn restore_exhausted(f: &Factory) -> Result<()> {
     let db = f.db()?;
+    if emergency::read(&db)?.blocked {
+        return Ok(());
+    }
     let ids = db
         .prepare("SELECT id FROM dev_jobs WHERE state='paused'")?
         .query_map([], |r| r.get::<_, String>(0))?

@@ -653,10 +653,27 @@ mod session_tests {
     }
 
     #[test]
+    fn lead_can_exceed_legacy_tool_limits_in_one_turn() -> Result<()> {
+        let mut profile = json!(developer::Setup::standard("lead"));
+        profile["max_tools"] = json!(16);
+        let setup: developer::Setup = serde_json::from_value(profile)?;
+        let mut s = Stream::developer("m", &setup, Path::new("/work"));
+        let now = Duration::ZERO;
+        s.event(json!({"type":"system","subtype":"init","model":"m","tools":setup.tools}),now)?;
+        let calls: Vec<_> = (0..64).map(|id| json!({"type":"tool_use","id":id.to_string(),"name":"read_file"})).collect();
+        let results: Vec<_> = (0..64).map(|id| json!({"type":"tool_result","tool_use_id":id.to_string(),"is_error":false})).collect();
+        s.event(json!({"type":"assistant","message":{"model":"m","content":calls}}),now)?;
+        s.event(json!({"type":"user","message":{"content":results}}),now)?;
+        s.event(json!({"type":"assistant","message":{"model":"m","content":[{"type":"text","text":"done"}]}}),now)?;
+        s.event(json!({"type":"result","subtype":"success","num_turns":2,"is_error":false,"permission_denials":[],"result":"done"}),now)?;
+        assert_eq!(s.finish()?, "done");
+        Ok(())
+    }
+
+    #[test]
     fn native_limits_allow_the_final_answer_and_never_override_denials() -> Result<()> {
         use developer::SessionLimit;
         let mut setup = developer::Setup::standard("tester");
-        setup.max_tools = 1;
         setup.max_turns = 2;
         let assistant = |b: V| json!({"type":"assistant","message":{"model":"m","content":[b]}});
         let now = Duration::ZERO;
@@ -674,10 +691,9 @@ mod session_tests {
         for (event, expected) in [
             (assistant(json!({"type":"tool_use","name":"exec","id":"x"})),None),
             (assistant(json!({"type":"tool_use","name":"read_file","id":"r"})),None),
-            (assistant(json!({"type":"tool_use","name":"read_file","id":"x"})),Some(SessionLimit::Tools)),
             (json!({"type":"result","subtype":"error_max_turns","permission_denials":[{}]}),None),
             (json!({"type":"result","subtype":"error_max_turns","permission_denials":[]}),Some(SessionLimit::Turns)),
-            (json!({"type":"result","subtype":"error_max_tool_calls","permission_denials":[]}),Some(SessionLimit::Tools)),
+            (json!({"type":"result","subtype":"error_max_tool_calls","permission_denials":[]}),None),
         ] {
             let error = at_limit()?.event(event,now).unwrap_err();
             assert_eq!(error.downcast_ref::<SessionLimit>().copied(), expected);
@@ -686,9 +702,8 @@ mod session_tests {
     }
 
     #[test]
-    fn tool_limit_prefers_buffered_result_or_one_measurement_per_turn() -> Result<()> {
-        let mut setup = developer::Setup::standard("tester");
-        setup.max_tools = 1;
+    fn unassigned_tool_prefers_buffered_result_or_one_measurement_per_turn() -> Result<()> {
+        let setup = developer::Setup::standard("tester");
         let measured = json!({"input_tokens":100,"output_tokens":5,"cache_read_input_tokens":60});
         let zero = json!({"input_tokens":0,"output_tokens":0});
         let result = json!({"input_tokens":280,"output_tokens":14,"cache_read_input_tokens":140});
@@ -715,12 +730,14 @@ mod session_tests {
                 writeln!(file, "{frame}")?;
             }
             s.poll(&mut reader, Duration::ZERO, false)?;
-            writeln!(file, "{}", call("overflow", last))?;
+            let mut denied = call("forbidden", last);
+            denied["message"]["content"][0]["name"] = json!("exec");
+            writeln!(file, "{denied}")?;
             if let Some(usage) = terminal {
                 writeln!(file, "{}", json!({"type":"result","is_error":true,"usage":usage}))?;
             }
             let err = s.poll(&mut reader, Duration::ZERO, true).unwrap_err();
-            assert_eq!(err.downcast_ref(), Some(&developer::SessionLimit::Tools));
+            assert!(err.is::<developer::UnassignedTool>());
             assert!(s.finish().is_err());
             let stats = overview::take_breakdown();
             assert_eq!((stats.input_tokens, stats.output_tokens, stats.cached_tokens), expected);
