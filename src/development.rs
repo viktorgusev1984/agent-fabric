@@ -37,6 +37,7 @@ pub(crate) mod specification;
 mod task_graph;
 mod task_rework;
 mod task_scheduler;
+mod templates;
 mod temporary_workers;
 mod timeline;
 mod tuning;
@@ -493,26 +494,9 @@ fn insert_team(db: &Connection, t: &Team, p: &Policy) -> Result<()> {
     Ok(())
 }
 
-fn create(f: &Factory, b: &V) -> Result<V> {
-    let p = policy()?;
-    let prompt = message(b)?;
-    let model = harness::select(b.get("client").map(text).transpose()?)?;
-    ensure!(!model.is_null(), "Выберите профиль модели");
-    let db = f.db()?;
-    require_free_project(&db, &p)?;
-    let mut source = V::Null;
-    if let Some(id) = b.get("agent") {
-        let doc = catalog::load(&db, text(id)?)?;
-        let (revision, active) = catalog::head(&db, text(&doc["name"])?)?;
-        ensure!(active == *id, "Выберите активную версию");
-        source = json!({"name":doc["name"],"id":id,"revision":revision,"purpose":doc["plan"]["purpose"]});
-    }
-    let spec = cycle::ask(
-        &model,
-        r#"Design a software factory for this owner. Use the source agent's specialization if supplied, adapting it to the request. Return {"title":"short name","roles":{"lead":"mission","developer":"mission","tester":"mission","critic":"mission"}}. Add extra independent review roles requested by owner using English slug keys. Give each a concrete, distinct brief. Use Russian. Add "setups" keyed by every role. Select skills, tools, max_turns and max_tools from catalog to fit the owner request and each brief."#,
-        &json!({"request":prompt,"source":source,"catalog":specialists::catalog()}),
-    )?;
-    let roles: BTreeMap<String, String> = serde_json::from_value(spec["roles"].clone())?;
+fn validate_team(title: &str, roles: &BTreeMap<String, String>) -> Result<()> {
+    let title = title.trim();
+    ensure!(!title.is_empty() && title.len() < 512, "Проверьте название");
     ensure!(
         roles.len() <= 10
             && ["lead", "developer", "tester", "critic"]
@@ -525,8 +509,38 @@ fn create(f: &Factory, b: &V) -> Result<V> {
                     && s.len() <= 4096),
         "Нужны руководитель, разработчик, тестировщик и критик"
     );
+    Ok(())
+}
+
+fn create(f: &Factory, b: &V) -> Result<V> {
+    let p = policy()?;
+    let model = harness::select(b.get("client").map(text).transpose()?)?;
+    ensure!(!model.is_null(), "Выберите профиль модели");
+    let db = f.db()?;
+    require_free_project(&db, &p)?;
+    let (prompt, source, spec) = if b.get("template").is_some() {
+        provider::check(b)?;
+        let spec = templates::resolve(b, &p, &model)?;
+        (text(&spec["title"])?.to_owned(), V::Null, spec)
+    } else {
+        let prompt = message(b)?;
+        let mut source = V::Null;
+        if let Some(id) = b.get("agent") {
+            let doc = catalog::load(&db, text(id)?)?;
+            let (revision, active) = catalog::head(&db, text(&doc["name"])?)?;
+            ensure!(active == *id, "Выберите активную версию");
+            source = json!({"name":doc["name"],"id":id,"revision":revision,"purpose":doc["plan"]["purpose"]});
+        }
+        let spec = cycle::ask(
+            &model,
+            r#"Design a software factory for this owner. Use the source agent's specialization if supplied, adapting it to the request. Return {"title":"short name","roles":{"lead":"mission","developer":"mission","tester":"mission","critic":"mission"}}. Add extra independent review roles requested by owner using English slug keys. Give each a concrete, distinct brief. Use Russian. Add "setups" keyed by every role. Select skills, tools, max_turns and max_tools from catalog to fit the owner request and each brief."#,
+            &json!({"request":prompt,"source":source,"catalog":specialists::catalog()}),
+        )?;
+        (prompt, source, spec)
+    };
+    let roles: BTreeMap<String, String> = serde_json::from_value(spec["roles"].clone())?;
     let title = text(&spec["title"])?.trim();
-    ensure!(!title.is_empty() && title.len() < 512, "Проверьте название");
+    validate_team(title, &roles)?;
     let t = Team {
         id: uuid::Uuid::new_v4().simple().to_string(),
         repository: p.repository.clone(),
@@ -579,19 +593,7 @@ fn update_team(
         .exists([&t.id])?;
     ensure!(!open, "У фабрики есть открытая или приостановленная задача");
     let title = title.trim();
-    ensure!(!title.is_empty() && title.len() < 512, "Проверьте название");
-    ensure!(
-        roles.len() <= 10
-            && ["lead", "developer", "tester", "critic"]
-                .iter()
-                .all(|s| roles.contains_key(*s))
-            && roles
-                .iter()
-                .all(|(k, s)| re!("^[a-z][a-z0-9_-]{0,40}$").is_match(k)
-                    && !s.trim().is_empty()
-                    && s.len() <= 4096),
-        "Нужны руководитель, разработчик, тестировщик и критик"
-    );
+    validate_team(title, &roles)?;
     t.title = title.into();
     t.setups.retain(|role, _| roles.contains_key(role));
     t.setups = specialists::provision(&roles, t.setups)?;
@@ -617,6 +619,9 @@ pub fn list_all(f: &Factory) -> Result<V> {
     let registry = projects::registry()?;
     let db = f.db()?;
     let mut teams = vec![];
+    let configured = registry.is_none().then(policy).and_then(Result::ok);
+    let target_key = configured.as_ref().map(|p| projects::project_key(&p.repository, &p.base));
+    let mut occupied = false;
     let strong = orchestration::strong_profile()?;
     let db = db.unchecked_transaction()?;
     let queue = f.jobs.read(&db, false)?;
@@ -626,6 +631,7 @@ pub fn list_all(f: &Factory) -> Result<V> {
         .query_map([], |r| r.get::<_, String>(0))?
     {
         let t = team(&db, &id?)?;
+        occupied |= target_key.as_ref().is_some_and(|key| *key == projects::project_key(&t.repository, &t.base));
         let jobs = queue.iter().rev().filter(|j| j.team == t.id)
             .map(|j| j.view(&db, &queue, now)).collect::<Result<Vec<_>>>()?;
         let mut improvements = vec![];
@@ -652,12 +658,9 @@ pub fn list_all(f: &Factory) -> Result<V> {
         }
         teams.push(v);
     }
-    let target = if registry.is_none() {
-        policy().ok().map(|p| projects::public_target(&p))
-    } else {
-        None
-    };
-    Ok(json!({"target":target,"teams":teams}))
+    let p = configured.as_ref();
+    let templates = templates::preview(p, registry.is_some(), occupied)?;
+    Ok(json!({"target":p.map(projects::public_target),"teams":teams,"templates":templates}))
 }
 pub fn status(f: &Factory, id: &str) -> Result<V> {
     snapshot(f, id, false)
@@ -990,15 +993,15 @@ pub fn tools() -> V {
     for (name, description, required, optional) in [
         (
             "list",
-            "List development factories, their read-only project catalogs, configured repository and recent jobs.",
+            "List development factories, their read-only project catalogs, configured repository, recent jobs and available templates with descriptions, requirements and blockers.",
             "",
             "",
         ),
         (
             "create",
-            "Build a team from owner message with a configured client ID and optional active agent ID. Does not publish.",
-            "message",
-            "client agent",
+            "Create from an accessible template ID returned by factory_list (no model call), or supply message and optionally an active agent ID. Does not start jobs or publish.",
+            "",
+            "template message client agent",
         ),
         (
             "clone",
