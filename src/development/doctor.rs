@@ -1,7 +1,7 @@
 //! Local preflight only. Never invoke a checker, client, tool or model.
 use super::*;
 
-fn profile(model: &V) -> bool {
+pub(super) fn profile(model: &V) -> bool {
     if model.is_null() {
         return false;
     }

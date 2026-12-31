@@ -18,6 +18,7 @@ const checks = () => ({ suite: JSON.parse(read(sample('checks'))) });
 const env: NodeJS.ProcessEnv = { ...process.env, FABRIC_LLM_MODEL: '', FABRIC_LLM_API_KEY: '', FABRIC_LLM_BASE_URL: '' };
 delete env.FABRIC_DEVELOPMENT_FILE;
 delete env.FABRIC_PROJECTS_FILE;
+delete env.FABRIC_TEMPLATES_FILE;
 delete env.FABRIC_STRONG_CLIENT;
 delete env.FABRIC_MAINTENANCE_FILE;
 delete env.FABRIC_GENERATION_PROFILE;
@@ -614,6 +615,76 @@ else if(method==='POST' && path==='pulls'){
   return {answers,calls,request,mcp,git,until,db,url,policy:settings.FABRIC_DEVELOPMENT_FILE!,
     enable:(team:string,files=['extra.ts'])=>writeFileSync(settings.FABRIC_MAINTENANCE_FILE!,JSON.stringify({team,files}))};
 }
+
+test('R50 Studio and MCP share templates, permissions and project-bound creation without inference',async t=>{
+  const {request,mcp,calls,policy}=await developmentFixture(t);
+  const api='api/factories', create=api+'/create', preset={template:'development'};
+  const config=JSON.parse(read(policy));
+  const {templates}=await request(api);
+  assert.deepEqual(templates,mcp('factory_list',{}).structuredContent.templates);
+  assert.equal(templates.blocked,null);
+  assert.deepEqual(templates.items.map((v:any)=>v.id),['development','documentation']);
+  for(const item of templates.items){
+    for(const field of ['title','description','example','result'])assert.ok(item[field].trim());
+    for(const role of Object.keys(item.roles)){
+      const tools=item.setups[role].tools;
+      assert.ok(tools.includes('read_file'));
+      assert.equal(tools.includes('edit')||tools.includes('write_file'),role==='developer');
+    }
+  }
+  await request(create,{template:'private'},422);
+  await request(create,{...preset,message:'override'},400);
+  await request(create,{...preset,agent:'other'},400);
+  writeFileSync(policy,JSON.stringify({...config,check:['/nonexistent/check']}));
+  assert.match((await request(api)).templates.blocked,/проверки/);
+  await request(create,preset,400);
+  writeFileSync(policy,JSON.stringify({...config,check_inputs:['/nonexistent/input']}));
+  assert.match((await request(api)).templates.blocked,/check_inputs/);
+  await request(create,preset,400);
+  writeFileSync(policy,JSON.stringify(config));
+  const first=await request(create,preset);
+  assert.deepEqual(first.roles,templates.items[0].roles);
+  assert.deepEqual(first.setups,templates.items[0].setups);
+  await request(create,preset,409);
+  const occupied=await request(api);
+  assert.deepEqual(occupied.templates.items,templates.items);
+  assert.match(occupied.templates.blocked,/уже есть/);
+  writeFileSync(policy,JSON.stringify({...config,repository:'other/project',base:'stable',merge:{mode:'github',timeout_seconds:120,required:[{name:'build',app_id:42}]}}));
+  const second=mcp('factory_create',preset).structuredContent;
+  assert.deepEqual(second.roles,first.roles);
+  assert.deepEqual([second.repository,second.base],['other/project','stable']);
+  assert.notEqual(second.id,first.id);
+  const {teams,target}=await request(api);
+  assert.equal(target.merge.mode,'github');
+  assert.equal(teams.length,2);
+  assert.ok(teams.every((x:any)=>x.jobs.length===0));
+  assert.equal(calls.length,0);
+});
+
+test('R50 missing profiles and invalid extensions preserve the public catalog and deny hidden IDs',async t=>{
+  const api='api/factories', dir=home(t), file=join(dir,'templates.json'), policy=join(dir,'project.json');
+  const {request}=await start(t);
+  const common=(await request(api)).templates;
+  assert.match(common.blocked,/FABRIC_DEVELOPMENT_FILE/);
+  assert.equal(common.items.length,2);
+  writeFileSync(policy,JSON.stringify({repository:'other/project',base:'main',paths:['src/'],check:['/bin/cat'],merge:{mode:'local'}}));
+  const config={...env,FABRIC_DEVELOPMENT_FILE:policy,FABRIC_TEMPLATES_FILE:file};
+  const missing=await start(t,config);
+  assert.match((await missing.request(api)).templates.blocked,/профиль/);
+  await missing.request(api+'/create',{template:'development'},400);
+  const extra={...common.items[0],id:'private',title:'Private team'};
+  writeFileSync(file,JSON.stringify([extra]));
+  const local=await start(t,{...config,FABRIC_LLM_MODEL:'test',FABRIC_LLM_BASE_URL:'http://127.0.0.1:1/v1'});
+  assert.deepEqual((await local.request(api)).templates.items.at(-1),extra);
+  assert.deepEqual((await request(api)).templates.items,common.items);
+  writeFileSync(file,JSON.stringify([extra,{...extra,id:'broken',description:'  '}]));
+  const restricted=(await local.request(api)).templates;
+  assert.match(restricted.warning,/FABRIC_TEMPLATES_FILE/);
+  assert.deepEqual(restricted.items,common.items);
+  await local.request(api+'/create',{template:'private'},422);
+  const team=await local.request(api+'/create',{template:'documentation'});
+  assert.deepEqual(team.roles,common.items[1].roles);
+});
 
 test('protected optional context keeps the assignment and empty work returns to the lead once',async t=>{
   const {answers,calls,request,until,git}=await developmentFixture(t,undefined,['untouched']);

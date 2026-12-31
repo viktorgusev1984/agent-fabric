@@ -6,7 +6,9 @@ import {observed,pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliv
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
 type Team={setups?:Record<string,Setup>;lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
-type Index={target:{repository:string;base:string;paths:string[];merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}|null;teams:Team[]};
+type FactoryTemplate={id:string;title:string;description:string;example:string;result:string;roles:Record<string,string>;setups:Record<string,Setup>};
+type TemplateCatalog={check:string|null;items:FactoryTemplate[];clients:{client:string;model:string}[];default:string|null;requirements:string;blocked:string|null;warning:string|null};
+type Index={templates:TemplateCatalog;target:{repository:string;base:string;paths:string[];merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
@@ -1290,9 +1292,8 @@ async function refresh(){
     defaultTarget=target;
     projectOwner=target?[...data.teams].reverse().find(x=>repositoryKey(x.repository)===repositoryKey(target.repository)&&x.base===target.base)?.id:undefined;
     const free=!!target&&!projectOwner;
-    el('new').hidden=el('clone').hidden=!free;
+    el('clone').hidden=!free;
     if(target)btn('clone').title='Клонировать в '+target.repository+' · '+target.base;
-    if(!free)creating=false;
     const setup=creating||!t;
     const entering=el('workspace').hidden;
     if(setup){pause();recording=undefined;mode='current'}
@@ -1304,8 +1305,14 @@ async function refresh(){
     el('backgroundCard').hidden=setup||!t?.improvements?.length;
     el('background').replaceChildren(...(t?.improvements??[]).map(x=>item(x.id,x.title,label(x),x.id===j?.id)));
     el('create').hidden=!setup;
-    el('target').textContent=data.target?[data.target.repository,data.target.base,data.target.paths.join(', ')].join(' · '):'Серверу требуется FABRIC_DEVELOPMENT_FILE с настройками проекта.';
-    (el('build') as HTMLButtonElement).disabled=!free||busy;
+    el('new').hidden=setup;
+    btn('new').textContent=free?'Создать фабрику':'Шаблоны фабрик';
+    if(setup){
+      el('backTeam').hidden=!t;
+      el('target').textContent=target?[target.repository,target.base,'Разрешённые пути',target.paths.join(', ')].join(' · '):'Проект не выбран';
+      el('creationPolicy').textContent=target?'Проверка · '+data.templates.check+'. '+deliveryTerms(target.merge):'';
+      showCatalog(data.templates);
+    }
     if(!setup){
       if(team?.id!==t.id||job?.id!==j?.id)input('message').value='';
       el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,(x.project?x.project+' · ':'')+label(x),x.id===j?.id)));
@@ -1362,10 +1369,65 @@ async function send(action:string,body:object){
   }catch(e){el('error').textContent=String(e)}
   finally{busy=false;buttons.forEach(b=>b.disabled=false);await refresh()}
 }
+let choice:string|undefined,catalogKey='';
+function showCatalog(catalog:TemplateCatalog){
+  const key=JSON.stringify(catalog);
+  if(key===catalogKey)return;
+  catalogKey=key;
+  const {items,clients,blocked,requirements,warning}=catalog;
+  const profile=select('client');
+  const previous=profile.value;
+  const selected=clients.some(p=>p.client===previous)?previous:catalog.default;
+  profile.replaceChildren(...clients.map(p=>new Option(p.client+' · '+p.model,p.client,false,p.client===selected)));
+  if(!clients.length)profile.add(new Option('Нет доступных профилей',''));
+  el('requirements').textContent=requirements;
+  el('blocked').textContent=[warning,blocked].filter(Boolean).join(' ');
+  btn('build').disabled=!!blocked;
+  function choose(template?:FactoryTemplate){
+    choice=template?.id??'';
+    for(const b of el('choices').querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.template===choice));
+    btn('custom').setAttribute('aria-pressed',String(!template));
+    el('sourceAgent').hidden=el('customPrompt').hidden=input('prompt').disabled=select('agent').disabled=!!template;
+    btn('build').textContent=template?'Создать по шаблону':'Собрать фабрику';
+    el('creationNote').textContent=template?'Без вызова модели и запуска задач.':'Описание и специализация агента будут переданы модели.';
+    const brief=el('brief');
+    brief.replaceChildren();
+    if(!template)return;
+    const core=['lead','developer','tester','critic'];
+    for(const role of [...core,...Object.keys(template.roles).filter(id=>!core.includes(id))]){
+      const mission=template.roles[role];
+      const setup=template.setups[role];
+      const details=node('details','');
+      const rights=role==='developer'?'изменения в пределах назначения':'только чтение';
+      details.append(node('summary',(names[role]??role)+' · '+rights),node('p',mission),
+        node('p','Навыки · '+setup.skills.join(', ')),node('p','Инструменты · '+setup.tools.join(', ')),
+        node('p','До '+setup.max_turns+' ходов и '+setup.max_tools+' вызовов инструментов.'));
+      brief.append(details);
+    }
+  }
+  el('choices').replaceChildren(...items.map(t=>{
+    const button=document.createElement('button');
+    button.type='button';
+    button.dataset.template=t.id;
+    button.append(node('strong',t.title),node('span',t.description));
+    for(const [label,value] of [['Пример',t.example],['Результат',t.result]]){
+      const line=node('span','');
+      line.append(node('b',label+' · '),value);
+      button.append(line);
+    }
+    button.onclick=()=>choose(t);
+    return button;
+  }));
+  btn('custom').onclick=()=>choose();
+  choose(choice==null?items[0]:items.find(t=>t.id===choice));
+}
 el('new').onclick=()=>{creating=true;void refresh()};
+el('backTeam').onclick=()=>{creating=false;void refresh()};
 el('create').onsubmit=e=>{
   e.preventDefault();
-  void send('create',{message:input('prompt').value,client:select('client').value,agent:select('agent').value||undefined});
+  if(btn('build').disabled)return;
+  const client=select('client').value;
+  void send('create',choice?{template:choice,client}:{message:input('prompt').value,client,agent:select('agent').value||undefined});
 };
 el('editBtn').onclick=()=>openEdit();
 el('cancel').onclick=()=>closeEdit();
@@ -1399,13 +1461,10 @@ el('resume').onclick=()=>{
 };
 el('clone').onclick=()=>team&&void send('clone',{team:team.id});
 async function init(){
-  const [profiles,agents]=await Promise.all([
-    request<{default:string;clients:{client:string;model:string}[]}>('agents/clients'),
-    request<{active:boolean;name:string;id:string;revision:number}[]>('agents')]);
-  for(const p of profiles.clients)select('client').add(new Option(p.client+' · '+p.model,p.client,false,p.client===profiles.default));
+  const agents=await request<{active:boolean;name:string;id:string;revision:number}[]>('agents');
   for(const a of agents.filter(x=>x.active))select('agent').add(new Option(a.name+' · v'+a.revision,a.id));
   const source=new URLSearchParams(location.search).get('agent');
-  if(source){select('agent').value=source;creating=true}
+  if(source){choice='';select('agent').value=source;creating=true}
   window.onhashchange=()=>{if(!busy)void refresh()};
   await refresh();
   // Reconcile streamed turns with the ledger on reconnect and retain

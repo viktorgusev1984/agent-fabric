@@ -20,6 +20,20 @@
     .layout {display:grid;grid-template-columns:clamp(224px,19vw,300px) minmax(0,1fr);gap:16px;align-items:start;margin-top:0}
     aside,.stack,form {display:grid;grid-template-columns:minmax(0,1fr);gap:14px;min-width:0}
     .card {padding:16px;min-width:0;overflow-wrap:anywhere}
+    #choices {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:12px}
+    #choices button {display:flex;flex-direction:column;align-items:stretch;justify-content:start;padding:15px;text-align:left;white-space:normal;min-width:0;font-weight:400}
+    #choices strong {display:flex;justify-content:space-between;font-size:16px}
+    #choices strong::after {content:"";flex:none;width:14px;height:14px;border:1px solid #b5bfd5;border-radius:50%;margin:4px}
+    #create button[aria-pressed=true] {border-color:var(--blue);background:#f4f7ff;color:#203881}
+    #choices [aria-pressed=true] strong::after {border:5px solid var(--blue);width:6px;height:6px}
+    #choices span {color:var(--muted)}
+    #brief {display:grid;gap:8px}
+    #brief summary {cursor:pointer;font-weight:600}
+    #brief details {border-top:1px solid var(--line);padding-top:8px}
+    #brief p,#requirements {font-size:13px;color:var(--muted)}
+    #blocked {color:var(--danger)}
+    #blocked:empty {display:none}
+    #build:disabled {cursor:not-allowed}
     .items {display:grid;grid-template-columns:minmax(0,1fr);gap:7px;min-width:0;margin-top:10px}
     .items button {display:block;width:100%;text-align:left;overflow-wrap:anywhere}
     .items small {display:block;margin-top:5px}
@@ -324,12 +338,17 @@
       <div id="jobsCard" class="card"><h2>Задачи</h2><div class="items" id="jobs"></div></div><div class="card" id="backgroundCard" hidden><h2>Улучшения в фоне</h2><div class="items" id="background"></div></div></aside>
     <div class="stack">
       <form class="card" id="create" hidden>
-        <h2>Соберите команду по описанию</h2>
-        <label>Агент в основе фабрики<select id="agent"><option value="">С чистого листа</option></select></label>
+        <div class="row"><h2 class="fill">Шаблоны фабрик</h2><button type="button" id="backTeam">К фабрике</button></div>
+        <div id="choices" role="group" aria-label="Готовые шаблоны"></div>
+        <div><button type="button" id="custom">Собрать по описанию</button></div>
+        <div id="brief"></div>
+        <label id="sourceAgent">Агент в основе фабрики<select id="agent"><option value="">С чистого листа</option></select></label>
+        <label id="customPrompt">Какая команда вам нужна?<textarea rows="5" id="prompt" required>Создай фабрику разработки. Руководитель выделяет критерии приёмки, разработчик вносит изменения, тестировщик и критик независимо проверяют результат и возвращают замечания до готовности.</textarea></label>
+        <div><strong id="target"></strong><p id="creationPolicy"></p></div>
         <label>Клиент и модель<select id="client" required></select></label>
-        <label>Какая команда вам нужна?<textarea rows="5" id="prompt" required>Создай фабрику разработки. Руководитель выделяет критерии приёмки, разработчик вносит изменения, тестировщик и критик независимо проверяют результат и возвращают замечания до готовности.</textarea></label>
-        <p id="target"></p><p>Описание и специализация выбранного агента будут переданы модели. Перед запуском задачи проверьте условия публикации и слияния в GitHub.</p>
-        <div><button class="primary" id="build">Собрать фабрику</button></div>
+        <p id="requirements"></p>
+        <p id="blocked" role="status"></p>
+        <div class="row"><button class="primary" id="build">Создать по шаблону</button><span id="creationNote"></span></div>
       </form>
       <form class="card" id="edit" hidden>
         <h2>Редактировать фабрику</h2>
