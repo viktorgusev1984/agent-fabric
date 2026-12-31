@@ -172,7 +172,7 @@ pub(super) fn diagnose_idle(f: &Factory) -> Result<bool> {
     let db = f.db()?;
     // The local owner explicitly grants diagnostic quota. Normal polling must
     // never acquire a write lock simply to find out diagnostics are disabled.
-    if !db
+    if emergency::read(&db)?.blocked || !db
         .prepare("SELECT 1 FROM sqlite_master WHERE name='maintenance_idle_control'")?
         .exists([])?
         || !maintenance_idle::Idle::available(&db)?

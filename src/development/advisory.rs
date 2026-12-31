@@ -198,7 +198,6 @@ pub(super) fn run(
     let mut context = json!({"recent_attempts":previous,"recipient":recipient,"stage":j.stage,"files":j.files,"feedback":j.feedback});
     let mut setup = t.setup("lead");
     setup.max_turns = setup.max_turns.min(4);
-    setup.max_tools = setup.max_tools.min(4);
     let (choice, op) = meter.model("lead", || {
         let data = json!({"specialist":"lead","brief":t.roles["lead"],"task":request,"context":context});
         let model = j.lead_model(t);
@@ -246,7 +245,6 @@ pub(super) fn run(
     let mut setup = t.setup("tester");
     setup.skills = vec![skill.into()];
     setup.max_turns = setup.max_turns.min(6);
-    setup.max_tools = setup.max_tools.min(8);
     context["question"] = json!(question);
     context["approach"] = json!(approach);
     context["strategy"] = json!(strategy);

@@ -82,6 +82,7 @@ pub(super) fn diagnostic(name: &str, error: &anyhow::Error) -> String {
     }
     let message = error.to_string();
     let reason = match message.as_str() {
+        emergency::STOPPED | emergency::INTERRUPTED => "Аварийная остановка владельцем",
         "Остановлено владельцем"
         | "Nessy завершил сеанс с ошибкой"
         | "Nessy отклонил доступ к инструменту"

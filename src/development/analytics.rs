@@ -35,6 +35,7 @@ pub(super) struct Meter<'a> {
     job: &'a str,
     stage: Stage,
     guard: budget::Guard,
+    generation: Option<u64>,
     rework: bool,
     iteration: usize,
 }
@@ -49,6 +50,7 @@ impl<'a> Meter<'a> {
         Self {
             factory,
             guard: budget::Guard::default(),
+            generation: emergency::generation(),
             job,
             stage,
             iteration: iteration + usize::from(stage == Stage::Develop),
@@ -100,6 +102,13 @@ impl<'a> Meter<'a> {
         self.measure_result(role, "check", run, |report| report.ok)
     }
 
+    fn check_generation(&self) -> Result<()> {
+        if let Some(rev) = self.generation {
+            emergency::check_generation(&self.factory.db()?, rev)?;
+        }
+        Ok(())
+    }
+
     fn measure_result<T>(
         &self,
         role: &str,
@@ -107,7 +116,13 @@ impl<'a> Meter<'a> {
         run: impl FnOnce() -> Result<T>,
         passed: impl FnOnce(&T) -> bool,
     ) -> (Result<T>, Operation) {
-        let admission = if name == "model" {
+        // Parallel assignments execute on different threads from the dispatcher.
+        let _scope = self.generation.map(|rev| emergency::enter(self.factory, rev));
+        let generation = self.check_generation();
+        let rejection = if generation.is_err() { "emergency_stop" } else { "budget" };
+        let admission = if let Err(e) = generation {
+            Err(e)
+        } else if name == "model" {
             self.guard.reserve(self.factory, self.job)
         } else if name != "github" && self.guard.expired() {
             Err(anyhow!("Истёк общий срок задачи"))
@@ -125,7 +140,7 @@ impl<'a> Meter<'a> {
         }
         let (reservation, (result, mut op)) = match admission {
             Ok(id) => (id, timeline::measure(role, name, run)),
-            Err(error) => (None, timeline::measure(role, "budget", || Err(error))),
+            Err(error) => (None, timeline::measure(role, rejection, || Err(error))),
         };
         if result.as_ref().is_ok_and(|value| !passed(value)) {
             op.failed_check(self.stage);

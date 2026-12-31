@@ -12,6 +12,7 @@ mod context_guard;
 mod cycle;
 mod delivery;
 mod developer;
+pub(crate) mod emergency;
 mod evaluator;
 pub(crate) mod dispatch;
 pub(crate) mod doctor;
@@ -413,6 +414,9 @@ impl Job {
         result
     }
     fn persist(&mut self, db: &Connection) -> Result<()> {
+        if self.state == "running" && let Some(rev) = emergency::generation() {
+            emergency::check_generation(db, rev)?;
+        }
         self.rev += 1;
         let doc = serde_json::to_vec(self)?;
         if let Some(signal) = &self.improvement {
@@ -485,6 +489,9 @@ fn require_free_project(db: &Connection, p: &Policy) -> Result<()> {
 fn insert_team(db: &Connection, t: &Team, p: &Policy) -> Result<()> {
     // Повторная проверка под блокировкой записи после обращения к модели.
     let tx = engine::transaction(db)?;
+    if let Some(rev) = emergency::generation() {
+        emergency::check_generation(&tx, rev)?;
+    }
     require_free_project(&tx, p)?;
     tx.execute(
         "INSERT INTO dev_teams VALUES(?,?)",
@@ -517,6 +524,7 @@ fn create(f: &Factory, b: &V) -> Result<V> {
     let model = harness::select(b.get("client").map(text).transpose()?)?;
     ensure!(!model.is_null(), "Выберите профиль модели");
     let db = f.db()?;
+    let _scope = emergency::enter(f, emergency::allowed(&db)?);
     require_free_project(&db, &p)?;
     let (prompt, source, spec) = if b.get("template").is_some() {
         provider::check(b)?;
@@ -533,7 +541,7 @@ fn create(f: &Factory, b: &V) -> Result<V> {
         }
         let spec = cycle::ask(
             &model,
-            r#"Design a software factory for this owner. Use the source agent's specialization if supplied, adapting it to the request. Return {"title":"short name","roles":{"lead":"mission","developer":"mission","tester":"mission","critic":"mission"}}. Add extra independent review roles requested by owner using English slug keys. Give each a concrete, distinct brief. Use Russian. Add "setups" keyed by every role. Select skills, tools, max_turns and max_tools from catalog to fit the owner request and each brief."#,
+            r#"Design a software factory for this owner. Use the source agent's specialization if supplied, adapting it to the request. Return {"title":"short name","roles":{"lead":"mission","developer":"mission","tester":"mission","critic":"mission"}}. Add extra independent review roles requested by owner using English slug keys. Give each a concrete, distinct brief. Use Russian. Add "setups" keyed by every role. Select skills, tools and max_turns from catalog to fit the owner request and each brief."#,
             &json!({"request":prompt,"source":source,"catalog":specialists::catalog()}),
         )?;
         (prompt, source, spec)
@@ -660,7 +668,7 @@ pub fn list_all(f: &Factory) -> Result<V> {
     }
     let p = configured.as_ref();
     let templates = templates::preview(p, registry.is_some(), occupied)?;
-    Ok(json!({"target":p.map(projects::public_target),"teams":teams,"templates":templates}))
+    Ok(json!({"emergency":emergency::read(&db)?,"target":p.map(projects::public_target),"teams":teams,"templates":templates}))
 }
 pub fn status(f: &Factory, id: &str) -> Result<V> {
     snapshot(f, id, false)
@@ -685,6 +693,9 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
     }
     let db = f.db()?;
     let tx = engine::transaction(&db)?;
+    if matches!(action, "start" | "resume" | "message") {
+        emergency::allowed(&tx)?;
+    }
     let mut j = if action == "start" {
         let t = team(&tx, text(&b["team"])?)?;
         let registry = projects::registry()?;
@@ -819,6 +830,10 @@ fn claim_resource(f: &Factory, id: &str, shared: bool) -> Result<Option<Claim>> 
 
 fn tick(f: &Factory, background: bool) -> Result<bool> {
     let db = f.db()?;
+    let emergency = emergency::read(&db)?;
+    if emergency.blocked {
+        return Ok(false);
+    }
     let queue = if background {
         let mut stmt = db.prepare("SELECT id,rev FROM dev_improvements WHERE state='running' ORDER BY rowid")?;
         let mut rows = stmt.query([])?;
@@ -850,6 +865,7 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
     let Some((entry, _claim, _check, _writes)) = next else {
         return Ok(false);
     };
+    let _scope = emergency::enter(f, emergency.rev);
     let mut j = job(&db, &entry.id)?;
     if j.rev != entry.rev {
         return Ok(true);
@@ -951,7 +967,7 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
             }
         }
     }
-    if job(&db, &j.id)?.rev == j.rev {
+    if emergency::read(&db)?.rev == emergency.rev && job(&db, &j.id)?.rev == j.rev {
         j.pause_for_owner();
         j.save(&db)?;
         if !background && !j.needs_owner() && let Err(e) = maintenance::schedule(f, &db, &t, &j) {

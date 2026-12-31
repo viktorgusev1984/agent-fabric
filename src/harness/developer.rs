@@ -75,7 +75,7 @@ pub(crate) fn run(config: &V, dir: &Path, prompt: &V, setup: &Setup, conversatio
             "default"
         },
         "--max-tool-calls",
-        &setup.max_tools.to_string(),
+        "-1", // Unlimited calls across turns, including resumed sessions.
         "--max-session-turns",
         &setup.max_turns.to_string(),
         "--telemetry=false",
@@ -445,7 +445,6 @@ pub(crate) fn local_stop(e: &anyhow::Error) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SessionLimit {
-    Tools,
     Turns,
     Retries,
 }
@@ -453,7 +452,6 @@ pub(crate) enum SessionLimit {
 impl std::fmt::Display for SessionLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Tools => "Исчерпан лимит вызовов инструментов",
             Self::Turns => "Исчерпан лимит ходов",
             Self::Retries => "Достигнут лимит повторов запроса",
         })
@@ -613,7 +611,6 @@ impl Parser {
                                 bail!(UnassignedTool(known));
                             }
                             ensure!(!id.is_empty() && !self.ids.contains_key(id), "{INVALID}");
-                            ensure!(n < self.session.setup.max_tools as usize, SessionLimit::Tools);
                             let file = if matches!(name, "read_file" | "edit" | "write_file" | "grep_search") {
                                 b["input"]["file_path"].as_str().or_else(|| b["input"]["path"].as_str())
                                     .or_else(|| b["input"]["dir_path"].as_str())
@@ -671,11 +668,6 @@ impl Parser {
                             && self.session.turns + u64::from(self.next_turn) == self.session.setup.max_turns as u64)
                     {
                         bail!(SessionLimit::Turns);
-                    }
-                    if e["subtype"] == "error_max_tool_calls"
-                        && self.session.tools.len() == self.session.setup.max_tools as usize
-                    {
-                        bail!(SessionLimit::Tools);
                     }
                 }
                 if e["subtype"] != "success" || e["is_error"] != false {

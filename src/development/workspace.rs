@@ -57,12 +57,14 @@ pub fn run(cmd: Command, input: &str, timeout: u64) -> Result<(bool, String)> {
     Ok((code == Some(0), output))
 }
 fn run_status(mut cmd: Command, input: &str, timeout: u64) -> Result<(Option<i32>, String)> {
+    let mut check_stop = emergency::check_process()?;
     let mut data = tempfile::tempfile()?;
     data.write_all(input.as_bytes())?;
     data.rewind()?;
     let mut output = tempfile::tempfile()?;
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    check_stop()?;
     let mut child = cmd
         .stdin(data)
         .stdout(output.try_clone()?)
@@ -74,13 +76,15 @@ fn run_status(mut cmd: Command, input: &str, timeout: u64) -> Result<(Option<i32
             output.rewind()?;
             return Ok((s.code(), read_limited(output, LIMIT)?));
         }
-        if start.elapsed().as_secs() >= timeout || output.metadata()?.len() > LIMIT as u64 {
+        let owner = check_stop();
+        if owner.is_err() || start.elapsed().as_secs() >= timeout || output.metadata()?.len() > LIMIT as u64 {
             #[cfg(unix)]
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
             }
             let _ = child.kill();
             let _ = child.wait();
+            owner?;
             bail!("Превышено время или объём ответа команды")
         }
         std::thread::sleep(Duration::from_millis(25));

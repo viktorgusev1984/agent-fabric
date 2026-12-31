@@ -143,3 +143,23 @@ CREATE TABLE IF NOT EXISTS dev_specs(
   id TEXT NOT NULL, rev INTEGER NOT NULL, doc BLOB NOT NULL,
   PRIMARY KEY(id,rev)
 );
+
+-- Shared by Studio and all MCP processes using this profile, including
+-- clients started before the Studio upgrade.
+CREATE TABLE IF NOT EXISTS dev_emergency(
+  id INTEGER PRIMARY KEY CHECK(id=1), blocked INTEGER NOT NULL,
+  rev INTEGER NOT NULL, paused INTEGER NOT NULL, changed TEXT NOT NULL
+);
+INSERT OR IGNORE INTO dev_emergency VALUES(1,0,0,0,'');
+CREATE TRIGGER IF NOT EXISTS dev_block_start BEFORE INSERT ON dev_jobs
+WHEN NEW.state='running' AND (SELECT blocked FROM dev_emergency WHERE id=1)
+BEGIN SELECT RAISE(ABORT,'Фабрика остановлена владельцем'); END;
+CREATE TRIGGER IF NOT EXISTS dev_block_resume BEFORE UPDATE OF state ON dev_jobs
+WHEN NEW.state='running' AND (SELECT blocked FROM dev_emergency WHERE id=1)
+BEGIN SELECT RAISE(ABORT,'Фабрика остановлена владельцем'); END;
+CREATE TRIGGER IF NOT EXISTS dev_block_improvement BEFORE INSERT ON dev_improvements
+WHEN NEW.state='running' AND (SELECT blocked FROM dev_emergency WHERE id=1)
+BEGIN SELECT RAISE(ABORT,'Фабрика остановлена владельцем'); END;
+CREATE TRIGGER IF NOT EXISTS dev_block_improvement_resume BEFORE UPDATE OF state ON dev_improvements
+WHEN NEW.state='running' AND (SELECT blocked FROM dev_emergency WHERE id=1)
+BEGIN SELECT RAISE(ABORT,'Фабрика остановлена владельцем'); END;

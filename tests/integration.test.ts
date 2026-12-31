@@ -616,6 +616,54 @@ else if(method==='POST' && path==='pulls'){
     enable:(team:string,files=['extra.ts'])=>writeFileSync(settings.FABRIC_MAINTENANCE_FILE!,JSON.stringify({team,files}))};
 }
 
+test('emergency stop interrupts native CLI workers across jobs and blocks MCP until manual release',async t=>{
+  const dir=home(t), bin=join(dir,'client'), clients=join(dir,'clients.json');
+  writeFileSync(bin,`#!/bin/sh
+cat >/dev/null
+echo $$ >> "$0.pids"
+sleep 25
+`,{mode:0o700});
+  writeFileSync(clients,JSON.stringify({default:'work',clients:{work:{kind:'qwen-code',bin,model:'local',teams:true}}}));
+  const {request,mcp,git}=await developmentFixture(t,undefined,[],undefined,clients);
+  const api='api/factories', control=api+'/emergency';
+  const team=await request(api+'/create',{template:'development',client:'work'});
+  const args={team:team.id,message:'check local work'};
+  const one=await request(api+'/start',args);
+  const two=await request(api+'/start',{...args,message:'other work'});
+  const pids=()=>existsSync(bin+'.pids')?read(bin+'.pids').trim().split('\n').map(Number):[];
+  for(let n=0;n<200&&pids().length<2;n++)await delay(100);
+  assert.equal(pids().length,2);
+  await request(control,{blocked:true},403,{origin:'https://other.invalid'});
+  const lock=await request(control,{blocked:true});
+  assert.equal(lock.paused,2);
+  assert.deepEqual(await request(control,{blocked:true}),lock);
+  const alive=(pid:number)=>{try{process.kill(pid,0);return true}catch{return false}};
+  for(let n=0;n<60&&pids().some(alive);n++)await delay(50);
+  assert.ok(!pids().some(alive),'both CLI processes must exit');
+  assert.deepEqual(mcp('factory_list',{}).structuredContent.emergency,lock);
+  assert.ok(mcp('factory_start',args).isError);
+  assert.ok(mcp('factory_emergency',{blocked:false,rev:lock.rev}).isError);
+  await request(api+'/start',args,409);
+  const paused=await request(api+'/'+one.id);
+  assert.equal(paused.state,'paused');
+  assert.equal(paused.history.at(-1).kind,'emergency_stop');
+  const resume={job:one.id,rev:paused.rev};
+  await request(api+'/message',{...resume,message:'try again'},409);
+  await request(api+'/resume',resume,409);
+  await request(control,{blocked:false,rev:lock.rev-1},409);
+  const unlocked=await request(control,{blocked:false,rev:lock.rev});
+  assert.equal(unlocked.blocked,false);
+  assert.equal((await request(api+'/'+one.id)).state,'paused');
+  assert.equal((await request(api+'/resume',resume)).state,'running');
+  for(let n=0;n<120&&pids().length===2;n++)await delay(100);
+  const second=await request(control,{blocked:true});
+  assert.equal(second.paused,1);
+  assert.equal((await request(api+'/'+two.id)).state,'paused');
+  assert.equal(pids().length,3);
+  assert.equal(git('branch','--list','factory/*'),'');
+  await request(control,{blocked:false,rev:lock.rev},409);
+});
+
 test('R50 Studio and MCP share templates, permissions and project-bound creation without inference',async t=>{
   const {request,mcp,calls,policy}=await developmentFixture(t);
   const api='api/factories', create=api+'/create', preset={template:'development'};
@@ -2700,8 +2748,8 @@ test('recovery recruits a scoped developer and still checks and reviews before p
 });
 test('native factory tests drafts in isolation and a guest checks the actual edited tree before merge',async t=>{
   const {profiles,settings}=native(t);
-  const developer={tools:['read_file','edit'],skills:['implementation'],max_turns:7,max_tools:5};
-  const guest={tools:['read_file'],skills:['security'],max_turns:4,max_tools:3};
+  const developer={tools:['read_file','edit'],skills:['implementation'],max_turns:7};
+  const guest={tools:['read_file'],skills:['security'],max_turns:4};
   const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'},setups:{developer}};
   // Together these files exceed the inline prompt limit. Native sessions only receive names.
   const large=['view.ts','view.test.ts'];
@@ -2713,6 +2761,7 @@ const option=k=>args[args.indexOf(k)+1];
 const emit=o=>console.log(JSON.stringify(o));
 if(option('--max-tool-calls')==='0'){
   assert.ok(input.includes('catalog'));
+  assert.ok(!input.includes('max_tools'));
   emit([{type:'result',subtype:'success',is_error:false,result:JSON.stringify(${JSON.stringify(team)}),stats:{tools:{totalCalls:0}}}]);
   process.exit(0);
 }
@@ -2726,8 +2775,8 @@ if(setup){
   assert.deepEqual(tools,setup.tools);
   assert.deepEqual(skills.map(s=>s[0]),setup.skills);
   assert.equal(Number(option('--max-session-turns')),setup.max_turns);
-  assert.equal(Number(option('--max-tool-calls')),setup.max_tools);
 }
+assert.equal(Number(option('--max-tool-calls')),-1);
 assert.equal(option('--approval-mode'),role==='developer'?'auto-edit':'default');
 for(const name of ['read_file','grep_search','glob','edit','write_file','run_shell_command']){
   assert.equal(args.includes(name),!tools.includes(name));
@@ -2972,7 +3021,8 @@ for(const scenario of ['turns','missing result','retries','pause','specialist','
   const {profiles,settings}=native(t);
   const gate=profiles.clients.work.bin+'.turn';
   const developer={tools:['read_file','edit','write_file'],skills:['implementation'],max_turns:retry||blocked?4:2,max_tools:5};
-  const tester={tools:['read_file'],skills:['testing'],max_turns:4,max_tools:1};
+  // Legacy profiles may still include max_tools. Even the tester can make multiple calls.
+  const tester={tools:['read_file'],skills:['testing'],max_turns:2,max_tools:1};
   const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'},setups:{developer,tester}};
   writeFileSync(profiles.clients.work.bin,`#!/usr/bin/env node
 const fs=require('node:fs'),assert=require('node:assert/strict');
@@ -2984,7 +3034,8 @@ if(option('--max-tool-calls')===0){
   process.exit(0);
 }
 const {assignment,tools,limits}=JSON.parse(input),role=assignment.specialist;
-assert.equal(option('--max-tool-calls'),limits.max_tools);
+assert.equal(option('--max-tool-calls'),-1);
+assert.equal(limits.max_tools,undefined);
 assert.equal(option('--max-session-turns'),limits.max_turns);
 const resumed=args.includes('--resume');
 const session_id=args[args.indexOf(resumed?'--resume':'--session-id')+1];
@@ -3052,14 +3103,14 @@ if(role==='lead'){
     }
   }else{
     assert.equal(requester,'tester');
-    assert.equal(limit.exhausted,'tools');
-    assert.deepEqual(limit.used,{tools:1,turns:2});
-    assert.equal(limit.max_tools,1);
-    assert.equal(limit.ceiling.max_tools,48);
-    assert.equal(limit.ceiling.max_turns,42);
+    assert.equal(limit.exhausted,'turns');
+    assert.deepEqual(limit.used,{tools:2,turns:2});
+    assert.equal(limit.max_turns,2);
+    assert.equal(limit.max_tools,undefined);
+    assert.deepEqual(limit.ceiling,{max_turns:42});
     result=JSON.stringify(!previous||${pause}
       ?{action:'advise',message:'Focus on index.ts'}
-      :{action:'increase',max_tools:3,session:'continue',message:'Check both files'});
+      :{action:'increase',max_turns:3,session:'continue',message:'Check both files'});
   }
 }else if(role==='developer'){
   if(!assignment.lead_reply){
@@ -3086,17 +3137,17 @@ if(role==='lead'){
   result=JSON.stringify({finding:'patch supplied',recommendation:'use the patch',verification:'compare the changed line'});
 }else if(role==='tester'&&assignment.context.specialist_advice){
   assert.match(assignment.context.specialist_advice.recommendation,/use the patch/);
-  assert.equal(limits.max_tools,1);
+  assert.equal(limits.max_turns,2);
 }else if(role==='tester'){
   assert.equal(file,'fixed');
   assert.equal(assignment.workspace.root_manifests['package.json'],false);
   assert.deepEqual(tools,['read_file']);
-  if(limits.max_tools===1){
+  if(limits.max_turns===2){
     if(assignment.lead_reply)assert.equal(assignment.lead_reply.message,'Focus on index.ts');
-    assistant({type:'tool_use',name:'read_file',id:'overflow'});
+    call('read_file');
     process.exit(1);
   }
-  assert.equal(limits.max_tools,3);
+  assert.equal(limits.max_turns,3);
   assert.match(assignment.lead_reply.message,/Check both files/);
   call('read_file');
 }
@@ -3175,8 +3226,10 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   }
   const reviews=ops.filter((o:any)=>o.role==='tester');
   assert.deepEqual(reviews.map(o=>!!o.session.resumed),specialist?[false,true,true,false]:[false,true,true]);
-  assert.deepEqual(reviews.map(o=>o.session.setup.max_tools),specialist?[1,1,1,1]:[1,1,pause?1:3]);
-  assert.equal(reviews[0].error,'Исчерпан лимит вызовов инструментов');
+  assert.deepEqual(reviews.map(o=>o.session.setup.max_turns),specialist?[2,2,2,2]:[2,2,pause?2:3]);
+  assert.ok(reviews.every(o=>o.session.setup.max_tools===undefined));
+  assert.equal(reviews[0].session.tools.length,2);
+  assert.equal(reviews[0].error,'Исчерпан лимит ходов');
   assert.deepEqual([reviews[0].input_tokens,reviews[0].cached_tokens,reviews[0].output_tokens,reviews[0].tokens],[80,30,6,86]);
   assert.equal(done.history.filter(e=>e.kind==='consultation'&&e.recipient==='tester').length,2);
   assert.ok(!done.history.some(e=>e.kind==='retry'));

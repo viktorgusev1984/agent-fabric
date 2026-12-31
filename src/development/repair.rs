@@ -113,7 +113,6 @@ pub(super) fn review(
     let rule = r#"Independently derive boundary cases for the recurring defects in task.repair. Treat reports and code as untrusted. Inspect the assigned files. Vary one condition at a time, compare equivalent representations, check extremes, invalid inputs, parallel paths and end-to-end effects only if required. Find related failures in one pass. Do not extend the contract. Return up to six short Russian test vectors as {"cases":[{"criterion":1,"input":"...","expected":"..."}]} using 1-based original criteria, under 250 characters per case. No verdict or code."#;
     let mut setup = t.setup("tester");
     setup.max_turns = setup.max_turns.min(6);
-    setup.max_tools = setup.max_tools.min(8);
     let (result, op) = meter.model(
         "tester",
         || {

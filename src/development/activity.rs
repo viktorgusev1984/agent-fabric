@@ -203,6 +203,7 @@ pub(super) fn begin(job: &str, role: &str, stage: Stage, rework: bool, database:
 // A stop can be committed by another Studio/MCP process. Read only the
 // indexed state, outside the activity lock and without holding a transaction.
 pub(crate) fn stop_check() -> Result<impl FnMut() -> Result<()>> {
+    let mut global = emergency::check_process()?;
     let source = CALLS.lock().unwrap().get(&current().id())
         .and_then(|c| Some((c.database.clone()?, c.job.clone())));
     let reader = source.map(|(path, job)| -> Result<_> {
@@ -212,6 +213,7 @@ pub(crate) fn stop_check() -> Result<impl FnMut() -> Result<()>> {
     }).transpose()?;
     let mut next = std::time::Instant::now();
     Ok(move || {
+        global()?;
         let Some((db, job)) = &reader else { return Ok(()) };
         let now = std::time::Instant::now();
         if now >= next {

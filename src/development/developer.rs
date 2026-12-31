@@ -88,7 +88,7 @@ fn prompt(setup: &Setup, mut data: V, rule: &str, resumed: bool) -> V {
             task.remove("task");
         }
     }
-    json!({"skills":setup.instructions(),"tools":setup.tools,"limits":{"max_tools":setup.max_tools,"max_turns":setup.max_turns},"assignment":data,"instruction":rule})
+    json!({"skills":setup.instructions(),"tools":setup.tools,"limits":{"max_turns":setup.max_turns},"assignment":data,"instruction":rule})
 }
 
 // Profiles without a native session still receive the assigned skill instructions.

@@ -8,7 +8,8 @@ type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
 type Team={setups?:Record<string,Setup>;lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
 type FactoryTemplate={id:string;title:string;description:string;example:string;result:string;roles:Record<string,string>;setups:Record<string,Setup>};
 type TemplateCatalog={check:string|null;items:FactoryTemplate[];clients:{client:string;model:string}[];default:string|null;requirements:string;blocked:string|null;warning:string|null};
-type Index={templates:TemplateCatalog;target:{repository:string;base:string;paths:string[];merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}|null;teams:Team[]};
+type Emergency={blocked:boolean;pending:boolean;rev:number;paused:number;changed:string};
+type Index={emergency:Emergency;templates:TemplateCatalog;target:{repository:string;base:string;paths:string[];merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
@@ -602,7 +603,7 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
     }
     box.append(thread);
   }
-  if(setup)box.append(node('p','Навыки · '+setup.skills.join(', ')),node('p','Инструменты · '+setup.tools.join(', ')),node('p','Лимиты · ходов '+setup.max_turns+' · вызовов '+setup.max_tools));
+  if(setup)box.append(node('p','Навыки · '+setup.skills.join(', ')),node('p','Инструменты · '+setup.tools.join(', ')),node('p','Лимит ходов · '+setup.max_turns));
   if(c.signal?.session){
     const detail=liveDetail(c.signal);
     if(detail)box.append(node('p',detail));
@@ -1219,7 +1220,7 @@ async function saveEdit(){
   if(Object.keys(roles).length>10){err.textContent='В команде не может быть больше 10 ролей.';return}
   if(!BASE.every(k=>k in roles)){err.textContent='Обязательные роли lead, developer, tester, critic должны оставаться в команде.';return}
   busy=true;++epoch;
-  const buttons=document.querySelectorAll<HTMLButtonElement>('button:enabled');
+  const buttons=document.querySelectorAll<HTMLButtonElement>('button:enabled:not(#stopAll,#allowStarts)');
   buttons.forEach(b=>b.disabled=true);
   el('live').textContent='Сохраняю…';
   try{
@@ -1249,6 +1250,41 @@ eventLine.addEventListener('blur',()=>setExpanded(eventLine,false));
 let projectOwner:string|undefined,defaultTarget:Index["target"]=null;
 const repositoryKey=(name:string)=>name.toLowerCase().replace(/\.git$/,'');
 const feed=new TurnFeed();
+// The emergency button must work even while another request is waiting for a model.
+let emergency:Emergency|undefined;
+function showEmergency(state:Emergency){
+  if(emergency&&state.rev<=emergency.rev)return;
+  emergency=state;
+  document.body.classList.toggle('halted',state.blocked);
+  el('stopAll').hidden=state.blocked&&!state.pending;
+  el('allowStarts').hidden=state.pending;
+  el('haltBanner').hidden=!state.blocked;
+  el('haltError').textContent=state.pending?'Не все задачи удалось сохранить на паузе. Повторите остановку.':'';
+  if(state.blocked){
+    el('haltTitle').textContent='Аварийная остановка · '+new Date(state.changed).toLocaleTimeString('ru')+' · приостановлено задач — '+state.paused;
+  }
+}
+async function setEmergency(blocked:boolean){
+  const button=btn(blocked?'stopAll':'allowStarts');
+  const label=button.textContent;
+  button.disabled=true;
+  button.textContent=blocked?'Останавливаю…':'Разблокирую…';
+  el('haltError').textContent='';
+  try{
+    const body=blocked?{blocked}:{blocked,rev:emergency?.rev};
+    const state=await request<Emergency>('factories/emergency',body);
+    showEmergency(state);
+  }catch(e){
+    el('haltError').textContent=(blocked?'Остановка не подтверждена. ':'Разблокировка не подтверждена. ')+String(e);
+  }finally{
+    button.disabled=false;
+    button.textContent=label;
+    if(!busy)void refresh();
+  }
+}
+el('stopAll').onclick=()=>void setEmergency(true);
+el('allowStarts').onclick=()=>void setEmergency(false);
+
 let streaming=false;
 let refreshing=0,refreshQueued=false,refreshError='';
 async function refresh(){
@@ -1263,6 +1299,7 @@ async function refresh(){
   try{
     const data=await request<Index>('factories');
     if(ticket!==epoch)return;
+    showEmergency(data.emergency);
     const id=location.hash.slice(1);
     const t=data.teams.find(x=>x.id===id||(linked?.id===id&&x.id===linked.team)||x.improvements?.some(j=>j.id===id)||x.jobs.some(j=>j.id===id))??data.teams[0];
     const pinned=recording?.team===t?.id?recording?.id:undefined;
@@ -1357,10 +1394,10 @@ async function refresh(){
   }
 }
 async function send(action:string,body:object){
-  if(busy)return;
+  if(busy||emergency?.blocked&&['start','resume','message','create'].includes(action))return;
   busy=true;++epoch;
   el('error').textContent='';
-  const buttons=document.querySelectorAll<HTMLButtonElement>('button:enabled');
+  const buttons=document.querySelectorAll<HTMLButtonElement>('button:enabled:not(#stopAll,#allowStarts)');
   buttons.forEach(b=>b.disabled=true);
   el('live').textContent=action==='create'?'Собираю команду…':'Отправляю…';
   try{
@@ -1401,7 +1438,7 @@ function showCatalog(catalog:TemplateCatalog){
       const rights=role==='developer'?'изменения в пределах назначения':'только чтение';
       details.append(node('summary',(names[role]??role)+' · '+rights),node('p',mission),
         node('p','Навыки · '+setup.skills.join(', ')),node('p','Инструменты · '+setup.tools.join(', ')),
-        node('p','До '+setup.max_turns+' ходов и '+setup.max_tools+' вызовов инструментов.'));
+        node('p','До '+setup.max_turns+' ходов.'));
       brief.append(details);
     }
   }
