@@ -200,7 +200,13 @@ fn tool_error(name: &str, result: &V) -> &'static str {
     let message = message.to_ascii_lowercase().replace('_', " ");
     let has = |phrases: &[&str]| phrases.iter().any(|phrase| message.contains(phrase));
     let search = name == "grep_search";
-    if has(&["permission denied", "access denied", "eacces", "eperm"]) {
+    if matches!(name, "edit" | "write_file") && has(&["has not been read", "read the file first"]) {
+        "Перед правкой нужно прочитать файл в текущем сеансе"
+    } else if name == "edit" && has(&["0 occurrences found", "exact text in old string was not found", "no match found"]) {
+        "Не найден точный фрагмент для замены. Перечитайте участок и сократите исходный текст"
+    } else if name == "edit" && has(&["multiple occurrences", "more than one occurrence"]) {
+        "Фрагмент встречается несколько раз. Выберите уникальный участок"
+    } else if has(&["permission denied", "access denied", "eacces", "eperm"]) {
         "Отказано в доступе"
     } else if has(&[
         "outside the workspace",
@@ -447,6 +453,7 @@ pub(crate) fn local_stop(e: &anyhow::Error) -> bool {
 pub(crate) enum SessionLimit {
     Turns,
     Retries,
+    ToolErrors,
 }
 
 impl std::fmt::Display for SessionLimit {
@@ -454,10 +461,39 @@ impl std::fmt::Display for SessionLimit {
         f.write_str(match self {
             Self::Turns => "Исчерпан лимит ходов",
             Self::Retries => "Достигнут лимит повторов запроса",
+            Self::ToolErrors => "Три неудачные попытки изменить файл без успешной правки",
         })
     }
 }
 impl std::error::Error for SessionLimit {}
+
+fn stalled_writes(tools: &[Tool]) -> bool {
+    tools.iter().rev()
+        .filter(|t| matches!(t.name.as_str(), "edit" | "write_file"))
+        .take_while(|t| t.ok == Some(false))
+        .take(3).count() == 3
+}
+
+#[cfg(test)]
+mod write_progress_tests {
+    use super::*;
+    #[test]
+    fn only_failed_writes_accumulate_across_reads() {
+        let tool = |name: &str, ok| Tool { turn: None, name: name.into(), ok: Some(ok) };
+        let mut batch = vec![tool("edit",false), tool("read_file",true), tool("edit",false)];
+        assert!(!stalled_writes(&batch));
+        batch.push(tool("write_file",false));
+        assert!(stalled_writes(&batch));
+        batch.push(tool("edit",true));
+        batch.push(tool("edit",false));
+        assert!(!stalled_writes(&batch));
+        assert!(tool_error("edit",&json!({"content":"0 occurrences found for old_string"})).contains("точный"));
+        for name in ["edit", "write_file"] {
+            let error = json!({"content": "File /private/dir/example.md has not been read in this session. Use the read_file tool first"});
+            assert_eq!(tool_error(name, &error), "Перед правкой нужно прочитать файл в текущем сеансе");
+        }
+    }
+}
 
 const INVALID: &str = "Нарушена последовательность событий сеанса Nessy";
 impl Parser {
@@ -467,6 +503,8 @@ impl Parser {
             usage: TurnUsage::default(),
             previous_read: false,
             session: Session {
+                visited: vec![],
+                model: None,
                 resumed: false,
                 turns: 1,
                 usage_by_turn: vec![],
@@ -503,8 +541,9 @@ impl Parser {
             }}), 1);
         }
     }
-    pub fn init(&self, e: &V) -> Result<()> {
+    pub fn init(&mut self, e: &V) -> Result<()> {
         let tools = list(&e["tools"])?;
+        self.session.model = Some(text(&e["model"])?.to_owned());
         ensure!(
             tools.len() == self.session.setup.tools.len()
                 && self
@@ -619,7 +658,7 @@ impl Parser {
                                 None
                             };
                             self.last_file = file.clone();
-                            self.ids.insert(id.into(), (n, file.filter(|_| matches!(name, "read_file" | "grep_search"))));
+                            self.ids.insert(id.into(), (n, file));
                             self.session.tools.push(Tool {
                                 turn: Some(self.session.turns),
                                 name: name.to_string(),
@@ -642,6 +681,12 @@ impl Parser {
                     let tool = &mut self.session.tools[*i];
                     ensure!(tool.ok.is_none(), "{INVALID}");
                     tool.ok = Some(!b["is_error"].as_bool().context(INVALID)?);
+                    if tool.ok == Some(true) && matches!(tool.name.as_str(), "read_file" | "grep_search")
+                        && let Some(path) = file
+                        && self.session.visited.len() < 24 && !self.session.visited.contains(path)
+                    {
+                        self.session.visited.push(path.clone());
+                    }
                     if tool.ok == Some(false) {
                         let name = tool.name.clone();
                         self.session.record(Incident::ToolError {
@@ -660,6 +705,12 @@ impl Parser {
                     self.live = Phase::Waiting;
                 }
                 self.start();
+                // Wait for the complete batch. Interleaved reads do not repair a failed edit.
+                if self.next_turn && self.session.setup.writes()
+                    && stalled_writes(&self.session.tools)
+                {
+                    bail!(SessionLimit::ToolErrors);
+                }
             }
             Some("result") => {
                 if e["permission_denials"].as_array().is_none_or(Vec::is_empty) {

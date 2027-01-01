@@ -276,7 +276,7 @@ impl<'a> Stream<'a> {
                 ensure!(e["session_id"] == c.id.as_str(), "Клиент не подтвердил назначенный сеанс Nessy");
             }
             self.initialized = true;
-            if let Some(parser) = &self.native {
+            if let Some(parser) = &mut self.native {
                 parser.init(&e)?;
                 self.last = Some(now);
             }

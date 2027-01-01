@@ -6,9 +6,17 @@ use super::*;
 // Profiles come from the owner's trusted registry. The lead may select part
 // numbers only. Existing jobs never acquire a new destination on restart.
 pub(super) fn strong_profile() -> Result<Option<V>> {
-    std::env::var_os("FABRIC_STRONG_CLIENT")
+    role_profile("FABRIC_STRONG_CLIENT")
+}
+
+pub(super) fn developer_profile() -> Result<Option<V>> {
+    role_profile("FABRIC_DEVELOPER_CLIENT")
+}
+
+fn role_profile(key: &str) -> Result<Option<V>> {
+    std::env::var_os(key)
         .map(|id| {
-            let id = id.to_str().context("Проверьте имя усиленного профиля")?;
+            let id = id.to_str().context("Проверьте имя профиля роли")?;
             ensure!(
                 !id.is_empty() && id != "http",
                 "Нужен именованный профиль CLI"
@@ -23,7 +31,9 @@ impl Job {
         self.strong.as_ref().unwrap_or(&t.model)
     }
     pub(super) fn developer_model<'a>(&'a self, t: &'a Team, i: usize) -> &'a V {
-        if self.adaptation.strong_parts.contains(&(i + 1)) {
+        if let Some(client) = &self.developer_client {
+            client
+        } else if self.adaptation.strong_parts.contains(&(i + 1)) {
             self.lead_model(t)
         } else {
             &t.model

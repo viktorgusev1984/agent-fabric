@@ -5,7 +5,7 @@ import {findingDetails,tune,ruleDetails,roleCounts,sessionCounts,TurnFeed,type T
 import {observed,pausedRecommendation,budgetBadges,budgetTerms,type Budget,deliveryTerms,type MergePolicy,type Summary,assignmentView,liveAction,liveDetail,toolTrace,incidentText,jobJournal,operationError,withSessionDetails,type Setup} from './timeline.js';
 type Experience={learned:string[];samples:number;saved:number;reviewed:number};
 type FixChecks=Record<string,{method:'paired'|'independent';criteria:string[]}>;
-type Team={setups?:Record<string,Setup>;lead_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
+type Team={setups?:Record<string,Setup>;lead_model?:string;developer_model?:string;projects?:{id:string;repository:string;base:string;merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}[];experience?:Experience;id:string;repository:string;base:string;title:string;source:{name:string;revision:number}|null;roles:Record<string,string>;model:{model:string;client?:string};jobs:Summary[];improvements?:Summary[]};
 type FactoryTemplate={id:string;title:string;description:string;example:string;result:string;roles:Record<string,string>;setups:Record<string,Setup>};
 type TemplateCatalog={check:string|null;items:FactoryTemplate[];clients:{client:string;model:string}[];default:string|null;requirements:string;blocked:string|null;warning:string|null};
 type Emergency={blocked:boolean;pending:boolean;rev:number;paused:number;changed:string};
@@ -13,7 +13,7 @@ type Index={emergency:Emergency;templates:TemplateCatalog;target:{repository:str
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
-const names:Record<string,string>={'advisor#recovery':'Приглашённый специалист',lead:'Руководитель',tester:'Тестировщик',[baselineKey]:'Входная проверка',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
+const names:Record<string,string>={'planner#lead':'Планировщик','advisor#recovery':'Приглашённый специалист',lead:'Руководитель',tester:'Тестировщик',[baselineKey]:'Входная проверка',developer:'Разработчик',critic:'Критик',owner:'Вы',github:'GitHub',system:'Система'};
 let job:Job|undefined,team:Team|undefined,creating=false,busy=false,epoch=0;
 function node(tag:string,text:string,cls=''){
   const n=document.createElement(tag); n.textContent=text; n.className=cls; return n;
@@ -202,6 +202,26 @@ function connect(frame?:Frame){
   const plan=planRoute(rows[0]);
   // Внутри первой фазы направление всегда вертикальное, даже на широком экране.
   for(const {from,to} of plan.links){
+    if(to.key==='planner#lead'&&to.passed){
+      const x=from.centerX,tip=from.bottom+4;
+      const d='M'+to.centerX+' '+to.top+' V'+(to.top+tip)/2+' H'+x+' V'+tip;
+      connection(d,to.key,'lead','passed');
+      line('M'+(x-4)+' '+(tip+6)+' L'+x+' '+tip+' L'+(x+4)+' '+(tip+6),colors.passed,2);
+      continue;
+    }
+    // The lead orders the baseline check. Bypass the planner on the side
+    // opposite the consultation route when all three cards are visible.
+    if(to.key===baselineKey&&rows[0].some(p=>p.key==='planner#lead')){
+      const side=vertical?1:-1;
+      const start=vertical?from.right:from.left;
+      const edge=vertical?Math.max(...rows[0].map(p=>p.right)):Math.min(...rows[0].map(p=>p.left));
+      const x=(vertical?to.right:to.left)+side*4,y=to.centerY;
+      const d='M'+start+' '+from.centerY+' H'+(edge+side*10)+' V'+y+' H'+x;
+      const state=progress(to);
+      connection(d,'lead',baselineKey,state);
+      line('M'+(x+side*6)+' '+(y-4)+' L'+x+' '+y+' L'+(x+side*6)+' '+(y+4),colors[state],2);
+      continue;
+    }
     const x=to.centerX,tip=to.top-4;
     const d='M'+from.centerX+' '+from.bottom+' V'+(from.bottom+tip)/2+' H'+x+' V'+tip;
     const state=progress(to);
@@ -243,7 +263,7 @@ function connect(frame?:Frame){
     const incoming=links.filter(l=>l.to===to);
     const offset=to==='acceptance'?0:(incoming.indexOf(link)-(incoming.length-1)/2)*10;
     const out=stacked(a.lane),into=stacked(b.lane);
-    const viaLead=vertical&&recovering&&from==='plan'&&rows[0].length>1;
+    const viaLead=vertical&&from==='plan'&&entry!==rows[0].at(-1);
     const x=a.pos.end,y=a.pos.mid,u=b.pos.start-5,v=b.pos.mid+offset;
     const fork=from==='plan'&&split,merge=to==='acceptance'&&incoming.length>1;
     const branch=fork?junction:(Math.max(...rows[b.lane-1].map(p=>p.end))+b.pos.start)/2;
@@ -463,7 +483,7 @@ function contents(button:HTMLButtonElement,c:Card,i:number,j?:Job){
     c.files.length?c.files[0].split('/').at(-1)!+(c.files.length>1?' +'+(c.files.length-1):''):
     i===1&&!c.key.startsWith('developer')?'По файлам':
     c.invited?'Приглашён':'В команде';
-  const status=c.state==='passed'?(c.key==='lead'?'План готов':c.key==='advisor#recovery'?c.status:c.key===baselineKey?'Готово':i===5&&j?label(j):'Готово'):(c.waitReason??c.status).replace(/^[↶!] /,'');
+  const status=c.state==='passed'?(c.key==='lead'?'План готов':c.key==='advisor#recovery'||c.key==='planner#lead'?c.status:c.key===baselineKey?'Готово':i===5&&j?label(j):'Готово'):(c.waitReason??c.status).replace(/^[↶!] /,'');
   const state=node('small','');
   state.append(node('span',status,'reason'));
   button.replaceChildren(node('strong',title),node('span',sub,counts?'sub sessionCounts':'sub'),state);
@@ -582,11 +602,12 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   const setup=c.session?.setup??guest?.setup??(mode==='design'?t.setups?.[role]:undefined);
   const notes=j?.project_memory?.saved.filter(n=>n.role===c.key)??[];
   const tokenCosts=roleTokenCosts(c.key,stage);
-  const key=JSON.stringify([selected,t.id,j?.id,mode,c,snapshot,authors,notes,events.length,calls.length,calls.at(-1),t.roles[role],setup,tokenCosts]);
+  const key=JSON.stringify([selected,t.id,j?.id,(j??t).lead_model,(j??t).developer_model,mode,c,snapshot,authors,notes,events.length,calls.length,calls.at(-1),t.roles[role],setup,tokenCosts]);
   if(box.dataset.key===key&&box.childElementCount)return;
   box.dataset.key=key;
   const threadId=JSON.stringify([j?.id,selected]);
   const threadOpen=box.dataset.thread===threadId&&!!box.querySelector('details.consultation[open]');
+  const toolsOpen=box.dataset.thread===threadId&&!!box.querySelector('details.plannerTools[open]');
   const turnsOpen=box.dataset.thread===threadId&&!!box.querySelector(':scope > details.turnHistory[open]');
   box.dataset.thread=threadId;
   box.replaceChildren(node('strong',c.title+' · '+(c.waitReason??c.status)));
@@ -603,7 +624,14 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
     }
     box.append(thread);
   }
-  if(setup)box.append(node('p','Навыки · '+setup.skills.join(', ')),node('p','Инструменты · '+setup.tools.join(', ')),node('p','Лимит ходов · '+setup.max_turns));
+  if(c.key==='planner#lead')box.append(node('p','Изучает проект с помощью инструментов чтения. Руководитель утверждает план и назначает исполнителей.'));
+  if(setup&&c.key==='planner#lead'){
+    const tools=document.createElement('details');
+    tools.className='plannerTools';
+    tools.open=toolsOpen;
+    tools.append(node('summary','Инструменты · '+setup.tools.length),node('p',setup.tools.join(', ')));
+    box.append(node('p','Навыки · '+setup.skills.join(', ')),tools,node('p','Лимит ходов · '+setup.max_turns));
+  }else if(setup)box.append(node('p','Навыки · '+setup.skills.join(', ')),node('p','Инструменты · '+setup.tools.join(', ')),node('p','Лимит ходов · '+setup.max_turns));
   if(c.signal?.session){
     const detail=liveDetail(c.signal);
     if(detail)box.append(node('p',detail));
@@ -622,7 +650,12 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
   if(!['system','github','check'].includes(role)){
     const lead=j?j.lead_model:t.lead_model;
     const strong=role==='lead'||role==='critic'||(role==='developer'&&j?.adaptation?.strong_parts?.includes(Number(c.key.split('#')[1]??1)));
-    if(mode==='replay'&&lead&&role==='developer')box.append(node('p','Модель исполнителя не записана в истории'));
+    const developer=(j??t).developer_model;
+    const actual=c.signal?.session?.model??c.session?.model??calls.at(-1)?.op.session?.model;
+    if(actual)box.append(node('p',actual));
+    else if(c.key==='planner#lead')box.append(node('p',lead??t.model.model));
+    else if(role==='developer'&&developer)box.append(node('p',developer));
+    else if(mode==='replay'&&lead&&role==='developer')box.append(node('p','Модель исполнителя не записана в истории'));
     else box.append(node('p',strong&&lead?lead:[t.model.client,t.model.model].filter(Boolean).join(' · ')));
     if(mode!=='replay'&&t.roles[role])box.append(node('p','Текущая роль · '+t.roles[role]));
   }
@@ -655,6 +688,7 @@ function inspect(t:Team,j:Job|undefined,rows:Card[][]){
     entry.append(node('summary',new Date(time).toLocaleTimeString('ru')+' · '+name+(estimate?' · '+estimate:'')+' · '+ms+' мс'+issue+gap),
       node('p','Итерация '+iteration+' · '+result));
     if(op.name==='model'){
+      if(op.session?.model)entry.append(node('p',op.session.model));
       for(const e of op.session?.incidents??[])entry.append(node('p',new Date(e.time).toLocaleTimeString('ru')+' · '+incidentText(e)));
       if(op.session)entry.append(node('p',sessionCounts(op.session)),node('p',toolTrace(op.session)),node('p','Навыки · '+op.session.setup.skills.join(', ')));
       entry.append(node('p',(op.partial_tokens?'Учтена часть токенов · ':'Токены · ')+(op.tokens??'нет данных')+' · вход '+(op.input_tokens??'—')+
@@ -702,7 +736,10 @@ function paint(animate:boolean|Frame=false){
   const roles=j?.role_keys?.length?j.role_keys:Object.keys(t.roles);
   const action=movement(frame);
   returnRoute=reworkRoute(j?.timeline??[]);
-  const rows=handoffRows(roles,j);
+  const live=mode==='current'&&j?.state==='running'&&(!refreshError||streaming);
+  const current=live?(t.jobs.find(x=>x.id===j.id)??t.improvements?.find(x=>x.id===j.id)):undefined;
+  const activity=live?feed.activity(j,current?.rev===j.rev?current.activity:undefined):undefined;
+  const rows=handoffRows(roles,j&&{...j,activity});
   for(const id of ['design','current','replay'])btn(id).setAttribute('aria-pressed',String(id===mode));
   btn('current').disabled=!job;
   btn('assignments').hidden=mode!=='current'||latestAssignments(events)<0;
@@ -724,9 +761,6 @@ function paint(animate:boolean|Frame=false){
   el('mapTask').title=el('mapTask').textContent;
   staffing(t,j);
   renderMemory(j,rows);
-  const live=mode==='current'&&j?.state==='running'&&(!refreshError||streaming);
-  const current=live?(t.jobs.find(x=>x.id===j.id)??t.improvements?.find(x=>x.id===j.id)):undefined;
-  const activity=live?feed.activity(j,current?.rev===j.rev?current.activity:undefined):undefined;
   const waiting=current?.rev===j?.rev&&current?.waiting_for?label(current):undefined;
   if(waiting)el('state').textContent=waiting;
   const report=renderTask(j,t.id,replay,activity,live?[...feed.pending.values()]:undefined);
@@ -1148,11 +1182,12 @@ function conversation(t:Team,j?:Job,historical=false){
     el('submit').textContent=start?'Поставить задачу':'Пересмотреть план';
     el('submit').classList.toggle('primary',!advice);
     btn('submit').disabled=picker.required&&!target||locked||active&&!selected;
+    const models=[...new Set([t.model.model,t.developer_model,t.lead_model].filter(Boolean))];
     el('consent').textContent=locked?'При публикации уточнения недоступны.':advice?
       'Рекомендация сохраняет этап, правки и замечания. Пересмотр плана запускает планирование заново.':!start?'Команда пересмотрит критерии с учётом сообщения.':
       picker.required&&!target?'Выберите проект для новой задачи.':
       active&&!Object.keys(checks).length?'В проекте нет проверок исправлений. Добавьте согласованную проверку в fix_checks.':
-      (selected?'Критерии · '+selected.criteria.join(' · ')+'. ':'')+'Передать требования и нужные файлы '+(t.lead_model?'моделям '+t.model.model+' и '+t.lead_model:'модели')+'. '+(target??t).repository+' · '+(target??t).base+'. '+deliveryTerms(destination?.merge)+budgetTerms(destination?.budget)+(destination?.max_iterations?' Лимит итераций · '+destination.max_iterations:'');
+      (selected?'Критерии · '+selected.criteria.join(' · ')+'. ':'')+'Передать требования и нужные файлы '+((models.length>1?'моделям ':'модели ')+models.join(', '))+'. '+(target??t).repository+' · '+(target??t).base+'. '+deliveryTerms(destination?.merge)+budgetTerms(destination?.budget)+(destination?.max_iterations?' Лимит итераций · '+destination.max_iterations:'');
   };
   intent.onchange=picker.onchange=select('category').onchange=select('fixCheck').onchange=choose;
   choose();

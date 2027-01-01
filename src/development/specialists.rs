@@ -5,7 +5,7 @@ const TOOLS: &[&str] = &["read_file", "grep_search", "glob", "edit", "write_file
 const SKILLS: &[(&str, &str)] = &[
     (
         "planning",
-        "Trace the entry point, callers and tests. Group coupled changes into one assignment. Specify measurable outcomes and invite help only for an independent risk.",
+        "When context.planner.findings is present, review the proposal against the owner decisions and resolve only specific gaps. Otherwise trace the entry point, callers and tests. Group coupled changes into one assignment. Specify measurable outcomes and invite help only for an independent risk.",
     ),
     (
         "implementation",

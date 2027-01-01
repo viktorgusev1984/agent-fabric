@@ -11,7 +11,7 @@ export type Setup={skills:string[];tools:string[];max_turns:number};
 type Incident={time:string;turn:number}&(
   {kind:'retry';number:number;delay_ms?:number|null;reason?:string}|{kind:'tool_error';tool:string;file?:string;reason?:string}
 );
-type Session={resumed?:boolean;setup:Setup;turns:number;tools:{name:string;ok:boolean|null;turn?:number}[];retries?:number;incidents?:Incident[];usage_by_turn?:TurnUsage[]};
+type Session={model?:string;resumed?:boolean;setup:Setup;turns:number;tools:{name:string;ok:boolean|null;turn?:number}[];retries?:number;incidents?:Incident[];usage_by_turn?:TurnUsage[]};
 export type TurnUsage = {
   time:string; turns:number;
   input_tokens:number; cached_tokens:number|null; output_tokens:number; tokens:number;
@@ -72,6 +72,7 @@ export type Job = Summary & Balance & {
   observations?:(Observation & {event:string;version:string;receipt:string;result:string;recorded:string;from?:string;until?:string;note?:string;followup?:string})[];
   project_memory?:{saved:MemoryNote[];inherited:MemoryNote[]};
   lead_model?:string;
+  developer_model?:string;
   evaluator?:string;
   target?:{repository:string;base:string;merge?:MergePolicy};
   usage?:import('./metrics.js').Report;
@@ -220,7 +221,7 @@ export function atFrame(j:Job,f:Frame):Job {
       inherited:j.project_memory.inherited,
       saved:j.project_memory.saved.filter(note=>note.seq<=f.seq)
     },
-    lead_model:j.lead_model,improvement:j.improvement,history,pr:f.pr,url:f.pr?j.url:null,workers:f.workers,role_keys:j.role_keys,
+    lead_model:j.lead_model,developer_model:j.developer_model,improvement:j.improvement,history,pr:f.pr,url:f.pr?j.url:null,workers:f.workers,role_keys:j.role_keys,
     messages:history.filter(e=>e.role==='owner'&&e.kind!=='recommendation').map(e=>e.text),head:'',merged:'',files:[],
     adaptation:{parts,current:f.completed?.length??0,completed:f.completed,running:f.running,failed:f.failed,depends_on:f.depends_on,setbacks:0}
   };
@@ -388,6 +389,7 @@ export function liveAction(c:Card,j:Job,signal?:Signal){
   if(c.key==='check#diff')return 'Сверяет изменения';
   if(c.key==='check#project')return 'Проверяет проект';
   switch(c.key.split('#')[0]){
+    case 'planner':return 'Исследует проект';
     case 'lead':return j.workers?.advisory?.[0]?.key==='lead'?'Меняет подход':j.workers?.consultation?.length?'Отвечает на вопрос':j.stage==='assess'?'Оценивает задачу':'Составляет план';
     case 'developer':return j.timeline?.some(f=>movement(f)==='rework')?'Дорабатывает код':'Готовит правки';
     case 'tester':return 'Сверяет критерии';
@@ -524,11 +526,11 @@ export function movementTitle(rows:Card[][],j?:Job){
   return '';
 }
 
-// Узлы планирования последовательны. Только последний связан с разработчиками.
-export function planRoute<T>(nodes:T[]){
+// The planner reports back to the lead and never assigns developers.
+export function planRoute<T extends {key?:string}>(nodes:T[]){
   return {
-    links:nodes.slice(1).map((to,i)=>({from:nodes[i],to})),
-    outgoing:nodes.slice(-1)
+    links:nodes.slice(1).map(to=>({from:nodes[0],to})),
+    outgoing:nodes.filter(node=>node.key!=='planner#lead').slice(-1)
   };
 }
 // R41: причина паузы — текст последней видимой записи истории без пробелов
@@ -571,6 +573,19 @@ export function graph(roles:string[],j?:Job):Card[][] {
   const baselineEvents=j?.history?.filter(e=>e.role===baselineKey)??[];
   const assigned=!!baseline||baselineEvents.length>0;
   const plan=[card(0,'lead','Руководитель',[],assigned?'passed':undefined)];
+  const plannerKey='planner#lead';
+  const planning=j?.state==='running'&&j.stage==='plan'&&!!j.activity?.[plannerKey];
+  const lastPlan=j?.usage?.ops.filter(op=>op.role===plannerKey).at(-1)
+    ??j?.timeline?.flatMap(f=>f.operations??[]).filter(op=>op.role===plannerKey).at(-1);
+  if(planning||lastPlan||j?.history.some(e=>e.role===plannerKey)){
+    const failed=!planning&&lastPlan?.ok===false;
+    if(planning||failed&&active===0&&!j?.activity?.lead&&j?.state==='running'){
+      Object.assign(plan[0],{state:'',status:'Ожидает',waitReason:planning?'Ждёт планировщика':'План не получен'});
+    }
+    plan.push({...card(0,plannerKey,'Планировщик'),invited:true,
+      state:planning?'active':failed?'failed':'passed',
+      status:planning?'Исследует проект':failed?'Ошибка планирования':'План передан'});
+  }
   if(revision){
     plan[0]=card(1,'lead','Руководитель',[],revision.status);
     if(plan[0].state==='active')plan[0].status='Разбирает замечания';
@@ -681,11 +696,13 @@ export function graph(roles:string[],j?:Job):Card[][] {
   }
   const invitation=j?.history.map(e=>e.kind).lastIndexOf('strategy_selected')??-1;
   if(j&&invitation>=0){
-    const answered=j.history.slice(invitation+1).some(e=>e.kind==='specialist_advice');
+    const after=j.history.slice(invitation+1);
+    const answered=after.some(e=>e.kind==='specialist_advice');
+    const fallback=after.some(e=>e.kind==='strategy_fallback');
     const running=advisory?.key==='advisor#recovery';
     plan.push({...card(1,'advisor#recovery',j.history[invitation].title??'Специалист'),invited:true,
       state:running?'active':answered?'passed':'hold',
-      status:running?'Разбирает проблему':answered?'Совет передан':'Разбор прерван'});
+      status:running?'Разбирает проблему':answered?'Совет передан':fallback?'Лимит ходов. Продолжаем по плану руководителя':'Разбор прерван'});
   }
   if(boundary){
     const tester=card(1,'tester','Тестировщик',[],boundary.status);

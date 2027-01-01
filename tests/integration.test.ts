@@ -525,7 +525,7 @@ async function generationFixture(t: TestContext, usage?:object) {
   return { calls, answers, settings, cli, args, send, http };
 }
 
-async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts'],exclude:string[]=[],cost_micros?:number,clients?:string) {
+async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts'],exclude:string[]=[],cost_micros?:number,clients?:string,roles:{strong?:string,developer?:string}={}) {
   const { answers, calls, settings } = await generationFixture(t,{
     prompt_tokens:90, prompt_tokens_details:{cached_tokens:30}, completion_tokens:20, total_tokens:110, cost_micros
   });
@@ -597,7 +597,10 @@ else if(method==='POST' && path==='pulls'){
     fs.appendFileSync(file+'.writes','1');fs.writeFileSync(file+'.merged',sha);emit({merged:true,sha});
   } else process.exit(1);
 }`,{mode:0o755});
-  if(clients)Object.assign(settings,{FABRIC_CLIENTS_FILE:clients,FABRIC_DEVELOPMENT_HARNESS:'work'});
+  if(clients)Object.assign(settings,{FABRIC_CLIENTS_FILE:clients,
+    FABRIC_DEVELOPMENT_HARNESS:['work',roles.strong,roles.developer].filter(Boolean).join(',')});
+  if(roles.strong)settings.FABRIC_STRONG_CLIENT=roles.strong;
+  if(roles.developer)settings.FABRIC_DEVELOPER_CLIENT=roles.developer;
   const { request, url, dir:db }=await start(t,settings);
   const mcp=(name:string,args:object,development=true)=>JSON.parse(execFileSync(bin,
     ['--home',db,'mcp',...(development?['--development']:[])],{env:settings,encoding:'utf8',
@@ -2746,9 +2749,57 @@ test('recovery recruits a scoped developer and still checks and reviews before p
   for(const role of ['tester','critic','github'])assert.ok(roles.indexOf(role)>roles.lastIndexOf('developer'));
   assert.equal(answers.length,0);
 });
+// The planner receives an isolated checkout and proposes a different scope.
+const plannerFixture=(limit="",plannerModel="local")=>`
+if(role==='planner#lead'){
+  const option=k=>args[args.indexOf(k)+1];
+  assert.equal(option('--approval-mode'),'default');
+  assert.equal(option('--max-tool-calls'),'-1');
+  assert.equal(option('--max-session-turns'),'42');
+  assert.equal(option('--model'),${JSON.stringify(plannerModel)});
+  if(option('--model')!=='local')assert.equal(option('--auth-type'),'review-profile');
+  assert.ok(args.includes('--exclude-tools')&&args.includes('--safe-mode')&&args.includes('edit')&&args.includes('write_file'));
+  assert.ok(!fs.existsSync('.git'));
+  assert.ok(fs.existsSync('.fabric-availability'));
+  assert.ok(fs.existsSync('index.ts'));
+  fs.writeFileSync('index.ts','must never propagate');
+  const model=option('--model'),session_id=option('--session-id');
+  assert.ok(tools.includes('read_file')&&!tools.includes('edit')&&!tools.includes('write_file'));
+  emit({type:'system',subtype:'init',model,session_id,tools});
+  const assistant=block=>emit({type:'assistant',message:{model,content:[block]}});
+  for(const id of ['1','2']){
+    assistant({type:'tool_use',id,name:'read_file',input:{file_path:'index.ts'}});
+    emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:false,content:'private evidence'}]}});
+  }
+  const limit=${JSON.stringify(limit)};
+  if(limit==='retries'){
+    for(let i=0;i<3;i++)emit({type:'system',subtype:'retry',data:{reason:'network_error'}});
+    process.exit(1);
+  }
+  if(limit==='turns'){
+    for(let i=3;i<42;i++){
+      assistant({type:'tool_use',id:String(i),name:'read_file',input:{file_path:'index.ts'}});
+      emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:String(i),is_error:false,content:'ok'}]}});
+    }
+    emit({type:'result',subtype:'error_max_turns',num_turns:42,is_error:true,permission_denials:[]});
+    process.exit(1);
+  }
+  const result=JSON.stringify({findings:'trace index.ts',criteria:['proposal'],files:['extra.ts'],steps:['test']});
+  assistant({type:'text',text:result});
+  emit({type:'result',subtype:'success',num_turns:3,is_error:false,result,permission_denials:[],
+    usage:{input_tokens:100,cache_read_input_tokens:35,output_tokens:8}});
+  process.exit(0);
+}
+`;
+
 test('native factory tests drafts in isolation and a guest checks the actual edited tree before merge',async t=>{
-  const {profiles,settings}=native(t);
-  const developer={tools:['read_file','edit'],skills:['implementation'],max_turns:7};
+  const {profiles,settings,save}=native(t);
+  const model='local-review';
+  const devModel='local-code';
+  Object.assign(profiles.clients,{coder:{...profiles.clients.work,model:devModel,auth_type:'code-profile'}});
+  Object.assign(profiles.clients,{reviewer:{...profiles.clients.work,model,auth_type:'review-profile'}});
+  save();
+  const developer={tools:['read_file','edit','write_file'],skills:['implementation'],max_turns:7};
   const guest={tools:['read_file'],skills:['security'],max_turns:4};
   const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'},setups:{developer}};
   // Together these files exceed the inline prompt limit. Native sessions only receive names.
@@ -2766,6 +2817,31 @@ if(option('--max-tool-calls')==='0'){
   process.exit(0);
 }
 const {assignment,tools,skills,instruction}=JSON.parse(input),role=assignment.specialist;
+${plannerFixture("",model)}
+const strong=role==='lead'||role==='critic';
+const model=option('--model');
+assert.equal(model,strong?'${model}':role==='developer'?'${devModel}':'local');
+assert.equal(option('--auth-type'),strong?'review-profile':role==='developer'?'code-profile':'openai');
+assert.ok(fs.existsSync('root-guide.md'));
+assert.ok(fs.statSync('view.test.ts').size > 320000);
+assert.ok(fs.readFileSync('view.test.ts','utf8').includes('example=fixture'));
+assert.ok(!input.includes('example=fixture'));
+if(!['lead','developer'].includes(role)){
+  assert.ok(assignment.context.patch.includes('.fabric-review.diff'));
+  assert.ok(fs.readFileSync('.fabric-review.diff','utf8').includes('example=fixture'));
+}
+if(role==='lead'){
+  assert.match(fs.readFileSync('.fabric-availability','utf8'),/root-guide.md  read only/);
+  assert.ok(instruction.includes('.fabric-availability'));
+}
+if(role==='lead'&&!assignment.context.requester){
+  assert.equal(assignment.context.strong_available,false);
+  assert.equal(assignment.context.planner.findings,'trace index.ts');
+  assert.match(instruction,/Use tools only to verify a specific gap/);
+  assert.match(JSON.stringify(skills),/context.planner.findings/);
+  assert.deepEqual(assignment.context.planner.files,['extra.ts']);
+  assert.ok(!('root-guide.md' in assignment.context.available_bytes));
+}
 assert.ok(args.includes('--safe-mode'));
 assert.ok(args.includes('save_memory'));
 assert.ok(instruction.includes('save_project_memory'));
@@ -2783,8 +2859,8 @@ for(const name of ['read_file','grep_search','glob','edit','write_file','run_she
 }
 const resumed=args.includes('--resume');
 const session_id=args[args.indexOf(resumed?'--resume':'--session-id')+1];
-emit({type:'system',subtype:'init',model:'local',tools,session_id});
-const assistant=b=>emit({type:'assistant',message:{model:'local',content:[b]}});
+emit({type:'system',subtype:'init',model,tools,session_id});
+const assistant=b=>emit({type:'assistant',message:{model,content:[b]}});
 let turns=1;
 function call(name,missing=false){
   const id=String(turns++);
@@ -2794,8 +2870,14 @@ function call(name,missing=false){
 const lead=role==='lead',writer=role==='developer';
 const asking=writer&&!assignment.lead_reply,consulting=lead&&assignment.context.requester;
 call('read_file',asking);
-assert.equal(fs.readFileSync('extra.ts','utf8'),'untouched');
+if(lead||writer&&!assignment.test_result)assert.equal(fs.readFileSync('extra.ts','utf8'),'untouched');
+else {
+  assert.equal(fs.readFileSync('extra.ts','utf8'),'updated');
+  assert.equal(fs.readFileSync('scripts/probe.ts','utf8'),'new');
+}
 if(writer){
+  assert.ok(instruction.includes('Edit or create any necessary project'));
+  assert.ok(assignment.workspace.protected.includes('root-guide.md'));
   assert.deepEqual(assignment.context.files,['index.ts','view.test.ts','view.ts']);
   assert.ok(fs.statSync('view.test.ts').size>64000);
 }
@@ -2809,11 +2891,19 @@ if(writer&&!asking){
   assert.ok(!instruction.includes('run_tests'));
   assert.equal(assignment.test_runs_remaining,check?(check.passed?0:1):2);
   if(check){
-    assert.deepEqual(assignment.draft_files,['index.ts']);
+    assert.ok(resumed);
+    assert.equal(assignment.task,undefined);
+    assert.ok(assignment.handoff.already_inspected.includes('index.ts'));
+    assert.deepEqual(assignment.handoff.changed,assignment.draft_files);
+    assert.ok(instruction.includes(check.passed?'project check passed':'check failed'));
+    assert.deepEqual(assignment.draft_files,['extra.ts','index.ts','scripts/probe.ts','view.test.ts']);
     assert.equal(check.output,current);
   }
   if(!check?.passed){
     call('edit');fs.writeFileSync('index.ts',check?'fixed':'broken');call('read_file');
+    fs.writeFileSync('extra.ts','updated');
+    fs.mkdirSync('scripts',{recursive:true});fs.writeFileSync('scripts/probe.ts','new');
+    fs.appendFileSync('view.test.ts','// example=fixture changed'.repeat(4800));
   }
 }
 const result=asking?JSON.stringify({ask_lead:'Which file?'})
@@ -2825,22 +2915,39 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   usage:resumed?{input_tokens:200,cache_read_input_tokens:100,output_tokens:16}
     :{input_tokens:100,cache_read_input_tokens:50,output_tokens:8}});
 `);
-  const {request,until,git,policy}=await developmentFixture(t,['/bin/sh','-c','cat index.ts && grep -q fixed index.ts'],[],undefined,settings.FABRIC_CLIENTS_FILE);
+  const {request,until,git,policy}=await developmentFixture(t,['/bin/sh','-c','cat index.ts && grep -q fixed index.ts'],[],undefined,settings.FABRIC_CLIENTS_FILE,{strong:'reviewer',developer:'coder'});
   const project=JSON.parse(readFileSync(policy,'utf8'));
-  writeFileSync(policy,JSON.stringify({...project,paths:[...project.paths,...large]}));
+  writeFileSync(policy,JSON.stringify({...project,paths:['*'],protected:['root-guide.md']}));
   const root=git('rev-parse','--show-toplevel');
   for(const name of large)writeFileSync(join(root,name),'// example line\n'.repeat(4500));
-  git('add',...large);
+  writeFileSync(join(root,'view.test.ts'),'// example=fixture\n'.repeat(17000));
+  writeFileSync(join(root,'root-guide.md'),'guide');
+  git('add','root-guide.md',...large);
   git('commit','-qm','Prepare native assignment');
   const created=await request('api/factories/create',{message:'build a software team',client:'work'});
   assert.deepEqual(created.setups.developer,developer);
   const job=await request('api/factories/start',{team:created.id,message:'fix index.ts'});
   const done=await until(job.id,j=>j.state==='merged');
+  assert.deepEqual(done.files,['index.ts','view.ts','view.test.ts','extra.ts','scripts/probe.ts']);
+  assert.equal(git('show',done.merged+':extra.ts'),'updated');
+  assert.equal(git('show',done.merged+':scripts/probe.ts'),'new');
+  assert.equal(git('show',done.merged+':root-guide.md'),'guide');
+  assert.ok(git('show',done.merged+':view.test.ts').endsWith('fixture changed'));
+  assert.equal(done.lead_model,model);
+  assert.equal(done.developer_model,devModel);
+  assert.ok(!('developer_client' in done));
+  assert.equal((await request('api/factories')).teams[0].developer_model,devModel);
   assert.ok(done.project_memory.saved.some(n=>n.role==='developer'&&n.source==='agent'&&n.text==='index.ts owns addition.'));
   assert.ok(done.history.some(e=>e.role==='developer'&&e.text==='Fixed addition'));
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
   const checks=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.name==='check');
   assert.deepEqual(checks.map((o:any)=>[o.role,o.ok]),[['developer',false],['developer',true],['check#project',true]]);
+  assert.deepEqual(ops.slice(0,2).map(o=>o.role),['planner#lead','lead']);
+  assert.equal(ops[0].session.model,model);
+  assert.equal(ops[0].cached_tokens,35);
+  assert.deepEqual(ops[0].session.tools.map(x=>x.name),['read_file','read_file']);
+  assert.equal(ops[0].session.turns,3);
+  assert.doesNotMatch(JSON.stringify(done),/private query|private evidence|must never propagate/);
   assert.equal(checks[0].error,'Проверка черновика не пройдена');
   assert.ok(done.history.some(e=>e.kind==='draft_check'&&e.text.includes('broken')));
   assert.equal(ops.filter((o:any)=>o.role==='developer').length,4);
@@ -2857,9 +2964,14 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   assert.equal(git('show',done.merged+':index.ts'),'fixed');
 });
 
-for(const scenario of ['no edits','saved draft','recurring criteria','invalid examples','recovery retries','permanent failure']){
+for(const scenario of ['no edits','saved draft','format exhausted','handoff edits','advisor exhausted','recurring criteria','invalid examples','recovery retries','permanent failure']){
   test('native factory autonomous repair '+scenario,async t=>{
-    const {profiles,settings}=native(t);
+    const {profiles,settings,save}=native(t);
+    const dedicated=scenario==='no edits';
+    if(dedicated){
+      Object.assign(profiles.clients,{coder:{...profiles.clients.work,model:'local-code',auth_type:'code-profile'}});
+      save();
+    }
     const team={title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}};
     writeFileSync(profiles.clients.work.bin,`#!/usr/bin/env node
 const fs=require('node:fs'),assert=require('node:assert/strict');
@@ -2871,6 +2983,9 @@ if(args[args.indexOf('--max-tool-calls')+1]==='0'){
 }
 const {assignment:a,tools}=JSON.parse(fs.readFileSync(0,'utf8'));
 const role=a.specialist??a.assignment?.role??'lead';
+${plannerFixture()}
+const model=args[args.indexOf('--model')+1];
+assert.equal(model,${dedicated}&&role==='developer'?'local-code':'local');
 const mode=${JSON.stringify(scenario)}, invalid=mode==='invalid examples';
 const recoveryRetries=mode==='recovery retries';
 const recurring=mode==='recurring criteria'||invalid||recoveryRetries;
@@ -2878,16 +2993,16 @@ const repair=a.task?.repair??a.repair;
 const vector={criterion:1,input:'upper bound',expected:'fixed'};
 const resumed=args.includes('--resume');
 const session_id=args[args.indexOf(resumed?'--resume':'--session-id')+1];
-emit({type:'system',subtype:'init',model:'local',tools,session_id});
+emit({type:'system',subtype:'init',model,tools,session_id});
 let turns=1;
-function call(name){
+function call(name,failed=false){
   const id=String(turns++);
-  emit({type:'assistant',message:{model:'local',content:[{type:'tool_use',name,id,input:{file_path:'index.ts'}}]}});
-  emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:false,content:'ok'}]}});
+  emit({type:'assistant',message:{model,content:[{type:'tool_use',name,id,input:{file_path:'index.ts'}}]}});
+  emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:failed,content:failed?'0 occurrences found for old_string':'ok'}]}});
 }
 function finish(answer){
-  const result=JSON.stringify(answer);
-  emit({type:'assistant',message:{model:'local',content:[{type:'text',text:result}]}});
+  const result=typeof answer==='string'?answer:JSON.stringify(answer);
+  emit({type:'assistant',message:{model,content:[{type:'text',text:result}]}});
   emit({type:'result',subtype:'success',is_error:false,num_turns:turns,permission_denials:[],result,
     usage:{input_tokens:100,cache_read_input_tokens:50,output_tokens:8}});
   process.exit(0);
@@ -2899,11 +3014,27 @@ if(role==='lead'){
       assert.match(attempts,/после двух консультаций/);
       finish({strategy:'owner',question:'Соединение недоступно после двух консультаций. Когда можно повторить запрос?'});
     }
-    if(mode==='no edits')assert.match(a.context.feedback,/missed prerequisite/);
+    if((mode==='handoff edits'||mode==='advisor exhausted'))assert.match(attempts,/после двух консультаций/);
+    else if(mode==='no edits')assert.match(a.context.feedback,/missed prerequisite/);
     else for(const text of ['rejected first','Add a boundary check','rejected second'])assert.ok(attempts.includes(text));
     finish({strategy:'counterexample',approach:'use a boundary case',question:'which input distinguishes the paths?'});
   }
   if(a.context?.requester){
+    if((mode==='handoff edits'||mode==='advisor exhausted')){
+      assert.equal(a.context.retry.cause,'tool_errors');
+      const attempts=a.context.writer_attempts;
+      assert.deepEqual(attempts.map(x=>[x.reads_and_searches,x.writes,x.failed_writes,x.continued]),
+        a.context.previous ? [[2,1,3,false],[2,0,3,false]] : [[2,1,3,false]]);
+      assert.equal(attempts[0].usage.cached_tokens,null);
+      if(mode==='handoff edits'){
+        assert.equal(fs.readFileSync('index.ts','utf8'),'partial');
+        assert.equal(a.context.draft_ranges[0].path,'index.ts');
+      }
+      assert.deepEqual(a.context.handoff.already_inspected,['index.ts']);
+      assert.deepEqual(a.context.handoff.changed,['index.ts']);
+      assert.match(a.context.question,/Не найден точный фрагмент/);
+      finish({action:'advise',session:'new',message:'Read only the changed line'});
+    }
     assert.equal(a.context.retry.retries,3);
     finish({action:'advise',message:'Focus on the failed example'});
   }
@@ -2927,9 +3058,15 @@ if(role==='lead'){
 call('read_file');
 const current=fs.readFileSync('index.ts','utf8');
 if(role==='advisor#recovery'){
-  assert.equal(current,mode==='no edits'?'rejected':'second');
+  assert.equal(current,(mode==='handoff edits'||mode==='advisor exhausted')?'partial':mode==='no edits'?'rejected':'second');
   assert.ok(!tools.includes('edit')&&!tools.includes('write_file'));
   assert.equal(a.context.strategy,'counterexample');
+  if(mode==='advisor exhausted'){
+    const limit=Number(args[args.indexOf('--max-session-turns')+1]);
+    assert.ok(limit>0&&limit<=6);
+    while(turns<=limit) call('read_file');
+    process.exit(1);
+  }
   finish({finding:'missed edge',recommendation:'handle the upper bound',verification:'repeat the edge case'});
 }
 if(a.context?.boundary_review){
@@ -2943,6 +3080,32 @@ if(a.context?.boundary_review){
 }
 if(repair)assert.deepEqual(repair.cases,invalid?[]:[vector]);
 if(role==='developer'){
+  if((mode==='handoff edits'||mode==='advisor exhausted')){
+    if(a.context?.work_in_progress){
+      assert.deepEqual(a.context.work_in_progress.changed,['index.ts']);
+      assert.equal(a.context.work_in_progress.ranges[0].first_line,1);
+      assert.equal(current,'partial');
+      if(mode==='advisor exhausted'){
+        assert.match(a.context.feedback,/use a boundary case/);
+        assert.match(a.context.feedback,/which input distinguishes/);
+      }else assert.match(a.context.feedback,/handle the upper bound/);
+      call('edit');
+      fs.writeFileSync('index.ts','fixed');
+      finish({summary:'Continued checkpoint'});
+    }
+    if(!a.lead_reply){
+      assert.equal(current,'initial');
+      call('edit');
+      fs.writeFileSync('index.ts','partial');
+    }else{
+      assert.ok(!resumed);
+      assert.equal(current,'partial');
+      assert.deepEqual(a.handoff.already_inspected,['index.ts']);
+      assert.deepEqual(a.draft_files,['index.ts']);
+    }
+    call('edit',true); call('read_file'); call('edit',true); call('edit',true);
+    process.exit(1);
+  }
   if(current==='second'&&!invalid)assert.match(a.context.feedback,/handle the upper bound/);
   if(mode==='no edits'&&current==='initial'){
     assert.equal(Number(args[args.indexOf('--max-session-turns')+1]),42);
@@ -2954,10 +3117,11 @@ if(role==='developer'){
     assert.equal(current,'rejected');
     assert.match(a.feedback,/missed prerequisite/);
     assert.match(a.feedback,/handle the upper bound/);
+    fs.writeFileSync('repair.ts','covered');
   }
   const interrupted=recoveryRetries&&(resumed||(a.assignment&&!a.feedback.includes('Пересмотри назначение')));
   if(interrupted||(!recurring&&(!a.assignment||mode==='permanent failure'))){
-    if(mode==='saved draft'&&!a.lead_reply){
+    if((mode==='saved draft'||mode==='format exhausted')&&!a.lead_reply){
       call('edit');
       fs.writeFileSync('index.ts','fixed');
     }
@@ -2970,26 +3134,55 @@ if(role==='developer'){
   fs.writeFileSync('index.ts',next);
   finish({summary:'Implemented revision'});
 }
+if((mode==='saved draft'||mode==='format exhausted')&&role==='tester'){
+  if(!a.retry_review_format)finish('incomplete verdict');
+  assert.ok(resumed);
+  assert.equal(args[args.indexOf('--max-session-turns')+1],'2');
+  assert.equal(a.context.patch,undefined);
+  if(a.retry_review_format===1)finish('still incomplete');
+  assert.equal(a.retry_review_format,2);
+  if(mode==='format exhausted')finish('still incomplete');
+  finish('Verification complete.\\n\\n'+JSON.stringify({verdicts:[true],reason:'checked '+current}));
+}
 if(role==='critic'&&current==='rejected')finish({verdicts:[false],reason:'missed prerequisite'});
 if(recurring&&role==='critic'&&current!=='fixed')finish({verdicts:[false],reason:'rejected '+current});
 finish({verdicts:[true],reason:'checked '+current});
 `);
-    const {request,until,git}=await developmentFixture(t,undefined,[],undefined,settings.FABRIC_CLIENTS_FILE);
+    const {request,until,git,policy}=await developmentFixture(t,undefined,[],undefined,settings.FABRIC_CLIENTS_FILE,dedicated?{developer:'coder'}:{});
+    if(scenario==='no edits'||scenario==='handoff edits')writeFileSync(policy,JSON.stringify({...JSON.parse(readFileSync(policy,'utf8')),paths:['*']}));
     const created=await request('api/factories/create',{message:'build a software team',client:'work'});
     const recurring=scenario==='recurring criteria'||scenario==='invalid examples'||scenario==='recovery retries';
     // These cases intentionally cross three review returns to exercise specialist recovery.
     const job=await request('api/factories/start',{team:created.id,message:'fix index.ts',return_limit:recurring?5:3,adaptive_recovery:scenario!=='invalid examples'});
-    const stopped=scenario==='permanent failure';
+    const stopped=scenario==='permanent failure'||scenario==='format exhausted';
     const done=await until(job.id,j=>j.state===(stopped?'paused':'merged'));
+    if(scenario==='no edits'){
+      assert.ok(done.files.includes('repair.ts'));
+      assert.equal(git('show',done.merged+':repair.ts'),'covered');
+    }
     const events=(kind:string)=>done.history.filter((e:any)=>e.kind===kind);
     const ops=done.timeline.flatMap((f:any)=>f.operations);
+    if(scenario==='format exhausted'){
+      assert.equal(done.stage,'test');
+      assert.ok(done.tree);
+      assert.equal(events('review_format').length,2);
+      assert.equal(events('review_format_failed').length,1);
+      assert.equal(events('consultation').filter((e:any)=>e.role==='tester').length,0);
+      assert.deepEqual(ops.filter((o:any)=>o.role==='tester'&&o.name==='model').map((o:any)=>o.ok),[false,false,false]);
+      return;
+    }
     assert.equal(events('retry_reassignment').length,Number(stopped||scenario==='no edits'||scenario==='recovery retries'));
     assert.equal(events('draft_submitted').length,Number(scenario==='saved draft'));
+    if(scenario==='saved draft'){
+      assert.equal(events('review_format').length,2);
+      assert.equal(events('consultation').filter((e:any)=>e.role==='tester').length,0);
+      assert.deepEqual(ops.filter((o:any)=>o.role==='tester'&&o.name==='model').map((o:any)=>o.ok),[false,false,true]);
+    }
     if(scenario==='recovery retries'){
       assert.equal(ops.filter((o:any)=>o.role==='developer'&&o.session?.retries===3&&!o.ok).length,3);
       assert.ok(done.history.some((e:any)=>e.text.includes('попытка 2 из 3')));
     }
-    const invited=Number(scenario==='no edits'||recurring&&scenario!=='invalid examples');
+    const invited=Number(scenario==='handoff edits'||scenario==='no edits'||recurring&&scenario!=='invalid examples');
     assert.equal(events('specialist_advice').length,invited);
     assert.equal(ops.filter((o:any)=>o.role==='advisor#recovery'&&o.ok).length,invited);
     assert.equal(events('boundary_review').length,Number(recurring));
@@ -3003,7 +3196,18 @@ finish({verdicts:[true],reason:'checked '+current});
     }
     assert.equal(git('show',done.merged+':index.ts'),'fixed');
     for(const role of ['check#project','tester','critic'])assert.ok(ops.some((o:any)=>o.role===role&&o.ok));
-    if(recurring){
+    if(scenario==='advisor exhausted'){
+      assert.equal(events('strategy_started').length,1);
+      assert.equal(events('advisory_question').length,0);
+      assert.equal(events('strategy_fallback').length,1);
+      assert.deepEqual(events('strategy_fallback')[0].inspected,['index.ts']);
+      assert.equal(ops.filter((o:any)=>o.role==='advisor#recovery'&&!o.ok).length,1);
+    }
+    if(scenario==='handoff edits'||scenario==='advisor exhausted'){
+      assert.equal(events('draft_checkpoint').length,1);
+      assert.equal(ops.filter((o:any)=>o.role==='developer'&&o.error?.includes('неудачные попытки')).length,3);
+      assert.equal(events('consultation').filter((e:any)=>e.recipient==='developer').length,2);
+    }else if(recurring){
       assert.equal(events('rework').length,3);
       const audit=events('boundary_review')[0];
       if(scenario==='invalid examples')assert.deepEqual(audit.cases,[]);
@@ -3034,6 +3238,7 @@ if(option('--max-tool-calls')===0){
   process.exit(0);
 }
 const {assignment,tools,limits}=JSON.parse(input),role=assignment.specialist;
+${plannerFixture(scenario)}
 assert.equal(option('--max-tool-calls'),-1);
 assert.equal(limits.max_tools,undefined);
 assert.equal(option('--max-session-turns'),limits.max_turns);
@@ -3080,8 +3285,13 @@ if(role==='lead'){
   if(assignment.context.recent_attempts){
     assert.equal(assignment.context.recipient,'tester');
     result=JSON.stringify({strategy:'diagnose',approach:'inspect the diff',question:'what evidence is enough?'});
-  }else if(!requester)result=JSON.stringify({criteria:['fixed'],files:['index.ts']});
-  else if(requester==='developer'){
+  }else if(!requester){
+    if(${retry||scenario==='turns'}){
+      assert.equal(assignment.context.planner.blocked,${retry}?'retries':'turns');
+      assert.match(assignment.context.planner.question,/лимит/);
+    }
+    result=JSON.stringify({criteria:['fixed'],files:['index.ts']});
+  }else if(requester==='developer'){
     assert.equal(file,'initial');
     assert.deepEqual(assignment.context.tools,['read_file','edit']);
     assert.match(assignment.context.question,/Сохранён черновик/);
@@ -3189,6 +3399,8 @@ emit({type:'result',subtype:'success',num_turns:turns,is_error:false,permission_
   }
   const done=await until(job.id,j=>j.state===(pause&&!specialist?'paused':'merged'));
   const ops=done.timeline.flatMap((f:any)=>f.operations).filter((o:any)=>o.session);
+  assert.deepEqual(ops.filter((o:any)=>o.role==='planner#lead').map((o:any)=>o.ok),
+    [!retry&&scenario!=='turns']);
   const dev=ops.filter((o:any)=>o.role==='developer');
   assert.equal(!!dev[1].session.resumed,!retry);
   assert.equal(done.history.find(e=>e.kind==='consultation'&&e.recipient==='developer').session,retry?'new':'continue');

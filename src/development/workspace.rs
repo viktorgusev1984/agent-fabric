@@ -3,6 +3,8 @@ use std::io::Seek;
 use std::process::{Command, Stdio};
 
 pub(super) const FILE_CONTEXT_BYTES: usize = 125_000;
+// Local inspection tools can inspect larger sources without inlining a blob.
+pub(super) const SOURCE_BYTES: usize = 1024 * 1024;
 pub(super) const PATCH_BYTES: usize = 110_000;
 pub(super) const PATCH_FILE_BYTES: usize = 64_000;
 
@@ -56,7 +58,12 @@ pub fn run(cmd: Command, input: &str, timeout: u64) -> Result<(bool, String)> {
     let (code, output) = run_status(cmd, input, timeout)?;
     Ok((code == Some(0), output))
 }
-fn run_status(mut cmd: Command, input: &str, timeout: u64) -> Result<(Option<i32>, String)> {
+fn run_status(cmd: Command, input: &str, timeout: u64) -> Result<(Option<i32>, String)> {
+    let (code, output) = run_raw(cmd, input, timeout)?;
+    Ok((code, read_limited(output, LIMIT)?))
+}
+
+fn run_raw(mut cmd: Command, input: &str, timeout: u64) -> Result<(Option<i32>, fs::File)> {
     let mut check_stop = emergency::check_process()?;
     let mut data = tempfile::tempfile()?;
     data.write_all(input.as_bytes())?;
@@ -74,7 +81,11 @@ fn run_status(mut cmd: Command, input: &str, timeout: u64) -> Result<(Option<i32
     loop {
         if let Some(s) = child.try_wait()? {
             output.rewind()?;
-            return Ok((s.code(), read_limited(output, LIMIT)?));
+            ensure!(
+                output.metadata()?.len() <= LIMIT as u64,
+                "Превышен размер данных"
+            );
+            return Ok((s.code(), output));
         }
         let owner = check_stop();
         if owner.is_err() || start.elapsed().as_secs() >= timeout || output.metadata()?.len() > LIMIT as u64 {
@@ -107,6 +118,9 @@ impl<'a> Workspace<'a> {
         self.git_with_index(args, data, None)
     }
     fn git_with_index(&self, args: &[&str], data: &str, index: Option<&Path>) -> Result<String> {
+        read_limited(self.git_output(args, data, index)?, LIMIT)
+    }
+    fn git_output(&self, args: &[&str], data: &str, index: Option<&Path>) -> Result<fs::File> {
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.root)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -132,10 +146,71 @@ impl<'a> Workspace<'a> {
         if let Some(path) = index {
             cmd.env("GIT_INDEX_FILE", path);
         }
-        let (ok, s) = run(cmd, data, 120)?;
-        ensure!(ok, "Git · {}. Проверьте доступ и состояние ветки", args[0]);
+        let (code, s) = run_raw(cmd, data, 120)?;
+        ensure!(
+            code == Some(0),
+            "Git · {}. Проверьте доступ и состояние ветки",
+            args[0]
+        );
         Ok(s)
     }
+    // Read raw blobs from the index. Only the snapshot builder may skip non-text
+    // data; explicit reads and edits still require UTF-8. Never use checkout filters.
+    pub(super) fn visit_tree_text(
+        &self,
+        tree: &str,
+        paths: &[(String, usize)],
+        visit: &mut impl FnMut(String, usize, String) -> Result<()>,
+    ) -> Result<()> {
+        use std::io::{BufRead, BufReader};
+        ensure!(tree.is_empty() || projects::valid_oid(tree), "Неверная ревизия проекта");
+        let mut rest = paths;
+        while !rest.is_empty() {
+            let mut input = String::new();
+            let mut bytes = 0;
+            let mut count = 0;
+            for (path, size) in rest {
+                // Reserve space for the object ID, type, decimal size and both LFs.
+                ensure!(
+                    valid(path) && *size <= SOURCE_BYTES,
+                    "Неверный файл снимка"
+                );
+                bytes += size + 128;
+                if bytes > LIMIT {
+                    break;
+                }
+                input.push_str(&format!("{tree}:{path}\n"));
+                count += 1;
+            }
+            ensure!(count > 0, "Превышен размер данных");
+            let (batch, next) = rest.split_at(count);
+            rest = next;
+            let mut reader =
+                BufReader::new(self.git_output(&["cat-file", "--batch"], &input, None)?);
+            for (path, size) in batch {
+                let mut header = String::new();
+                reader.read_line(&mut header)?;
+                ensure!(
+                    header.ends_with(&format!(" blob {size}\n")),
+                    "Изменился индекс Git"
+                );
+                let mut body = vec![0; *size];
+                reader.read_exact(&mut body)?;
+                let mut lf = [0];
+                reader.read_exact(&mut lf)?;
+                ensure!(lf == [b'\n'], "Некорректный ответ Git");
+                if let Ok(text) = String::from_utf8(body)
+                    && !text.contains('\0')
+                    && self.project_text(&text).is_ok()
+                {
+                    visit(path.clone(), *size, text)?;
+                }
+            }
+            ensure!(reader.fill_buf()?.is_empty(), "Лишние данные в ответе Git");
+        }
+        Ok(())
+    }
+
     pub fn fetch(&self) -> Result<String> {
         self.fetch_depth(1)
     }
@@ -157,12 +232,18 @@ impl<'a> Workspace<'a> {
     }
     fn allowed(&self, s: &str) -> bool {
         valid(s)
-            && self
-                .policy
-                .paths
-                .iter()
-                .any(|a| s == a || a.ends_with('/') && s.starts_with(a))
+            && (self.policy.whole_project()
+                || self.policy.paths.iter().any(|a| s == a || a.ends_with('/') && s.starts_with(a)))
     }
+    pub(super) fn editable_bytes(&self) -> usize {
+        if self.policy.whole_project() { SOURCE_BYTES } else { FILE_CONTEXT_BYTES }
+    }
+
+    pub(super) fn project_text(&self, body: &str) -> Result<()> {
+        ensure!(!body.contains('\0'), "Двоичный файл недоступен");
+        self.safe(body)
+    }
+
     pub fn safe(&self, s: &str) -> Result<()> {
         let lower = s.to_lowercase();
         for word in &self.policy.exclude {
@@ -199,12 +280,22 @@ impl<'a> Workspace<'a> {
         Ok(result)
     }
     pub fn inventory(&self) -> Result<BTreeMap<String, usize>> {
-        let files = self.files()?;
+        let files: HashSet<_> = self.files()?.into_iter().collect();
         let tree = self.git(&["write-tree"], "")?;
+        let mut inventory = self.tree_inventory(tree.trim())?;
+        inventory.retain(|path, _| files.contains(path));
+        Ok(inventory)
+    }
+
+    // Only regular tracked sources. A read-only view never checks out links,
+    // runs filters, or reads untracked files from the user's working copy.
+    pub(super) fn tree_inventory(&self, tree: &str) -> Result<BTreeMap<String, usize>> {
+        ensure!(projects::valid_oid(tree), "Неверная ревизия проекта");
         let mut inventory = BTreeMap::new();
-        for row in self.git(&["ls-tree", "-lr", tree.trim()], "")?.lines() {
+        for row in self.git(&["ls-tree", "-lr", tree], "")?.lines() {
             if let Some((info, path)) = row.split_once('\t')
-                && files.iter().any(|f| f == path)
+                && (info.starts_with("100644 blob ") || info.starts_with("100755 blob "))
+                && valid(path)
             {
                 if self.safe(path).is_err() {
                     continue;
@@ -255,7 +346,7 @@ impl<'a> Workspace<'a> {
             if optional && valid(s) && !self.allowed(s) {
                 continue;
             }
-            ensure!(self.allowed(s), "Файл за пределами проекта");
+            ensure!(self.allowed(s), "Файл №{} за пределами проекта. Нужен относительный путь без переходов и скрытых каталогов", data.len() + 1);
             if let Err(e) = self.safe(s) {
                 if optional {
                     continue;
@@ -267,18 +358,18 @@ impl<'a> Workspace<'a> {
             } else {
                 String::new()
             };
-            if let Err(e) = self.safe(&body) {
+            if let Err(e) = self.project_text(&body) {
                 if optional {
                     continue;
                 }
                 return Err(e)
                     .context("Файл контекста защищён. Используйте другие доступные файлы");
             }
-            if optional && body.len() > FILE_CONTEXT_BYTES {
+            if optional && body.len() > self.editable_bytes() {
                 continue;
             }
             ensure!(
-                body.len() <= FILE_CONTEXT_BYTES,
+                body.len() <= self.editable_bytes(),
                 "Файл слишком большой для изменения"
             );
             data.insert(s.clone(), body);
@@ -309,7 +400,8 @@ impl<'a> Workspace<'a> {
         }
         for path in changed {
             let s = &data[path];
-            self.safe(s)?;
+            self.project_text(s)?;
+            ensure!(s.len() <= self.editable_bytes(), "Файл слишком большой для изменения");
             let sha = self.git(&["hash-object", "-w", "--stdin"], s)?;
             let mode = if self
                 .git(&["ls-files", "-s", "--", path], "")?
@@ -349,6 +441,11 @@ impl<'a> Workspace<'a> {
     }
     pub fn diff(&self, base: &str) -> Result<String> {
         let s = self.raw_diff(base)?;
+        if self.policy.whole_project() {
+            ensure!(!s.is_empty(), "Нужен непустой патч");
+            self.safe(&s)?;
+            return Ok(s);
+        }
         ensure!(
             !s.is_empty()
                 && s.len() <= PATCH_BYTES
@@ -382,16 +479,26 @@ impl<'a> Workspace<'a> {
     // updated the coordinator index. Never execute in the agent's directory.
     pub(super) fn check_draft(&self, tree: &str, files: &V, edits: &V) -> Result<CheckReport> {
         let dir = self.checkout(tree)?;
+        self.overlay_draft(&dir, files, list(edits)?)?;
+        self.run_check(dir.path())
+    }
+
+    // Only on a fresh isolated copy, never the index or a shared lead view.
+    pub(super) fn overlay_draft(&self, dir: &tempfile::TempDir, files: &V, edits: &[V]) -> Result<()> {
         let assigned = files.as_object().context("Нет файлов назначения")?;
-        for edit in list(edits)? {
+        for edit in edits {
             let name = text(&edit["path"])?;
             projects::check_paths(&self.policy.path_rules(), [name])?;
             self.policy.check_writable(name)?;
             self.safe(name)?;
-            let old = text(assigned.get(name).context("Файл вне назначения")?)?;
+            let old = match assigned.get(name) {
+                Some(body) => text(body)?,
+                None if self.policy.whole_project() => text(&edit["old"])?,
+                None => bail!("Файл вне назначения"),
+            };
             let new = text(&edit["new"])?;
-            self.safe(old)?;
-            self.safe(new)?;
+            self.project_text(old)?;
+            self.project_text(new)?;
             let path = dir.path().join(name);
             let actual = match fs::read_to_string(&path) {
                 Ok(body) => body,
@@ -399,13 +506,13 @@ impl<'a> Workspace<'a> {
                 Err(e) => return Err(e.into()),
             };
             ensure!(
-                actual == old && new.len() <= FILE_CONTEXT_BYTES,
+                actual == old && new.len() <= self.editable_bytes(),
                 "Недопустимый черновик"
             );
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, new)?;
         }
-        self.run_check(dir.path())
+        Ok(())
     }
 
     fn local_check(dir: &Path, args: &[String]) -> Result<(Option<i32>, String)> {
@@ -442,8 +549,15 @@ impl<'a> Workspace<'a> {
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
-            .collect::<String>()
-            .replace(&dir.display().to_string(), ".");
+            .collect::<String>();
+        // Tools can resolve a temporary symlink (macOS /var -> /private/var).
+        // Remove the physical path first, before its suffix can be rewritten.
+        let summary = if let Ok(real) = dir.canonicalize() {
+            summary.replace(&real.display().to_string(), ".")
+        } else {
+            summary
+        };
+        let summary = summary.replace(&dir.display().to_string(), ".");
         if self.safe(&summary).is_err() {
             return CheckReport {
                 ok,
@@ -553,6 +667,19 @@ mod tests {
         let report = w.check_report(false, &output, dir.path());
         assert!(report.summary.chars().count() < 3000);
         assert!(!report.complete);
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            let real = dir.path().canonicalize()?.join("work");
+            fs::create_dir(&real)?;
+            std::os::unix::fs::symlink(&real, &alias)?;
+            let output = format!("{}/a.ts
+{}/b.ts", real.display(), alias.display());
+            let report = w.check_report(false, &output, &alias);
+            assert_eq!(report.summary, "./a.ts
+./b.ts");
+            assert!(report.complete);
+        }
         Ok(())
     }
 }

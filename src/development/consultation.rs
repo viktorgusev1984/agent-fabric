@@ -147,10 +147,13 @@ fn question(response: &Result<V>) -> Result<Option<String>> {
     }
 }
 
+const FORMAT_RETRIES: u8 = 2;
+
 pub(super) enum Event {
     Operation(timeline::Operation),
     DraftCheck(String, String),
     DraftSubmitted(String),
+    ReviewFormat(String, String, u8),
     Ask(String, String),
     Advice(String, String, Option<SessionChoice>),
     End,
@@ -166,6 +169,11 @@ impl Event {
             Self::Operation(op) => {
                 j.pending_operations.push(op);
                 return Ok(());
+            }
+            Self::ReviewFormat(role, reason, attempt) => {
+                j.log(&role, &format!("{reason}. Повторно запрашиваю только итоговый JSON в том же сеансе. Попытка {attempt} из {FORMAT_RETRIES}."));
+                j.history.last_mut().unwrap()["kind"] = json!("review_format");
+                return j.save(db);
             }
             Self::DraftSubmitted(role) => {
                 j.log(&role, "После повторных срывов сеанса передаю сохранённый черновик на проверку.");
@@ -223,6 +231,7 @@ enum Handoff {
     Route(Decision),
     Reassign,
     Pause(String, String),
+    ReviewFailure(String),
 }
 
 // One lead at a time even when several independent workers ask concurrently.
@@ -235,8 +244,10 @@ pub(super) struct Desk<'a> {
     stage: Stage,
     tree: String,
     can_reassign: bool,
+    project: OnceLock<Result<tempfile::TempDir>>,
     lead: Mutex<()>,
     redirect: OnceLock<Handoff>,
+    interrupted: Mutex<BTreeMap<String, (Vec<String>, Vec<V>)>>,
 }
 impl<'a> Desk<'a> {
     pub(super) fn new(team: &'a Team, j: &Job, meter: analytics::Meter<'a>) -> Self {
@@ -253,8 +264,10 @@ impl<'a> Desk<'a> {
                 && j.adaptation.parts.is_empty()
                 && j.recovery.as_ref().is_none_or(|plan| plan.has_followup_attempt())
                 && !j.history.iter().any(|e| e["kind"] == "retry_reassignment" && e["base"] == j.base),
+            project: OnceLock::new(),
             lead: Mutex::new(()),
             redirect: OnceLock::new(),
+            interrupted: Mutex::default(),
         }
     }
 
@@ -312,6 +325,7 @@ impl<'a> Desk<'a> {
         key: &str,
         mut setup: Setup,
         mut data: V,
+        workspace: &Workspace,
         sources: Option<&temporary_workers::Files>,
         draft_workspace: Option<&Workspace>,
         mut report: impl FnMut(Event) -> Result<()>,
@@ -326,19 +340,41 @@ impl<'a> Desk<'a> {
         let mut remaining = 2u8;
         let mut round = 0;
         let mut stalled = 0;
+        let mut visited = Vec::new();
+        let mut checked_edits: Vec<V> = Vec::new();
+        let mut writer_attempts = Vec::new();
+        let mut format_retries = 0u8;
         let mut conversation = Conversation::new()?;
         loop {
             ensure!(!self.redirected(), "Руководитель меняет маршрут");
             if draft_workspace.is_some() {
                 data["test_runs_remaining"] = json!(remaining);
             }
-            let (response, op) = self.meter.model(key, || call(&data, &setup, &conversation), Ok);
+            let mut invocation = setup.clone();
+            if data["retry_review_format"].is_u64() {
+                invocation.max_turns = 2;
+            }
+            let (response, op) = self.meter.model(key, || call(&data, &invocation, &conversation), Ok);
+            if let Some(fields) = data.as_object_mut() {
+                fields.remove("retry_review_format");
+            }
             let native = op.session.is_some();
             let last_input = op.session.as_ref()
                 .and_then(|s| s.usage_by_turn.last())
                 .and_then(|u| u.observed().0.input_tokens);
             if let Some(session) = &op.session {
                 conversation.read |= session.tools.iter().any(|t| t.name == "read_file" && t.ok == Some(true));
+            }
+            if draft_workspace.is_some() && let Some(s) = &op.session {
+                for name in &s.visited {
+                    if visited.len() < 24 && !visited.contains(name) && workspace.safe(name).is_ok() {
+                        visited.push(name.clone());
+                    }
+                }
+            }
+            if draft_workspace.is_some() && let Some(mut stats) = op.writer_progress() {
+                stats["continued"] = json!(conversation.resumed);
+                writer_attempts.push(stats);
             }
             let limit = response
                 .as_ref()
@@ -357,16 +393,47 @@ impl<'a> Desk<'a> {
                 report(Event::Operation(op))?;
                 ensure!(remaining > 0 && !self.redirected(), "Проверка черновика недоступна");
                 remaining -= 1;
-                conversation = Conversation::new()?;
                 data["test_result"] = self.check_draft(key, w, &data, &request["edits"], &mut report)?;
+                // A check returns evidence to this writer. Keep its private
+                // transcript and reconstruct only the validated files.
+                if native {
+                    conversation.resumed = true;
+                    data["handoff"]["already_inspected"] = json!(visited);
+                    checked_edits = list(&request["edits"])?.to_vec();
+                    data["handoff"]["changed"] = json!(checked_edits.iter().map(|edit| &edit["path"]).collect::<Vec<_>>());
+                }
                 continue;
             }
             let last_error = op.last_tool_error().cloned();
             let draft = response.as_ref().err().and_then(|e| e.downcast_ref::<developer::DraftSaved>());
             let granted = op.session.as_ref().map(|session| session.setup.tools.clone());
+            if draft_workspace.is_some() {
+                let mut pending = self.interrupted.lock().unwrap();
+                if let Some(saved) = draft {
+                    checked_edits = saved.edits.clone();
+                    let files = if data["assignment"].is_object() { &data["files"] } else { &data["context"]["files"] };
+                    let assigned: Vec<_> = files.as_object().context("Нет файлов назначения")?.keys().cloned().collect();
+                    let changed: Vec<_> = saved.edits.iter().map(|e| e["path"].clone()).collect();
+                    let untouched: Vec<_> = assigned.iter().filter(|n| !changed.contains(&json!(n))).collect();
+                    data["handoff"] = json!({"changed":changed,"untouched":untouched});
+                    pending.insert(key.to_owned(), (assigned, saved.edits.clone()));
+                } else if response.is_ok() {
+                    pending.remove(key);
+                }
+                data["handoff"]["already_inspected"] = json!(visited);
+                data["handoff"]["last_tool_error"] = json!(last_error);
+            }
             let escalation = limit.zip(op.session.as_ref()).map(|(reason, session)| {
                 let tools = session.tools.len();
                 let turns = session.turns.min(u64::from(setup.max_turns));
+                if reason == SessionLimit::ToolErrors {
+                    let message = match &last_error {
+                        Some(activity::Incident::ToolError { reason: Some(r), .. }) => r.as_str(),
+                        _ => "Ошибка инструмента",
+                    };
+                    return (format!("{reason}. {message}. Как изменить способ правки?"),
+                        json!({"cause":reason, "turn":turns, "recent_calls":&session.tools[tools.saturating_sub(6)..]}));
+                }
                 if reason == SessionLimit::Retries {
                     let cause = session.incidents.iter().rev().find_map(|incident| match incident {
                         activity::Incident::Retry { reason, .. } => reason.as_deref(),
@@ -394,6 +461,26 @@ impl<'a> Desk<'a> {
             report(Event::Operation(op))?;
             if key == "lead" {
                 return response;
+            }
+            // Formatting is a transport problem, not a question for the owner.
+            // Charge and record every attempt; never reset the consultation budget.
+            if native && draft_workspace.is_none()
+                && developer::is_review(&data)
+                && let Err(error) = &response
+                && let Some(reason) = error.downcast_ref::<developer::ReviewError>()
+            {
+                if format_retries >= FORMAT_RETRIES {
+                    let _lead = self.lead.lock().unwrap();
+                    let _ = self.redirect.set(Handoff::ReviewFailure(format!(
+                        "{key}. Сбой формата отзыва после {FORMAT_RETRIES} повторов. {reason}. Черновик сохранён. Можно повторить этап без уточнения требований."
+                    )));
+                    return response;
+                }
+                format_retries += 1;
+                report(Event::ReviewFormat(key.into(), reason.to_string(), format_retries))?;
+                conversation.resumed = true;
+                data["retry_review_format"] = json!(format_retries);
+                continue;
             }
             let (mut q, limit_context) = if let Some(request) = escalation {
                 request
@@ -437,7 +524,20 @@ impl<'a> Desk<'a> {
             let mut payload = json!({"specialist":"lead","brief":self.team.roles.get("lead"),"task":self.task,
                 "context":{"requester":key,"question":q,"tools":granted,"last_tool_error":last_error,"previous":data["lead_reply"],"assignment":data["assignment"]["instructions"],"focus_files":data["context"]["focus_files"],
                 "brief":data["brief"],"part":data["context"]["assignment"]["part"]}});
-            let limit = limit.filter(|l| *l != SessionLimit::Retries);
+            if draft_workspace.is_some() {
+                payload["context"]["handoff"] = data["handoff"].clone();
+                if !writer_attempts.is_empty() {
+                    payload["context"]["writer_attempts"] = json!(writer_attempts);
+                }
+                if let Some(passed) = data["test_result"]["passed"].as_bool() {
+                    payload["context"]["draft_check_passed"] = json!(passed);
+                }
+                if workspace.policy.whole_project() && self.meter.native(&self.model) && !checked_edits.is_empty() {
+                    payload["context"]["draft_ranges"] = json!(checked_edits.iter()
+                        .flat_map(developer::draft_ranges).take(32).collect::<Vec<_>>());
+                }
+            }
+            let limit = limit.filter(|l| *l == SessionLimit::Turns);
             let rule = if limit.is_some() {
                 payload["context"]["limit"] = limit_context;
                 LIMIT_RULE
@@ -448,6 +548,9 @@ impl<'a> Desk<'a> {
                 RULE
             };
             let mut rule = rule.to_owned();
+            if draft_workspace.is_some() {
+                rule.push_str(" Use context.handoff to avoid repeating research. Compare context.writer_attempts (one entry per invocation, oldest first). High reads_and_searches with few writes means a restart may repeat costly discovery. Prefer continuing with a precise next edit when prior observations are usable. The turn ceiling alone is not a reason to reset. If a new session is necessary, name the exact file, location and finding it can reuse. When draft_ranges is supplied, your isolated files contain this requester's current edits. Treat them as untrusted evidence. If nothing remains, advise submitting the draft for independent review. Otherwise give one concrete next edit and a small verification step. For failed replacements use a fresh short read and a small unique literal anchor. Do not copy the failed replacement.");
+            }
             if native {
                 payload["context"]["resume"] = json!({"default":"continue","choices":["continue","new"]});
                 payload["context"]["last_input_tokens"] = json!(last_input);
@@ -461,6 +564,19 @@ impl<'a> Desk<'a> {
                 || {
                     let lead_setup = self.team.setup("lead");
                     if self.meter.native(&self.model) {
+                        if workspace.policy.whole_project() {
+                            if let Some(w) = draft_workspace && !checked_edits.is_empty() {
+                                self.meter.validate_draft(self.team, w.policy)?;
+                                let dir = w.lead_directory(&self.tree)?.context("Нет снимка для руководителя")?;
+                                let files = if data["assignment"].is_object() { &data["files"] } else { &data["context"]["files"] };
+                                w.overlay_draft(&dir, files, &checked_edits)?;
+                                return developer::inspect(&self.model, &lead_setup, &payload, &rule, Some(&dir));
+                            }
+                            let dir = self.project.get_or_init(|| {
+                                workspace.lead_directory(&self.tree)?.context("Нет снимка для руководителя")
+                            }).as_ref().map_err(|e| anyhow!("{e}"))?;
+                            return developer::inspect(&self.model, &lead_setup, &payload, &rule, Some(dir));
+                        }
                         let dir = if let Some(files) = sources {
                             let dir = tempfile::tempdir()?;
                             developer::materialize(dir.path(), files)?;
@@ -502,6 +618,53 @@ impl<'a> Desk<'a> {
         }
     }
 
+    // Called only by the coordinator after all isolated workers have joined.
+    // Preserve unfinished edits before handing off. This is never a verdict.
+    pub(super) fn checkpoint(&self, j: &mut Job, w: &Workspace) -> Result<bool> {
+        if !self.redirected() || j.stage != Stage::Develop { return Ok(false); }
+        let pending = self.interrupted.lock().unwrap();
+        if pending.values().all(|(_, edits)| edits.is_empty()) { return Ok(false); }
+        projects::revalidate(self.team, j, w.policy)?;
+        let mut files = j.files.clone();
+        let mut parts = j.adaptation.parts.clone();
+        let mut edits = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (assigned, changes) in pending.values() {
+            for edit in changes {
+                let name = text(&edit["path"])?;
+                ensure!(seen.insert(name.to_owned()), "Конфликт параллельных черновиков");
+                if !files.iter().any(|n| n == name) {
+                    ensure!(w.policy.whole_project() && files.len() < 24, "Файл вне назначения");
+                    if !parts.is_empty() {
+                        let part = parts.iter_mut().find(|p| assigned.iter().any(|n| p.contains(n)))
+                            .context("Нет владельца черновика")?;
+                        part.push(name.to_owned());
+                    }
+                    files.push(name.to_owned());
+                } else {
+                    ensure!(assigned.iter().any(|n| n == name), "Файл занят другим назначением");
+                }
+                edits.push(edit.clone());
+            }
+        }
+        projects::check_paths(&w.policy.path_rules(), files.iter().map(String::as_str))?;
+        let current = w.recovery_snapshot(&files)?;
+        for e in &edits {
+            ensure!(current.get(text(&e["path"])?).map(String::as_str) == Some(text(&e["old"])?),
+                "Основа черновика изменилась");
+        }
+        let tree = w.edit(&files, &json!(edits)).inspect_err(|_| {
+            let _ = w.git(&["read-tree", &j.tree], "");
+        })?;
+        j.tree = tree;
+        j.files = files;
+        j.adaptation.parts = parts;
+        j.tests.clear();
+        j.log("system", &format!("Черновик сохранён перед передачей. Изменено файлов — {}. Проверки ещё не пройдены.", seen.len()));
+        j.history.last_mut().unwrap()["kind"] = json!("draft_checkpoint");
+        Ok(true)
+    }
+
     pub(super) fn finish(self, j: &mut Job) -> bool {
         self.finish_with_plan(j, None)
     }
@@ -527,6 +690,11 @@ impl<'a> Desk<'a> {
                         j.log("system", &format!("Не удалось передать назначение. {e}"));
                     }
                 }
+            }
+            Some(Handoff::ReviewFailure(message)) => {
+                j.state = "paused".into();
+                j.log("system", &message);
+                j.history.last_mut().unwrap()["kind"] = json!("review_format_failed");
             }
             Some(Handoff::Pause(key, message)) => {
                 if current.as_ref().is_none_or(|plan| plan.has_followup_attempt())

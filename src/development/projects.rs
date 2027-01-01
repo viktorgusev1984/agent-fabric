@@ -14,10 +14,8 @@ pub(super) fn valid_rule(rule: &str) -> bool {
 
 fn validate_rules(p: &Policy) -> Result<()> {
     ensure!(
-        p.paths
-            .iter()
-            .chain(&p.exclude)
-            .all(|rule| valid_rule(rule)),
+        (p.whole_project() || p.paths.iter().all(|rule| valid_rule(rule)))
+            && p.exclude.iter().all(|rule| valid_rule(rule)),
         "Некорректное правило разрешения или исключения пути"
     );
     Ok(())
@@ -239,6 +237,45 @@ fn authorize(
     Ok(p)
 }
 
+// Owner opt-in only. Revalidate the old contract before adopting a new
+// local runner. Never reuse results or change the job's permissions.
+pub(super) fn recheck(t: &Team, j: &mut Job, p: Policy) -> Result<()> {
+    ensure!(
+        j.state == "paused" && !j.needs_owner()
+            && matches!(j.stage, Stage::Check | Stage::Test | Stage::Critic)
+            && !j.tree.is_empty() && j.pr.is_none() && j.head.is_empty()
+            && j.improvement.is_none() && j.fix_check.is_none() && j.project.is_none()
+            && matches!(p.merge_policy(), admission::MergePolicy::Manual {}),
+        "Смена проверки доступна только на паузе до публикации с ручным слиянием"
+    );
+    let old = j.evaluator.as_ref().context("Нет версии проверки")?.clone();
+    let mut allowed = authorize(t, j, None, || {
+        j.resources.clone().context("Нет сохранённых настроек проверки")
+    })?;
+    ensure!(p.check_inputs.starts_with(&allowed.check_inputs),
+        "Нельзя удалить зависимости исходной проверки");
+    allowed.check.clone_from(&p.check);
+    allowed.check_inputs.clone_from(&p.check_inputs);
+    ensure!(allowed == p, "Можно изменить только команду проверки и добавить зависимости");
+    let new = evaluator::fingerprint(t, &p, j.strong.as_ref())?;
+    ensure!(new != old, "Проверка не изменилась");
+    j.policy = binding(&p)?;
+    j.resources = Some(p);
+    j.evaluator = Some(new.clone());
+    // Separate this mixed run from jobs executed under a single contract.
+    j.profile.version = Some(hash(&json!([j.profile.version, "recheck", new]))[..12].to_owned());
+    j.tests.clear();
+    j.patch = None;
+    j.workers.clear();
+    j.stage = Stage::Check;
+    j.log("system", "Обновлена проектная проверка. Повторяю скрипт и рецензирование сохранённого дерева.");
+    let event = j.history.last_mut().unwrap();
+    event["kind"] = json!("project_recheck");
+    event["previous_evaluator"] = json!(old);
+    event["evaluator"] = json!(new);
+    Ok(())
+}
+
 pub(super) fn resolve(t: &Team, j: &Job) -> Result<Policy> {
     if let Some(signal) = &j.improvement {
         // Maintenance uses only the original factory policy and its own
@@ -273,7 +310,7 @@ pub(super) fn check_paths<'a>(p: &Policy, paths: impl IntoIterator<Item = &'a st
     for path in paths {
         ensure!(
             workspace::valid(path)
-                && p.paths.iter().any(|rule| matches_path(rule, path))
+                && (p.whole_project() || p.paths.iter().any(|rule| matches_path(rule, path)))
                 && !p.exclude.iter().any(|rule| matches_path(rule, path)),
             "Путь за пределами назначения проекта"
         );
@@ -345,7 +382,8 @@ fn check_index(base: &str, w: &Workspace) -> Result<()> {
     // Workspace remains authoritative for additional protected-file rules.
     for path in paths {
         w.policy.check_writable(path)?;
-        w.read(&[path.to_owned()])?;
+        // Index validation reads local files without building a model prompt.
+        w.recovery_snapshot(&[path.to_owned()])?;
     }
     Ok(())
 }

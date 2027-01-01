@@ -189,6 +189,49 @@ fn restored_job_requires_the_exact_live_assignment() -> Result<()> {
 }
 
 #[test]
+fn manual_recheck_preserves_the_tree_and_rejects_policy_drift() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let f = Factory::open(dir.path().into())?;
+    let t = factory_team();
+    let mut p = assignment("owner/base");
+    p.merge = Some(admission::MergePolicy::Manual {});
+    let script = dir.path().join("old.sh");
+    fs::write(&script, "exit 0")?;
+    p.check = vec![script.to_str().unwrap().into()];
+    p.check_inputs = vec!["/usr/bin/true".into()];
+    let mut j = Job::new(&f, &t, &p, "Тест".into())?;
+    j.tree = "saved".into();
+    j.stage = Stage::Test;
+    j.tests = "old result".into();
+    j.workers.insert("test".into(), json!([]));
+    let mut next = p.clone();
+    next.check = vec!["/usr/bin/false".into()];
+    assert!(recheck(&t, &mut j, next.clone()).is_err());
+    j.state = "paused".into();
+    for change in 0..4 {
+        let mut bad = next.clone();
+        match change {
+            0 => bad.paths = vec!["*".into()],
+            1 => bad.check_inputs.clear(),
+            2 => bad.merge = None,
+            _ => bad.base = "other".into(),
+        }
+        assert!(recheck(&t, &mut j, bad).is_err());
+    }
+    fs::write(&script, "exit 1")?;
+    assert!(recheck(&t, &mut j, next.clone()).is_err());
+    fs::write(&script, "exit 0")?;
+    assert!(authorize(&t, &j, None, || Ok(next.clone())).is_err());
+    recheck(&t, &mut j, next.clone())?;
+    j.resume(&json!({}))?;
+    assert_eq!(j.stage, Stage::Check);
+    assert_eq!(j.tree, "saved");
+    assert!(j.tests.is_empty() && j.workers.is_empty());
+    assert!(authorize(&t, &j, None, || Ok(next)).is_ok());
+    Ok(())
+}
+
+#[test]
 fn legacy_jobs_keep_the_original_policy_contract() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let f = Factory::open(dir.path().into())?;

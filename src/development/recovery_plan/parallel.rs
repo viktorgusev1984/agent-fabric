@@ -211,6 +211,7 @@ impl RecoveryPlan {
         }).collect()))?;
         let mut inputs = BTreeMap::new();
         let criteria = &self.criteria;
+        let project_edits = self.project_edits;
         // Only the coordinator writes the job, including retry checkpoints.
         // Never hold a SQLite transaction while waiting for a model.
         std::thread::scope(|scope| -> Result<()> {
@@ -269,7 +270,8 @@ impl RecoveryPlan {
                     scope.spawn(move || {
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                worker.execute(
+                                worker.execute_scoped(
+                                    project_edits,
                                     team,
                                     criteria,
                                     &files,
