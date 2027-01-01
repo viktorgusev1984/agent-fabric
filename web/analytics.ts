@@ -64,6 +64,8 @@ const role = (id: string) =>
     ({
       github: 'GitHub',
       lead: 'Руководитель',
+      'planner#lead': 'Планировщик',
+      planner: 'Планировщик',
       tester: 'Тестировщик',
       developer: 'Разработчик',
       critic: 'Критик',

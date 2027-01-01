@@ -27,6 +27,7 @@ mod maintenance_evidence;
 mod maintenance_idle;
 mod observation;
 mod orchestration;
+mod planner;
 pub(crate) mod project_memory;
 mod projects;
 mod recovery_plan;
@@ -74,6 +75,11 @@ struct Policy {
     budget: Option<budget::Limits>,
 }
 impl Policy {
+    // Explicit, exclusive root grant, part of the job policy fingerprint.
+    pub(super) fn whole_project(&self) -> bool {
+        self.paths == ["*"]
+    }
+
     // Older single-project files use exclude for arbitrary content markers,
     // including absolute prefixes. Keep all markers for safe() and the binding.
     // Only relative paths can participate in index path comparisons.
@@ -116,7 +122,8 @@ fn validate_policy(p: &Policy) -> Result<()> {
         re!(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]+$").is_match(&p.repository)
             && re!(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$").is_match(&p.base)
             && !p.paths.is_empty()
-            && p.paths.iter().chain(&p.exclude).all(|s| {
+            && (p.whole_project() || p.paths.iter().all(|s| projects::valid_rule(s)))
+            && p.exclude.iter().all(|s| {
                 let path = s.strip_suffix('/').unwrap_or(s);
                 path.split('/').all(|part| !matches!(part, "" | "." | ".."))
                     && workspace::valid(path)
@@ -187,6 +194,8 @@ struct Job {
     evaluator: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     strong: Option<V>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    developer_client: Option<V>,
     #[serde(default)]
     updated_base: bool,
     #[serde(default)]
@@ -206,6 +215,8 @@ struct Job {
     role_keys: Vec<String>,
     #[serde(skip)]
     pending_operations: Vec<timeline::Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planning_report: Option<(String, V)>,
     tree: String,
     base: String,
     head: String,
@@ -234,9 +245,13 @@ impl Job {
         let digest = projects::digest(&t.id, project.as_deref(), p)?;
         let scope = projects::scope(&t.id, project.as_deref(), &digest);
         let strong = orchestration::strong_profile()?;
+        let developer_client = orchestration::developer_profile()?;
         let mut profile = analytics::Profile::new(t, p)?;
         let evaluator = evaluator::fingerprint(t, p, strong.as_ref())?;
         profile.version = Some(hash(&json!([profile.version, evaluator]))[..12].to_owned());
+        if let Some(client) = &developer_client {
+            profile.version = Some(hash(&json!([profile.version, client]))[..12].to_owned());
+        }
         Ok(Self {
             memory: None,
             profile,
@@ -258,6 +273,7 @@ impl Job {
             resources: Some(p.clone()),
             evaluator: Some(evaluator),
             strong,
+            developer_client,
             updated_base: false,
             rev: 0,
             state: "running".into(),
@@ -270,6 +286,7 @@ impl Job {
             timeline: Default::default(),
             role_keys: t.roles.keys().cloned().collect(),
             pending_operations: Vec::new(),
+            planning_report: None,
             tree: String::new(),
             base: String::new(),
             head: String::new(),
@@ -339,10 +356,15 @@ impl Job {
             "policy",
             "resources",
             "strong",
+            "developer_client",
+            "planning_report",
             "recovery",
             "updated_base",
         ] {
             v.as_object_mut().unwrap().remove(k);
+        }
+        if let Some(client) = &self.developer_client {
+            v["developer_model"] = client["model"].clone();
         }
         if let Some(client) = &self.strong {
             v["lead_model"] = client["model"].clone();
@@ -631,6 +653,7 @@ pub fn list_all(f: &Factory) -> Result<V> {
     let target_key = configured.as_ref().map(|p| projects::project_key(&p.repository, &p.base));
     let mut occupied = false;
     let strong = orchestration::strong_profile()?;
+    let developer = orchestration::developer_profile()?;
     let db = db.unchecked_transaction()?;
     let queue = f.jobs.read(&db, false)?;
     let now = Utc::now().timestamp();
@@ -652,6 +675,9 @@ pub fn list_all(f: &Factory) -> Result<V> {
             improvements.push(view);
         }
         let mut v = json!(t);
+        if let Some(client) = &developer {
+            v["developer_model"] = client["model"].clone();
+        }
         if let Some(client) = &strong {
             v["lead_model"] = client["model"].clone();
         }
@@ -741,7 +767,16 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
                     "Остановлено владельцем. Уже опубликованные изменения остаются в GitHub.",
                 )
             }
-            "resume" => j.resume(b)?,
+            "resume" => {
+                if b["recheck"] == true {
+                    let t = team(&tx, &j.team)?;
+                    ensure!(projects::registry()?.is_none(), "Проверка закреплена реестром проектов");
+                    let (_, p) = projects::select(&t, None, None, policy)?;
+                    ensure!(projects::owner(&tx, &p)?.as_ref() == Some(&t.id), "Сменился владелец проекта");
+                    projects::recheck(&t, &mut j, p)?;
+                }
+                j.resume(b)?;
+            }
             "message"
                 if j.improvement.is_none() && !matches!(j.stage, Stage::Merge | Stage::Publish) =>
             {
@@ -766,6 +801,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
             _ => bail!("На этапе публикации уточнения недоступны. Проверьте статус задачи"),
         }
         j.after = 0;
+        j.planning_report = None;
         j.retries = 0;
         j
     };
@@ -885,6 +921,12 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
             return Ok(());
         }
         let p = projects::resolve(&t, &j)?;
+        if j.developer_client.is_some() {
+            ensure!(
+                j.developer_client == orchestration::developer_profile()?,
+                "Изменился профиль разработчика"
+            );
+        }
         if j.strong.is_some() {
             ensure!(
                 j.strong == orchestration::strong_profile()?,
@@ -1077,7 +1119,7 @@ pub fn tools() -> V {
             "resume",
             "Resume the saved stage. When needs_clarification is true, the owner must provide a message. Changing return_limit or adaptive_recovery also requires a message.",
             "job rev",
-            "message return_limit adaptive_recovery",
+            "message return_limit adaptive_recovery recheck",
         ),
     ] {
         let keys = required.split_whitespace().collect::<Vec<_>>();
@@ -1088,6 +1130,8 @@ pub fn tools() -> V {
         {
             if key == "return_limit" {
                 props[key] = json!({"type":"integer","minimum":1,"maximum":100,"description":"Pause for owner clarification on this many returns since the last owner message. Defaults to 3 on start."});
+            } else if key == "recheck" {
+                props[key] = json!({"type":"boolean","description":"Explicitly adopt a new project check before resuming an unpublished manual review. Reruns the script and reviews on the saved tree."});
             } else if key == "adaptive_recovery" {
                 props[key] = json!({"type":"boolean","description":"Let the lead change strategy and invite a read-only specialist once before a pause. Enabled for new tasks."});
             } else if key == "spec" {
@@ -1124,6 +1168,16 @@ pub fn dispatch(f: &Factory, action: &str, b: &V) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_accepts_only_boolean_recheck() -> Result<()> {
+        let all = tools();
+        let resume = list(&all)?.iter().find(|t| t["name"] == "factory_resume").unwrap();
+        let schema = &resume["inputSchema"];
+        server::validate(&json!({"job":"j","rev":1,"recheck":true}), schema)?;
+        assert!(server::validate(&json!({"job":"j","rev":1,"recheck":"yes"}), schema).is_err());
+        Ok(())
+    }
 
     #[test]
     fn policy_rejects_invalid_exclusions() {

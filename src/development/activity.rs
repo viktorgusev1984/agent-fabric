@@ -18,6 +18,8 @@ pub(crate) enum Phase {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Session {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resumed: bool,
     pub turns: u64,
@@ -26,6 +28,9 @@ pub(crate) struct Session {
     pub usage_by_turn: Vec<TurnUsage>,
     pub setup: specialists::Setup,
     pub tools: Vec<Tool>,
+    // Transient navigation hints for the next invocation of this worker only.
+    #[serde(skip)]
+    pub visited: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub incidents: Vec<Incident>,
     #[serde(default)]

@@ -861,4 +861,30 @@ test('live shows the change of approach, the specialist and the advice in replay
   assert.equal(graph(roles,done)[0][1].state,'passed');
   assert.deepEqual(cardEvents(done,'advisor#recovery',0),[invitation,advice]);
   assert.deepEqual(cardEvents(done,'developer',1),[advice]);
+  const fallback={role:'lead',recipient:'developer',kind:'strategy_fallback',text:'continue'};
+  const continued={...done,history:[invitation,fallback]};
+  assert.match(graph(roles,continued)[0][1].status,/Продолжаем по плану/);
+  assert.notEqual(graph(roles,continued)[0][1].state,'passed');
+  assert.deepEqual(cardEvents(continued,'developer',1),[fallback]);
+});
+
+test('delegated planning is visible live, on handoff and in replay without phantom invitations',()=>{
+  const plan={...job,state:'running',stage:'plan',timeline:[]};
+  const key='planner#lead';
+  assert.deepEqual(graph(roles,plan)[0].map(c=>c.key),['lead']);
+  const active=handoffRows(roles,{...plan,activity:{[key]:{phase:'tool'}}})[0];
+  assert.equal(active[0].waitReason,'Ждёт планировщика');
+  assert.equal(active[1].state,'active');
+  assert.equal(active[1].invited,true);
+  const op={role:key,name:'model',stage:'plan',ok:true};
+  const handoff=graph(roles,{...plan,usage:{ops:[op]},activity:{lead:{phase:'waiting'}}})[0];
+  assert.deepEqual(handoff.map(c=>c.state),['active','passed']);
+  assert.deepEqual(planRoute(handoff).outgoing.map(c=>c.key),['lead']);
+  const check=planRoute([...handoff,{key:'tester#baseline'}]);
+  assert.deepEqual(check.links.map(({from,to})=>[from.key,to.key]),[['lead',key],['lead','tester#baseline']]);
+  assert.deepEqual(check.outgoing.map(c=>c.key),['tester#baseline']);
+  const replay=graph(roles,{...plan,stage:'develop',timeline:[{...frame,operations:[op]}]})[0];
+  assert.deepEqual(replay.map(c=>c.state),['passed','passed']);
+  const failed=graph(roles,{...plan,state:'paused',timeline:[{...frame,operations:[{...op,ok:false}]}]})[0];
+  assert.equal(failed[1].state,'failed');
 });

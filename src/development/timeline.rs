@@ -39,6 +39,27 @@ pub(super) struct Operation {
 }
 
 impl Operation {
+    /// One invocation, including incomplete calls. Missing usage stays unknown.
+    pub(super) fn writer_progress(&self) -> Option<V> {
+        let session = self.session.as_ref()?;
+        let mut reads = 0;
+        let mut writes = 0;
+        let mut failed_writes = 0;
+        for tool in &session.tools {
+            match (tool.name.as_str(), tool.ok) {
+                ("read_file" | "grep_search" | "glob", Some(true)) => reads += 1,
+                ("edit" | "write_file", Some(true)) => writes += 1,
+                ("edit" | "write_file", Some(false)) => failed_writes += 1,
+                _ => {}
+            }
+        }
+        Some(json!({
+            "turns":session.turns, "reads_and_searches":reads, "writes":writes,
+            "failed_writes":failed_writes, "usage":self.breakdown,
+            "partial":self.partial_tokens.unwrap_or(false)
+        }))
+    }
+
     pub(super) fn failed_check(&mut self, stage: Stage) {
         self.ok = false;
         self.error = Some(match stage {
@@ -89,6 +110,7 @@ pub(super) fn diagnostic(name: &str, error: &anyhow::Error) -> String {
         | "Незавершённый сеанс Nessy"
         | "Нарушена последовательность событий сеанса Nessy"
         | "Набор инструментов Nessy не совпадает с назначением"
+        | "Планировщик не вернул краткий план с обоснованием"
         | "Разработчик не прочитал файлы назначения"
         | "Недопустимый запрос проверки черновика"
         | "Проверка черновика не пройдена"
@@ -336,6 +358,8 @@ mod tests {
     fn only_the_task_timeline_retains_a_failed_read_path() -> Result<()> {
         let (_, mut op) = measure("tester", "model", || Ok(()));
         op.session = Some(activity::Session {
+            visited: vec![],
+            model: None,
             resumed: false,
             turns: 2,
             usage_by_turn: vec![],

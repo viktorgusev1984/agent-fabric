@@ -400,7 +400,8 @@ impl Worker {
 
     // Отпечаток запроса сравнивается вместе с результатом отказа, но не входит
     // в отпечаток состояния плана: новые инструкции сами по себе не прогресс.
-    pub(super) fn execute(
+    #[cfg(test)]
+    fn execute(
         &mut self,
         team: &Team,
         criteria: &[String],
@@ -408,13 +409,25 @@ impl Worker {
         feedback: &str,
         model: &mut Model<'_>,
     ) -> String {
+        self.execute_scoped(false, team, criteria, files, feedback, model)
+    }
+
+    pub(super) fn execute_scoped(
+        &mut self,
+        project_edits: bool,
+        team: &Team,
+        criteria: &[String],
+        files: &Files,
+        feedback: &str,
+        model: &mut Model<'_>,
+    ) -> String {
         let a = &self.assignment;
-        let scoped: Files = a
+        let mut scoped: Files = a
             .files
             .iter()
             .map(|p| (p.clone(), files[p].clone()))
             .collect();
-        if !serde_json::to_vec(&scoped)
+        if !project_edits && !serde_json::to_vec(&scoped)
             .is_ok_and(|bytes| bytes.len() <= workspace::FILE_CONTEXT_BYTES)
         {
             self.outcome = Outcome::Failed {
@@ -437,7 +450,22 @@ impl Worker {
             "files":scoped,"feedback":feedback
         });
         // Ошибка одного ответа не отменяет и не подменяет вердикты остальных.
-        self.outcome = match model(&team.model, rule, &data) {
+        let reply = model(&team.model, rule, &data);
+        // Only a native session can supply the coordinator-checked full-file
+        // changes. Never infer this capability from a model response.
+        if project_edits && self.assignment.role == Role::Developer
+            && let Ok(v) = &reply && let Some(edits) = v["edits"].as_array()
+        {
+            for edit in edits {
+                if let (Some(path), Some(old)) = (edit["path"].as_str(), edit["old"].as_str())
+                    && !scoped.contains_key(path)
+                {
+                    self.assignment.files.push(path.to_owned());
+                    scoped.insert(path.to_owned(), old.to_owned());
+                }
+            }
+        }
+        self.outcome = match reply {
             Ok(reply) => self
                 .parse(reply, criteria.len(), &scoped)
                 .unwrap_or_else(|_| Outcome::Failed {

@@ -66,6 +66,8 @@ pub(super) struct RecoveryPlan {
     #[serde(skip)]
     solo: bool,
     #[serde(skip)]
+    project_edits: bool,
+    #[serde(skip)]
     handoff: Option<V>,
     #[serde(skip)]
     dependencies: parallel::Dependencies,
@@ -234,7 +236,7 @@ impl RecoveryPlan {
                 && self
                     .criteria
                     .iter()
-                    .all(|s| valid_text(s) && s.len() <= 1024),
+                    .all(|s| valid_text(s) && s.chars().count() <= 1024),
             "Проверьте критерии плана"
         );
         ensure!(
@@ -382,7 +384,7 @@ impl RecoveryPlan {
                 "Начат новый раунд. По итогам предыдущего измени конкретные инструкции, состав или границы назначения. Сохрани пригодные предложения. При сбое клиента уменьши объём работы за один вызов. Для превышенного бюджета сначала сократи крупнейшие изменения."
             );
         }
-        if let Some(size) = &self.current_size {
+        if !self.project_edits && let Some(size) = &self.current_size {
             request["patch_bytes"] = json!({
                 "current":size,"rejected":self.rejected_size,
                 "limit":workspace::PATCH_BYTES,"per_file":workspace::PATCH_FILE_BYTES,
@@ -400,7 +402,7 @@ impl RecoveryPlan {
         request["guidance"] = json!(
             "Нужен непустой патч. ready означает отсутствие правок. При has_patch=false назначь разработчика с конкретными техническими инструкциями, не отправляй пустой результат на проверку. После применения автоматически пройдут сборка, тестирование и критика. При ошибке вызова сохрани готовые правки и переназначь только неудавшуюся роль. Не повторяй отклонённую правку. Для тестов копируй нужные исходники по явному списку без имён локальных каталогов. Пауза нужна при нехватке полномочий или противоречии требований."
         );
-        if serde_json::to_vec(snapshot)?.len() > workspace::FILE_CONTEXT_BYTES {
+        if !self.project_edits && serde_json::to_vec(snapshot)?.len() > workspace::FILE_CONTEXT_BYTES {
             request["file_bytes"] = json!(
                 snapshot
                     .iter()
@@ -1905,7 +1907,11 @@ pub(super) fn recover(
     plan.dependencies = parallel::Dependencies::from_parts(&j.adaptation);
     j.iteration += 1;
     let lead_model = j.lead_model(t).clone();
-    let developer_model = j.developer_model(t, 0).clone();
+    let developer_model = if solo {
+        j.developer_model(t, 0)
+    } else {
+        j.developer_client.as_ref().unwrap_or(&t.model)
+    }.clone();
     let project = w.lead_project(&lead_model)?;
     if part.is_none() && j.files.len() < 24 {
         plan.available_bytes = project
@@ -1928,6 +1934,11 @@ pub(super) fn recover(
     );
     j.save(db)?;
     let sources = std::sync::OnceLock::new();
+    let developer_sources = std::sync::OnceLock::new();
+    let revision = j.tree.clone();
+    plan.project_edits = w.policy.whole_project() && meter.native(&developer_model);
+    let initial = j.files.clone();
+    let claimed = std::sync::Mutex::new(BTreeMap::<String, String>::new());
     let advice = j.recommendation().map(str::to_owned);
     let repair = repair::context(j);
     let desk = consultation::Desk::new(t, j, meter);
@@ -1958,14 +1969,14 @@ pub(super) fn recover(
             };
             let model = if matches!(role, "lead" | "critic") {
                 &lead_model
-            } else if solo && role == "developer" {
+            } else if role == "developer" {
                 &developer_model
             } else {
                 &t.model
             };
             if let Some(files) = data["files"].as_object() {
                 for content in files.values() {
-                    w.safe(text(content)?)?;
+                    w.project_text(text(content)?)?;
                 }
             }
             let mut draft = Vec::new();
@@ -1978,7 +1989,10 @@ pub(super) fn recover(
                 } else {
                     None
                 };
-                let context = if role != "lead" && (meter.native(model) || meter.native(&lead_model)) {
+                let context = if role == "developer" && w.policy.whole_project() && meter.native(model) {
+                    Some(developer_sources.get_or_init(|| w.developer_sources(&revision))
+                        .as_ref().map_err(|e| anyhow!("{e}"))?)
+                } else if role != "lead" && (meter.native(model) || meter.native(&lead_model)) {
                     Some(sources.get_or_init(|| w.session_sources())
                         .as_ref().map_err(|e| anyhow!("{e}"))?)
                 } else {
@@ -1990,18 +2004,38 @@ pub(super) fn recover(
                     .map(serde_json::from_value)
                     .transpose()?
                     .unwrap_or_else(|| t.setup(role));
-                desk.run(&key, setup, data.clone(), context, (role == "developer" && meter.native(model)).then_some(w), |event| report(Event::Consultation(event)), |data, setup, conversation| {
+                desk.run(&key, setup, data.clone(), w, context, (role == "developer" && meter.native(model)).then_some(w), |event| report(Event::Consultation(event)), |data, setup, conversation| {
                     if meter.native(model) {
                         if role == "developer" {
-                            developer::write(
+                            let reply = developer::write(
                                 model,
                                 setup,
                                 data,
-                                "Complete only your assigned work.",
+                                "Complete your assigned outcome. Respect ongoing work by other developers.",
                                 context.context("Нет снимка проекта для разработки")?,
+                                Some(w),
                                 &mut draft,
                                 conversation,
-                            )
+                            )?;
+                            if w.policy.whole_project() && let Some(edits) = reply["edits"].as_array() {
+                                let mut extra = BTreeMap::new();
+                                for edit in edits {
+                                    let name = text(&edit["path"])?;
+                                    if data["files"].get(name).is_some() { continue; }
+                                    ensure!(!initial.iter().any(|p| p == name), "Файл занят другим назначением");
+                                    extra.insert(name.to_owned(), text(&edit["old"])?.to_owned());
+                                }
+                                if !extra.is_empty() {
+                                    ensure!(w.recovery_snapshot(&extra.keys().cloned().collect::<Vec<_>>())? == extra,
+                                        "Изменилась основа дополнительных правок");
+                                    let mut taken = claimed.lock().map_err(|_| anyhow!("Ошибка учёта правок"))?;
+                                    ensure!(initial.len() + taken.len() + extra.len() <= 24
+                                        && extra.keys().all(|p| !taken.contains_key(p)),
+                                        "Пересечение назначений или слишком много файлов");
+                                    taken.extend(extra);
+                                }
+                            }
+                            Ok(reply)
                         } else {
                             developer::inspect_in(model, setup, data, rule, directory, conversation)
                         }
@@ -2018,10 +2052,34 @@ pub(super) fn recover(
             parallel::report(j, w, db, event)
         },
     );
+    // Keep the accepted file set with its proposal across retries and reviews.
+    let additions = claimed.into_inner().map_err(|_| anyhow!("Ошибка учёта правок"))?;
+    for (name, old) in additions {
+        let Some(worker) = plan.temporary.iter().find(|worker|
+            worker.assignment.role == Role::Developer && worker.assignment.files.contains(&name)
+        ) else { continue };
+        let owner = part.or_else(|| j.adaptation.parts.iter().position(|paths|
+            paths.iter().any(|path| worker.assignment.files.contains(path))
+        ));
+        if let Some(i) = owner {
+            j.adaptation.parts[i].push(name.clone());
+        }
+        plan.files.push(name.clone());
+        plan.available_bytes.remove(&name);
+        j.files.push(name.clone());
+        j.log("developer", &format!("Добавил к проверке файл проекта — {name}"));
+        snapshot.insert(name, old);
+    }
     if desk.redirected() {
         // The interrupted attempt already consumed a slot. Keep its evidence
         // and any prior proposals if the lead revises this assignment.
-        desk.finish_with_plan(j, Some(plan));
+        if desk.checkpoint(j, w)? {
+            // Previous proposals are relative to the old tree. Retain the job budget.
+            j.recovery = None;
+            desk.finish(j);
+        } else {
+            desk.finish_with_plan(j, Some(plan));
+        }
         return Ok(());
     }
     j.workers.get_mut("recovery").unwrap()[0]["status"] =

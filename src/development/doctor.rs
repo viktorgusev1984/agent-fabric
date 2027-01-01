@@ -235,6 +235,15 @@ pub(crate) fn inspect(root: &Path, b: &V) -> Result<V> {
         profile(&t.model),
         "Сверьте установленный клиент, модель и привязку профиля",
     );
+    let developer = orchestration::developer_profile();
+    if !matches!(developer, Ok(None)) {
+        check(
+            &mut items,
+            "Профиль разработчика",
+            developer.as_ref().is_ok_and(|m| m.as_ref().is_some_and(profile)),
+            "Проверьте клиент и модель разработчика",
+        );
+    }
     let strong = orchestration::strong_profile();
     check(
         &mut items,
