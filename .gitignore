@@ -33,3 +33,6 @@ answer.json
 
 # Local model request traces
 /logs/
+
+# Local intake routes
+intake.json

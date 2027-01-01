@@ -88,14 +88,14 @@ impl Guard {
         let Some(limits) = j.resources.as_ref().and_then(|p| p.budget) else {
             return Ok(Self::default());
         };
-        let deadline = if let Some(seconds) = limits.seconds {
+        let deadline = if let Some(seconds) = limits.seconds.filter(|_| j.state != "queued") {
             let start = DateTime::parse_from_rfc3339(
                 j.profile
                     .started
                     .as_deref()
                     .context("Нет времени начала задачи")?,
             )?;
-            Some(start.timestamp_millis() + i64::from(seconds) * 1000)
+            Some(start.timestamp_millis() + j.wait_ms + i64::from(seconds) * 1000)
         } else {
             None
         };

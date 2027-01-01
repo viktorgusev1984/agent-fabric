@@ -17,6 +17,7 @@ fn matches_schema(v: &V, s: &V) -> bool {
         return variants.contains(v);
     }
     match s["type"].as_str() {
+        Some("array") => v.as_array().is_some_and(|items| items.iter().all(|x|matches_schema(x,&s["items"]))),
         Some("object") => v.is_object(),
         Some("integer") => v.is_i64(),
         Some("boolean") => v.is_boolean(),
@@ -260,6 +261,9 @@ fn get(f: &Factory, path: &[&str]) -> Result<Response> {
     Ok(Json(data).into_response())
 }
 fn post(f: &Factory, path: &[&str], b: &V, key: Option<String>) -> Result<V> {
+    if let ["api", "factories", "queue"] = path {
+        return development::queue::change(f, b);
+    }
     if let ["api", "factories", "emergency"] = path {
         return development::emergency::change(f, b);
     }

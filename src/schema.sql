@@ -163,3 +163,48 @@ BEGIN SELECT RAISE(ABORT,'Фабрика остановлена владельц
 CREATE TRIGGER IF NOT EXISTS dev_block_improvement_resume BEFORE UPDATE OF state ON dev_improvements
 WHEN NEW.state='running' AND (SELECT blocked FROM dev_emergency WHERE id=1)
 BEGIN SELECT RAISE(ABORT,'Фабрика остановлена владельцем'); END;
+
+-- Admission tickets are ordered independently of the original job creation date.
+CREATE TABLE IF NOT EXISTS dev_capacity(
+  id INTEGER PRIMARY KEY CHECK(id=1), slots INTEGER NOT NULL CHECK(slots BETWEEN 1 AND 4),
+  rev INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO dev_capacity VALUES(1,4,0);
+CREATE INDEX IF NOT EXISTS dev_job_state ON dev_jobs(state);
+CREATE TABLE IF NOT EXISTS dev_queue(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL UNIQUE REFERENCES dev_jobs(id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS dev_queue_new AFTER INSERT ON dev_jobs WHEN NEW.state='queued'
+BEGIN INSERT INTO dev_queue(job) VALUES(NEW.id); END;
+CREATE TRIGGER IF NOT EXISTS dev_queue_resume AFTER UPDATE ON dev_jobs
+WHEN NEW.state='queued' AND OLD.state<>'queued'
+BEGIN INSERT INTO dev_queue(job) VALUES(NEW.id); END;
+CREATE TRIGGER IF NOT EXISTS dev_queue_exit AFTER UPDATE ON dev_jobs
+WHEN OLD.state='queued' AND NEW.state<>'queued'
+BEGIN DELETE FROM dev_queue WHERE job=NEW.id; END;
+
+CREATE TABLE IF NOT EXISTS dev_origins(
+  adapter TEXT NOT NULL, external TEXT NOT NULL, job TEXT UNIQUE NOT NULL REFERENCES dev_jobs(id) ON DELETE CASCADE,
+  state TEXT NOT NULL, stage TEXT NOT NULL, pr INTEGER, started INTEGER NOT NULL,
+  PRIMARY KEY(adapter,external)
+);
+CREATE TABLE IF NOT EXISTS dev_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL REFERENCES dev_origins(job) ON DELETE CASCADE,
+  rev INTEGER NOT NULL, kind TEXT NOT NULL, created TEXT NOT NULL, pr INTEGER,
+  delivered INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+  retry_at INTEGER NOT NULL DEFAULT 0, error TEXT,
+  UNIQUE(job,rev,kind)
+);
+CREATE INDEX IF NOT EXISTS dev_outbox ON dev_events(job,id) WHERE delivered=0;
+-- Only Studio runs the adapter. Configuration, cursors and retry budgets survive restarts.
+CREATE TABLE IF NOT EXISTS dev_adapter(
+  id INTEGER PRIMARY KEY CHECK(id=1), rev INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 0, config TEXT NOT NULL DEFAULT '{}',
+  phase TEXT, checked TEXT, due INTEGER NOT NULL DEFAULT 0, error TEXT,
+  failures INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO dev_adapter(id) VALUES(1);
+CREATE TABLE IF NOT EXISTS dev_routed(
+  job TEXT PRIMARY KEY NOT NULL REFERENCES dev_origins(job) ON DELETE CASCADE,
+  binding TEXT NOT NULL, status TEXT, verified TEXT
+);

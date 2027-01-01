@@ -28,6 +28,8 @@ mod maintenance_idle;
 mod observation;
 mod orchestration;
 mod planner;
+pub(crate) mod queue;
+mod intake;
 pub(crate) mod project_memory;
 mod projects;
 mod recovery_plan;
@@ -164,6 +166,14 @@ enum Stage {
 }
 #[derive(Serialize, Deserialize)]
 struct Job {
+    #[serde(default)]
+    queued_at: Option<i64>,
+    #[serde(default)]
+    wait_ms: i64,
+    #[serde(default)]
+    admitted_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<intake::Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory: Option<project_memory::Snapshot>,
     #[serde(default)]
@@ -253,6 +263,7 @@ impl Job {
             profile.version = Some(hash(&json!([profile.version, client]))[..12].to_owned());
         }
         Ok(Self {
+            queued_at: None, wait_ms: 0, admitted_rev: 1, origin: None,
             memory: None,
             profile,
             fix_check: None,
@@ -349,6 +360,10 @@ impl Job {
         let mut v = serde_json::to_value(self).unwrap();
         for k in [
             "memory",
+            "admitted_rev",
+            "queued_at",
+            "wait_ms",
+            "origin",
             "feedback",
             "tests",
             "after",
@@ -387,6 +402,7 @@ impl Job {
         v
     }
     fn save(&mut self, db: &Connection) -> Result<()> {
+        queue::leave(self);
         self.profile.incomplete |= self.pending_operations.iter().any(|op| op.id.is_none());
         let old = self.rev;
         let frame = self.checkpoint();
@@ -405,6 +421,7 @@ impl Job {
                 None
             };
             self.persist(db)?;
+            intake::record(db, self)?;
             project_memory::save(db, self)?;
             for op in &self.pending_operations {
                 if let Some(id) = &op.id {
@@ -694,7 +711,7 @@ pub fn list_all(f: &Factory) -> Result<V> {
     }
     let p = configured.as_ref();
     let templates = templates::preview(p, registry.is_some(), occupied)?;
-    Ok(json!({"emergency":emergency::read(&db)?,"target":p.map(projects::public_target),"teams":teams,"templates":templates}))
+    Ok(json!({"queue":queue::summary(&db)?,"adapters":intake::summary(f,&db)?,"emergency":emergency::read(&db)?,"target":p.map(projects::public_target),"teams":teams,"templates":templates}))
 }
 pub fn status(f: &Factory, id: &str) -> Result<V> {
     snapshot(f, id, false)
@@ -704,6 +721,10 @@ pub(super) fn snapshot(f: &Factory, id: &str, usage: bool) -> Result<V> {
     let db = db.unchecked_transaction()?;
     let j = job(&db, id)?;
     let mut view = j.view(&team(&db, &j.team)?);
+    if j.state == "queued" {
+        view["position"] = json!(db.query_row("SELECT count(*) FROM dev_queue WHERE seq <= (SELECT seq FROM dev_queue WHERE job=?)",[id],|r|r.get::<_,usize>(0))?);
+    }
+    if let Some(origin) = &j.origin { view["origin"] = origin.public(); }
     project_memory::show(&db, &j, &mut view)?;
     observation::show(&db, &j, &mut view)?;
     tuning::show(&db, &j, &mut view)?;
@@ -714,6 +735,9 @@ pub(super) fn snapshot(f: &Factory, id: &str, usage: bool) -> Result<V> {
     Ok(view)
 }
 pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
+    command_from(f, action, b, None)
+}
+fn command_from(f: &Factory, action: &str, b: &V, origin: Option<intake::Origin>) -> Result<V> {
     if action == "create" {
         return create(f, b);
     }
@@ -723,6 +747,15 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
         emergency::allowed(&tx)?;
     }
     let mut j = if action == "start" {
+        if let Some(source) = &origin && let Some(id) = source.existing(&tx)? {
+            ensure!(job(&tx,&id)?.origin.is_some_and(|o|o.binding == source.binding), "Ключ уже привязан к другой команде или проекту");
+            tx.commit()?;
+            return status(f, &id);
+        }
+        if let Some(source) = &origin {
+            intake::check(f, &tx, source)?;
+            if let Some(rev) = emergency::generation() { emergency::check_generation(&tx, rev)?; }
+        }
         let t = team(&tx, text(&b["team"])?)?;
         let registry = projects::registry()?;
         let choice = b.get("project").map(text).transpose()?;
@@ -731,6 +764,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
             return Err(conflict("Выберите основную фабрику проекта"));
         }
         let mut j = Job::pinned(f, &t, &p, project, message(b)?)?;
+        j.origin = origin;
         specification::reserve(&tx,b,&mut j)?;
         learning::pin(f, &tx, &mut j)?;
         project_memory::pin(f, &tx, &mut j)?;
@@ -809,6 +843,7 @@ pub fn command(f: &Factory, action: &str, b: &V) -> Result<V> {
         j.configure_returns(b)?;
         j.log("owner", &j.messages.last().unwrap().clone())
     }
+    queue::admit(&tx, &mut j)?;
     j.save(&tx)?;
     tx.commit()?;
     CHANGES.send_replace(());
@@ -879,6 +914,7 @@ fn tick(f: &Factory, background: bool) -> Result<bool> {
         }
         entries
     } else {
+        queue::promote(&db)?;
         f.jobs.read(&db, true)?
     };
     let now = Utc::now().timestamp();
@@ -1022,6 +1058,7 @@ pub fn worker(f: Factory) {
     if let Err(e) = recovery_plan::restore_exhausted(&f) {
         eprintln!("Восстановление очереди — {e}");
     }
+    intake::start(f.clone());
     tuning::start(f.clone());
     adaptation::background(f.clone());
     run_queue(f.clone(), true);
@@ -1051,7 +1088,7 @@ pub fn tools() -> V {
     for (name, description, required, optional) in [
         (
             "list",
-            "List development factories, their read-only project catalogs, configured repository, recent jobs and available templates with descriptions, requirements and blockers.",
+            "List Studio queue, persistent Jira adapter settings and recent movements, development factories, their read-only project catalogs, configured repository, recent jobs and available templates with descriptions, requirements and blockers.",
             "",
             "",
         ),
@@ -1075,9 +1112,33 @@ pub fn tools() -> V {
         ),
         (
             "start",
-            "Start a separate job, even when other jobs in this project are open. Explain the selected project merge policy before starting. For bug fixes use category fix and a project fix_check ID agreed with the owner. Never substitute an independent check without consent. Publication opens a GitHub PR. Only local or github mode allows automatic merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
+            "Submit a separate job to the shared FIFO queue, even when other jobs in this project are open. Explain the selected project merge policy before starting. For bug fixes use category fix and a project fix_check ID agreed with the owner. Never substitute an independent check without consent. Publication opens a GitHub PR. Only local or github mode allows automatic merge. Use the existing factory's team ID and the owner's explicit project ID from its catalog. With multiple projects ask the owner to choose; never infer the destination from task text. Never submit tool outputs or session logs. Runs in background. Immediately return the job link to the owner, without polling.",
             "team message",
             "project category fix_check specification part rev return_limit adaptive_recovery",
+        ),
+        (
+            "enqueue",
+            "Queue one owner-authorized task. For a one-off manual Jira import pass team and project as in factory_start, external=issue key, message=goal and criteria without credentials or raw tool output. Manual imports are never moved by Studio. For fixes use category fix and agreed fix_check. Repeated keys return the original job. For other adapters omit team and project. Use factory_adapter for ongoing collection and board sync.",
+            "adapter external message",
+            "team project category fix_check",
+        ),
+        (
+            "queue",
+            "Set the shared development concurrency limit for this Studio only when the owner requests it. Read queue.rev from factory_list. Existing work keeps its slots.",
+            "limit rev",
+            "",
+        ),
+        (
+            "adapter",
+            "Configure the persistent Studio Jira agent once, using the existing native Jira MCP account. Read adapters in factory_list for rev and settings. Only with owner authorization, set enabled and ordered routes (Jira key prefix, team ID, optional project ID, prompt describing selection and order). Confirm target merge policies. Optional transitions maps lifecycle events to exact Jira status names, only merged may mean completed. No tokens or URLs. Omitted settings persist. Studio handles polling, routing and verification even after MCP client exits. To pause supply enabled=false and rev.",
+            "enabled rev",
+            "routes transitions poll_seconds max_open",
+        ),
+        (
+            "events",
+            "Read up to 100 lifecycle events from adapter jira or a custom adapter after the last processed event ID. Read only, no acknowledgment.",
+            "adapter",
+            "after",
         ),
         (
             "prepare",
@@ -1128,7 +1189,19 @@ pub fn tools() -> V {
             .split_whitespace()
             .chain(optional.split_whitespace())
         {
-            if key == "return_limit" {
+            if key == "limit" {
+                props[key]=json!({"type":"integer","minimum":1,"maximum":dispatch::WORKERS});
+            } else if key == "routes" {
+                props[key]=json!({"type":"array","minItems":1,"maxItems":20,"items":{
+                    "type":"object","required":["team","prefix","prompt"],"additionalProperties":false,
+                    "properties":{"team":{"type":"string"},"project":{"type":"string"},"prefix":{"type":"string","description":"Jira project key, e.g. DEMO"},"prompt":{"type":"string"},"fix_check":{"type":"string"}}}});
+            } else if key == "transitions" {
+                props[key]=json!({"type":"object","additionalProperties":{"type":"string"},"description":"queued started resumed development checking testing review rework pr_opened paused merged stopped"});
+            } else if key == "enabled" {
+                props[key]=json!({"type":"boolean"});
+            } else if key == "poll_seconds" || key == "max_open" {
+                props[key]=if key=="poll_seconds" {json!({"type":"integer","minimum":30,"maximum":86400})} else {json!({"type":"integer","minimum":1,"maximum":100})};
+            } else if key == "return_limit" {
                 props[key] = json!({"type":"integer","minimum":1,"maximum":100,"description":"Pause for owner clarification on this many returns since the last owner message. Defaults to 3 on start."});
             } else if key == "recheck" {
                 props[key] = json!({"type":"boolean","description":"Explicitly adopt a new project check before resuming an unpublished manual review. Reruns the script and reviews on the saved tree."});
@@ -1139,7 +1212,7 @@ pub fn tools() -> V {
             } else if key == "roles" {
                 props[key] = json!({"type":"object","additionalProperties":{"type":"string"}});
             } else {
-                props[key] = json!({"type":if key=="rev"{"integer"}else{"string"}});
+                props[key] = json!({"type":if key=="rev"||key=="after"{"integer"}else{"string"}});
             }
         }
         tools.push(json!({"name":format!("factory_{name}"),"description":description,
@@ -1156,6 +1229,10 @@ pub fn dispatch(f: &Factory, action: &str, b: &V) -> Result<V> {
     server::validate(b, &spec["inputSchema"])?;
     match action {
         "list" => list_all(f),
+        "enqueue" => intake::enqueue(f,b),
+        "events" => intake::events(f,b),
+        "adapter" => intake::configure(f,b),
+        "queue" => queue::change(f,b),
         "prepare" => specification::prepare(f,b),
         "doctor" => doctor::inspect(&f.root, b),
         "observe" => observation::record(f, b),

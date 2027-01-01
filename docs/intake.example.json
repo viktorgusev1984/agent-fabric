@@ -1,0 +1,10 @@
+{
+  "adapters": [
+    {
+      "id": "inbox",
+      "kind": "agent",
+      "team": "REPLACE_WITH_TEAM_ID",
+      "max_open": 3
+    }
+  ]
+}

@@ -525,7 +525,7 @@ async function generationFixture(t: TestContext, usage?:object) {
   return { calls, answers, settings, cli, args, send, http };
 }
 
-async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts'],exclude:string[]=[],cost_micros?:number,clients?:string,roles:{strong?:string,developer?:string}={}) {
+async function developmentFixture(t:TestContext,check:string[]=['/bin/cat','index.ts'],exclude:string[]=[],cost_micros?:number,clients?:string,roles:{strong?:string,developer?:string,registry?:string}={}) {
   const { answers, calls, settings } = await generationFixture(t,{
     prompt_tokens:90, prompt_tokens_details:{cached_tokens:30}, completion_tokens:20, total_tokens:110, cost_micros
   });
@@ -599,6 +599,7 @@ else if(method==='POST' && path==='pulls'){
 }`,{mode:0o755});
   if(clients)Object.assign(settings,{FABRIC_CLIENTS_FILE:clients,
     FABRIC_DEVELOPMENT_HARNESS:['work',roles.strong,roles.developer].filter(Boolean).join(',')});
+  if(roles.registry)settings.FABRIC_PROJECTS_FILE=roles.registry;
   if(roles.strong)settings.FABRIC_STRONG_CLIENT=roles.strong;
   if(roles.developer)settings.FABRIC_DEVELOPER_CLIENT=roles.developer;
   const { request, url, dir:db }=await start(t,settings);
@@ -4235,4 +4236,192 @@ test('prepared work blocks premature publication and issues each independent att
   const active=await request('api/factories/prepare',event);
   assert.equal(active.current.job,j.id);
   assert.deepEqual(active.available,[]);
+});
+
+test('intake queue shares FIFO slots across Studio and MCP, deduplicates and halts pending jobs',async t=>{
+  const {request,answers,mcp,db,until}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const api='api/factories';
+  const team=(await request(api+'/create',{message:'build a software team'})).id;
+  const adapter='inbox';
+  writeFileSync(join(db,'intake.json'),JSON.stringify({adapters:[{id:adapter,kind:'agent',team,max_open:2}]}));
+  const original=(await request(api)).queue;
+  assert.equal(original.limit,4);
+  await request(api+'/queue',{limit:0,rev:original.rev},400);
+  await request(api+'/queue',{limit:5,rev:original.rev},400);
+  assert.ok(mcp('factory_queue',{limit:0,rev:original.rev}).isError);
+  const control=await request(api+'/queue',{limit:1,rev:original.rev});
+  await request(api+'/queue',{limit:2,rev:original.rev},409);
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  const started:string[]=[];
+  const answer=async(data:any)=>{
+    started.push(data.task.owner_messages[0]);
+    await gate;
+    return JSON.stringify({question:'Clarify'});
+  };
+  answers.push(answer,answer,answer);
+  try {
+    const first=await request(api+'/start',{team,message:'one'});
+    const args={adapter,external:'A-1',message:'two'};
+    assert.ok(mcp('factory_enqueue',{...args,team}).isError);
+    const [a,b]=await Promise.all([request(api+'/enqueue',args),request(api+'/enqueue',args)]);
+    assert.equal(a.id,b.id);
+    assert.equal(a.state,'queued');
+    assert.equal(a.position,1);
+    const c=mcp('factory_enqueue',{...args,external:'A-2',message:'three'}).structuredContent;
+    assert.equal(c.position,2);
+    assert.ok(mcp('factory_enqueue',{...args,external:'A-3'}).isError);
+    const list=()=>mcp('factory_list',{}).structuredContent.queue;
+    assert.deepEqual(list().pending,[a.id,c.id]);
+    assert.equal(list().limit,1);
+    const events=(after=0)=>mcp('factory_events',{adapter,after}).structuredContent.events;
+    assert.deepEqual(events().map((e:any)=>e.event),['queued','queued']);
+    for(let i=0;i<100&&!started.length;i++)await delay(50);
+    assert.deepEqual(started,['one']);
+    const live=await request(api+'/'+first.id);
+    await request(api+'/stop',{job:first.id,rev:live.rev});
+    await until(a.id,j=>j.state==='running');
+    assert.deepEqual(list().pending,[c.id]);
+    assert.equal(list().running,1);
+    assert.equal(events(events()[1].id)[0].event,'started');
+    const lock=await request(api+'/emergency',{blocked:true});
+    assert.equal(lock.paused,2);
+    assert.deepEqual(list().pending,[]);
+    assert.ok(mcp('factory_enqueue',args).isError);
+    await request(api+'/emergency',{blocked:false,rev:lock.rev});
+    const paused=await request(api+'/'+c.id);
+    assert.equal(paused.state,'paused');
+    assert.equal(mcp('factory_enqueue',args).structuredContent.id,a.id);
+    assert.equal(list().running,0);
+    assert.equal(list().rev,control.rev);
+    assert.equal((await request(api)).teams[0].jobs.length,3);
+  }finally{release()}
+});
+
+test('intake manual Jira submissions stay outside automatic board sync',async t=>{
+  const {request,answers,db,mcp}=await developmentFixture(t);
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const api='api/factories';
+  const team=(await request(api+'/create',{message:'build a software team'})).id;
+  await request(api+'/queue',{limit:1,rev:0});
+  assert.equal(existsSync(join(db,'intake.json')),false);
+  const adapter='jira';
+  const submit=(extra:object={})=>mcp('factory_enqueue',{adapter,team,external:'DEMO-1',message:'Read requirements',...extra});
+  for(const payload of [{external:'DEMO-1 OR id=2'},{token:'invalid'},{url:'http://localhost'},{team:undefined},{category:'fix'}]){
+    assert.ok(submit(payload).isError);
+  }
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  answers.push(async()=>{await gate;return JSON.stringify({question:'Clarify'})});
+  try {
+    const a=submit().structuredContent;
+    assert.deepEqual(a.origin,{adapter,external:'DEMO-1'});
+    assert.deepEqual(a.messages,['DEMO-1 · Read requirements']);
+    assert.equal(submit().structuredContent.id,a.id);
+    assert.ok(submit({team:'other'}).isError);
+    const b=submit({external:'DEMO-2',message:'Other'}).structuredContent;
+    assert.equal(b.position,1);
+    await request(api+'/stop',{job:b.id,rev:b.rev});
+    const lock=await request(api+'/emergency',{blocked:true});
+    await request(api+'/emergency',{blocked:false,rev:lock.rev});
+    const info=(await request(api)).adapters[0];
+    assert.equal(info.pending,0);
+    assert.deepEqual(info.recent,[]);
+    assert.deepEqual(mcp('factory_events',{adapter}).structuredContent.events.map((e:any)=>e.event),
+        ['started','queued','stopped','paused']);
+    assert.equal(readdirSync(db).some(x=>x.endsWith('.token')),false);
+  } finally {release()}
+});
+
+test('intake Studio collects and verifies Jira transitions after the configuring MCP process exits',async t=>{
+  const dir=home(t), fake=join(dir,'native.cjs'), clients=join(dir,'clients.json'), calls=join(dir,'observations');
+  writeFileSync(clients,JSON.stringify({default:'work',clients:{work:{kind:'qwen-code',bin:fake,model:'local',auth_type:'account'}}}));
+  writeFileSync(fake,`#!/usr/bin/env node
+const fs=require('node:fs'),assert=require('node:assert/strict');
+const payload=JSON.parse(fs.readFileSync(0,'utf8'));
+const conf=JSON.parse(fs.readFileSync('.qwen/settings.json'));
+assert.deepEqual(conf.mcp.allowed,['jira']);
+assert.equal(conf.mcpServers,undefined);
+assert.equal(process.env.FABRIC_LLM_API_KEY,undefined);
+const events=[{type:'system',model:'local'}];
+const call=(name,input,body)=>{
+  const id=String(events.length);
+  assert.ok(conf.permissions.allow.includes('mcp__jira__'+name));
+  events.push({type:'assistant',message:{content:[{type:'tool_use',id,name:'mcp__jira__'+name,input}]}},
+    {type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:false,content:JSON.stringify(body)}]}});
+};
+let result={};
+if(payload.routes){
+  assert.equal(payload.routes[0].prompt,'Ready for development');
+  assert.ok(conf.permissions.deny.includes('mcp__jira__transition_*'));
+  assert.equal(payload.limit,2);
+  const issues=[{key:'DEMO-1'},{key:'WEB-2'}];
+  call('search',{}, {issues});
+  for(const issue of issues)call('get_issue',{issue_key:issue.key},issue);
+  result={issues:issues.map((i,route)=>({...i,route,category:'feature',message:'Implement feature'}))};
+}else{
+  const {key,target}=payload,input={issue_key:key};
+  assert.equal(target,'In Progress');
+  assert.equal(key,'DEMO-1');
+  call('get_issue',input,{key,status:'Ready'});
+  call('get_transitions',input,[{id:'4',to:{name:target}}]);
+  call('transition_issue',{...input,transition_id:'4'},{});
+  call('get_issue',input,{key,fields:{status:{name:target}}});
+}
+fs.appendFileSync(${JSON.stringify(calls)},JSON.stringify(payload)+'\\n');
+console.log(JSON.stringify([...events,{type:'result',subtype:'success',is_error:false,result:JSON.stringify(result)}]));
+`,{mode:0o700});
+  const registry=join(dir,'projects.json');
+  writeFileSync(registry,JSON.stringify({teams:{}}));
+  const {request,answers,mcp,policy}=await developmentFixture(t,undefined,[],undefined,clients,{registry});
+  const api='api/factories';
+  answers.push(JSON.stringify({title:'Team',roles:{lead:'plan',developer:'develop',tester:'test',critic:'review'}}));
+  const team=(await request(api+'/create',{message:'build a software team',client:'http'})).id;
+  const project=JSON.parse(readFileSync(policy,'utf8'));
+  const other={...project,repository:'example/web'};
+  writeFileSync(policy,JSON.stringify(other));
+  const second=(await request(api+'/clone',{team})).id;
+  writeFileSync(registry,JSON.stringify({teams:{[team]:{app:project},[second]:{web:other}}}));
+  assert.equal(mcp('factory_queue',{limit:1,rev:0}).structuredContent.limit,1);
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve});
+  answers.push(async()=>{await gate;return JSON.stringify({question:'Clarify'})});
+  const route={team,project:'app',prefix:'DEMO',prompt:'Ready for development'};
+  const routes=[route,{team:second,project:'web',prefix:'WEB',prompt:'Frontend tasks'}];
+  const config={enabled:true,rev:0,max_open:2,routes,transitions:{started:'In Progress',merged:'Done'}};
+  const configure=(patch:object)=>mcp('factory_adapter',{...config,...patch});
+  for(const patch of [{token:'invalid'},{routes:[{...route,token:'invalid'}]},{poll_seconds:0},{routes:[]},
+    {routes:[{...route,team:'unassigned'}]},{transitions:{merged:'Done',pr_opened:'Done'}}]){
+    assert.ok(configure(patch).isError);
+  }
+  assert.ok(!existsSync(calls));
+  try{
+    const saved=configure({});
+    assert.equal(saved.structuredContent?.rev,1,JSON.stringify(saved));
+    assert.ok(configure({}).isError);
+    let data;
+    for(let i=0;i<120;i++){
+      data=await request(api);
+      const info=data.adapters[0];
+      if(info.error||info.failed||info.recent.length===2&&!info.pending)break;
+      await delay(150);
+    }
+    const info=data.adapters[0];
+    assert.equal(info.error,null,JSON.stringify(info));
+    assert.equal(info.pending,0,JSON.stringify(info));
+    assert.equal(info.open,2,JSON.stringify(info));
+    assert.equal(info.recent.find((e:any)=>e.external==='DEMO-1').status,'In Progress');
+    assert.equal(data.queue.running,1);
+    assert.equal(data.queue.pending.length,1);
+    const queued=(await request(api+'/'+data.queue.pending[0]));
+    assert.equal(queued.team,second);
+    assert.equal(queued.origin.external,'WEB-2');
+    assert.equal(data.teams.find((t:any)=>t.id===team).jobs[0].state,'running');
+    assert.equal(readFileSync(calls,'utf8').trim().split('\n').length,2);
+    assert.equal(mcp('factory_adapter',{enabled:false,rev:1}).structuredContent.enabled,false);
+    assert.deepEqual((await request(api)).adapters[0].routes,routes);
+    await request(api+'/emergency',{blocked:true});
+    assert.ok(mcp('factory_adapter',{enabled:true,rev:2}).isError);
+  }finally{release()}
 });
