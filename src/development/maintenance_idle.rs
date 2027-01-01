@@ -61,7 +61,7 @@ impl<'a> Idle<'a> {
             .prepare(
                 "SELECT 1 FROM maintenance_idle_control
              WHERE id=1 AND paused=0 AND remaining>0
-             AND NOT EXISTS(SELECT 1 FROM dev_jobs WHERE state='running')",
+             AND NOT EXISTS(SELECT 1 FROM dev_jobs WHERE state IN ('running','queued'))",
             )?
             .exists([])?)
     }

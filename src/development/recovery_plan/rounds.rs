@@ -194,7 +194,11 @@ fn restore(f: &Factory, db: &Connection, id: &str) -> Result<()> {
     };
     if plan.renew(&mut j, hints) {
         j.recovery = Some(plan);
-        j.save(db)?;
+        let tx = engine::transaction(db)?;
+        emergency::allowed(&tx)?;
+        queue::admit(&tx, &mut j)?;
+        j.save(&tx)?;
+        tx.commit()?;
     }
     Ok(())
 }

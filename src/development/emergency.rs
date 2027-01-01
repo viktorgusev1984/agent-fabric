@@ -17,7 +17,7 @@ pub(super) struct State {
 pub(super) fn read(db: &Connection) -> Result<State> {
     Ok(db.query_row(
         "SELECT blocked,rev,paused,changed,CASE WHEN blocked THEN
-          EXISTS(SELECT 1 FROM dev_jobs WHERE state='running') OR
+          EXISTS(SELECT 1 FROM dev_jobs WHERE state IN ('running','queued')) OR
           EXISTS(SELECT 1 FROM dev_improvements WHERE state='running')
           ELSE 0 END FROM dev_emergency WHERE id=1",
         [],
@@ -75,7 +75,7 @@ pub(crate) fn change(f: &Factory, body: &V) -> Result<V> {
     }
     let ids = tx
         .prepare(
-            "SELECT id FROM dev_jobs WHERE state='running'
+            "SELECT id FROM dev_jobs WHERE state IN ('running','queued')
              UNION ALL SELECT id FROM dev_improvements WHERE state='running'",
         )?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -111,6 +111,7 @@ pub(crate) fn change(f: &Factory, body: &V) -> Result<V> {
 // Capture the generation before dispatch, including for parallel model calls.
 // An immediate unlock must never revive an old process or its next retry.
 thread_local! {
+    static ADAPTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static CURRENT: RefCell<Option<(PathBuf, u64)>> = const { RefCell::new(None) };
 }
 
@@ -129,8 +130,16 @@ pub(super) fn generation() -> Option<u64> {
     CURRENT.with_borrow(|scope| scope.as_ref().map(|(_, rev)| *rev))
 }
 
+pub(super) fn with_adapter<T>(rev:u64, run:impl FnOnce()->Result<T>)->Result<T> {
+    let old = ADAPTER.replace(Some(rev));
+    let result = run();
+    ADAPTER.set(old);
+    result
+}
+
 pub(crate) fn check_process() -> Result<impl FnMut() -> Result<()>> {
     let source = CURRENT.with_borrow(Clone::clone);
+    let adapter = ADAPTER.get();
     let reader = source
         .map(|(path, rev)| -> Result<_> {
             let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -144,6 +153,9 @@ pub(crate) fn check_process() -> Result<impl FnMut() -> Result<()>> {
             && std::time::Instant::now() >= next
         {
             check_generation(db, *rev)?;
+            if let Some(version) = adapter {
+                ensure!(db.prepare("SELECT 1 FROM dev_adapter WHERE enabled=1 AND rev=?")?.exists([version])?, "Настройки адаптера изменились");
+            }
             next = std::time::Instant::now() + Duration::from_millis(200);
         }
         Ok(())

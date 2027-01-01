@@ -9,7 +9,11 @@ type Team={setups?:Record<string,Setup>;lead_model?:string;developer_model?:stri
 type FactoryTemplate={id:string;title:string;description:string;example:string;result:string;roles:Record<string,string>;setups:Record<string,Setup>};
 type TemplateCatalog={check:string|null;items:FactoryTemplate[];clients:{client:string;model:string}[];default:string|null;requirements:string;blocked:string|null;warning:string|null};
 type Emergency={blocked:boolean;pending:boolean;rev:number;paused:number;changed:string};
-type Index={emergency:Emergency;templates:TemplateCatalog;target:{repository:string;base:string;paths:string[];merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}|null;teams:Team[]};
+type Queue={rev:number;limit:number;max:number;running:number;pending:string[]};
+type BoardEvent={job:string;external:string;event:string;created:string;status?:string;verified?:string;pending:boolean;error?:string;attempts:number};
+type Adapter={id:string;enabled?:boolean;phase?:string;checked?:string;failures?:number;open?:number;max_open?:number;
+  recent?:BoardEvent[];routes?:{team:string;project?:string;prefix:string;prompt:string}[];failed?:number;kind?:'agent'|'jira';pending?:number;error?:string;};
+type Index={queue:Queue;adapters:Adapter[];emergency:Emergency;templates:TemplateCatalog;target:{repository:string;base:string;paths:string[];merge:MergePolicy;max_iterations:number|null;budget?:Budget|null;fix_checks?:FixChecks}|null;teams:Team[]};
 const el=(id:string)=>document.getElementById(id)!;
 const select=(id:string)=>el(id) as HTMLSelectElement;
 const input=(id:string)=>el(id) as HTMLTextAreaElement;
@@ -923,7 +927,7 @@ function overview(){
     for(const j of jobs)if(j.state==='running')stages.set(j.stage,(stages.get(j.stage)??0)+1);
     const load=[...stages].map(([stage,n])=>(Object.hasOwn(labels,stage)?labels[stage]:stage)+' · '+n).join(', ');
     const parts=[node('strong',t.title),node('small',t.repository),
-      node('span','В работе '+count('running')+' · На паузе '+count('paused')+' · Слито '+count('merged'))];
+      node('span','В работе '+count('running')+' · В очереди '+count('queued')+' · На паузе '+count('paused')+' · Слито '+count('merged'))];
     if(load)parts.push(node('small',load));
     parts.push(node('small','Фоновые улучшения в работе · '+(t.improvements??[]).filter(j=>j.state==='running').length));
     button.append(...parts);
@@ -1320,6 +1324,97 @@ async function setEmergency(blocked:boolean){
 el('stopAll').onclick=()=>void setEmergency(true);
 el('allowStarts').onclick=()=>void setEmergency(false);
 
+let queueRev=-1, changingLimit=false;
+const eventLabel:Record<string,string>={queued:'В очереди',started:'Запуск',resumed:'Продолжение',development:'Разработка',
+  checking:'Проверка',testing:'Тестирование',review:'Ревью',rework:'Доработка',pr_opened:'Открыт PR',
+  paused:'Пауза',merged:'Слито',stopped:'Остановлено'};
+let boardChoice:boolean|undefined,boardSnapshot='';
+function expandQueue(open:boolean){
+  el('dispatchBoard').hidden=!open;
+  btn('dispatchToggle').setAttribute('aria-expanded',String(open));
+}
+btn('dispatchToggle').onclick=()=>expandQueue(boardChoice=el('dispatchBoard').hidden);
+btn('dispatchClose').onclick=()=>expandQueue(boardChoice=false);
+btn('openQueue').onclick=()=>{
+  if(btn('navigation').getAttribute('aria-expanded')==='true')btn('navigation').click();
+  expandQueue(boardChoice=true);
+  window.scrollTo(0,0);
+};
+function showQueue({queue:q,adapters,teams,emergency}:Index){
+  const limit=select('queueLimit');
+  if(!changingLimit&&q.rev>=queueRev){
+    if(!limit.options.length)for(let i=1;i<=q.max;i++)limit.add(new Option(String(i),String(i)));
+    queueRev=q.rev;
+    limit.value=String(q.limit);
+    limit.disabled=false;
+  }
+  el('queueCount').textContent='В работе '+q.running+' из '+q.limit+' · Ожидают '+q.pending.length+
+    (q.running>q.limit?' · Текущие задачи завершатся без прерывания':'');
+  const jira=adapters.find(a=>a.kind==='jira');
+  const snapshot=JSON.stringify([q,adapters,teams.map(t=>[t.title,t.jobs.map(j=>[j.id,j.title,j.state,j.stage])]),emergency.blocked,location.hash]);
+  if(snapshot===boardSnapshot)return;
+  boardSnapshot=snapshot;
+  expandQueue(boardChoice??(!!jira?.enabled||q.pending.length>0));
+  btn('dispatchToggle').textContent='Очередь · '+q.pending.length+' / В работе · '+q.running;
+  el('waitingTitle').textContent='Ожидают · '+q.pending.length;
+  el('runningTitle').textContent='В работе · '+q.running+' из '+q.limit;
+  const byId=new Map(teams.flatMap(t=>t.jobs.map(j=>[j.id,{j,t}] as const)));
+  const link=(id:string,title:string,note:string)=>{
+    const row=item(id,title,note,false);
+    row.onclick=()=>{expandQueue(boardChoice=false);navigate(id)};
+    return row;
+  };
+  const time=(ts:string)=>new Date(ts).toLocaleTimeString('ru-RU');
+  const lane=(name:string,rows:HTMLElement[],empty:string)=>{
+    el(name).replaceChildren(...(rows.length?rows:[node('small',empty)]));
+  };
+  const waiting=q.pending.flatMap((id,n)=>{
+    const task=byId.get(id);
+    return task?[link(id,(n+1)+'. '+task.j.title,task.t.title)]:[];
+  });
+  lane('waitingTasks',waiting,'Нет ожидающих задач');
+  lane('runningTasks',[...byId.values()].filter(({j})=>j.state==='running').map(({j,t})=>
+    link(j.id,j.title,t.title+' · '+(labels[j.stage]??j.stage))),'Нет активных задач');
+  lane('recentMoves',(jira?.recent??[]).map(e=>{
+    const row=link(e.job,time(e.created)+' · '+e.external+' · '+(eventLabel[e.event]??e.event),
+        byId.get(e.job)?.t.title??e.job);
+    if(e.status)row.append(node('small','Сейчас в Jira · '+e.status+(e.verified?' · сверено в '+time(e.verified):'')));
+    if(e.pending)row.append(node('small',e.error?e.error+(e.attempts>=3?' · повторы остановлены':' · попытка '+e.attempts+'/3'):'Ожидает обработки',e.error?'warning':''));
+    return row;
+  }),'Пока нет событий Jira');
+  el('routeList').replaceChildren(...(jira?.routes??[]).map(r=>{
+    const title=teams.find(t=>t.id===r.team)?.title??r.team;
+    const route=node('small',r.prefix+' → '+title+(r.project?' / '+r.project:'')+' · '+r.prompt.slice(0,100)+(r.prompt.length>100?'…':''));
+    route.title=r.prompt;
+    return route;
+  }));
+  el('queueList').replaceChildren(...q.pending.flatMap((id,n)=>{
+    const task=byId.get(id);
+    return task?[item(id,(n+1)+'. '+task.j.title,task.t.title,location.hash==='#'+id)]:[];
+  }));
+  el('queueSources').replaceChildren(...adapters.flatMap(a=>{
+    if(a.kind==='jira'){
+      const mode=!a.enabled?(a.routes?.length?'Выключен':'Настройте через MCP fabric') :
+        emergency.blocked?'Приостановлен':a.phase||((a.failures??0)>=3?'Поиск приостановлен после трёх ошибок':
+        a.open===a.max_open?'Достигнут лимит открытых задач':'Ожидание');
+      const status=node('small','Jira · '+mode+(a.checked?' · Последний поиск '+new Date(a.checked).toLocaleString('ru-RU'):'')+
+        (a.enabled?' · Открыто '+a.open+' из '+a.max_open:'')+(a.pending?' · Ждут сверки '+a.pending:''));
+      return [status,...(a.error?[node('small',a.error,'warning')]:[]),...(a.failed?[node('small','Ошибка сверки с Jira · '+a.failed,'warning')]:[])];
+    }
+    return [node('small',(a.kind==='agent'?'Агент · ':'')+a.id),...(a.error?[node('small',a.error,'warning')]:[])];
+  }));
+}
+select('queueLimit').onchange=async()=>{
+  const limit=select('queueLimit');
+  changingLimit=limit.disabled=true;
+  el('queueError').textContent='';
+  try{
+    const q=await request<Queue>('factories/queue',{limit:Number(limit.value),rev:queueRev});
+    queueRev=q.rev;
+  }catch(e){el('queueError').textContent=String(e)}
+  finally{changingLimit=false;void refresh()}
+};
+
 let streaming=false;
 let refreshing=0,refreshQueued=false,refreshError='';
 async function refresh(){
@@ -1335,6 +1430,7 @@ async function refresh(){
     const data=await request<Index>('factories');
     if(ticket!==epoch)return;
     showEmergency(data.emergency);
+    showQueue(data);
     const id=location.hash.slice(1);
     const t=data.teams.find(x=>x.id===id||(linked?.id===id&&x.id===linked.team)||x.improvements?.some(j=>j.id===id)||x.jobs.some(j=>j.id===id))??data.teams[0];
     const pinned=recording?.team===t?.id?recording?.id:undefined;
@@ -1387,7 +1483,7 @@ async function refresh(){
     }
     if(!setup){
       if(team?.id!==t.id||job?.id!==j?.id)input('message').value='';
-      el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,(x.project?x.project+' · ':'')+label(x),x.id===j?.id)));
+      el('jobs').replaceChildren(...t.jobs.map(x=>item(x.id,x.title,(x.origin?x.origin.adapter+' · '+x.origin.external+' · ':'')+(x.project?x.project+' · ':'')+label(x),x.id===j?.id)));
       if(!t.jobs.length)el('jobs').textContent='Поставьте задачу в чате';
       const changed=entering||job?.id!==j?.id||team?.id!==t.id;
       const update=job!==j||changed||targetChanged||previousOwner!==projectOwner||JSON.stringify(team?.projects)!==JSON.stringify(t.projects)||JSON.stringify(team?.jobs)!==JSON.stringify(t.jobs)||JSON.stringify(team?.improvements)!==JSON.stringify(t.improvements)||JSON.stringify(team?.setups)!==JSON.stringify(t.setups)||team?.title!==t.title||JSON.stringify(team?.roles)!==JSON.stringify(t.roles);

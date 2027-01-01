@@ -24,6 +24,26 @@
     .mast .wrap {height:auto;min-height:56px;width:94%;padding:8px 0}
     .brand {display:flex;align-items:center;font-size:23px}
     #workspace.card {border:0;box-shadow:none;border-radius:0}
+    #dispatchBoard {margin:14px var(--pad);padding:16px;display:grid;gap:12px}
+    #dispatchBoard h2,#dispatchBoard h3 {margin:0}
+    #dispatchBoard h3 {font-size:14px}
+    #dispatchBoard .lanes {display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr))}
+    #dispatchBoard .lane {min-width:0}
+    #dispatchBoard .items {max-height:300px;overflow:auto;margin:8px 0 0}
+    #dispatchBoard button {overflow-wrap:anywhere}
+    #dispatchBoard .warning {color:var(--danger)}
+    #routeList {display:flex;flex-wrap:wrap;gap:6px}
+    #routeList small {padding:4px 8px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere}
+    #routeList:empty {display:none}
+    #dispatchToggle[aria-expanded=true] {border-color:var(--blue);color:var(--blue)}
+    #queueCard {display:grid;gap:8px}
+    #queueCard h2 {margin:0}
+    #queueCard label {display:flex;align-items:center;justify-content:space-between;gap:6px}
+    #queueLimit {width:auto;min-width:60px}
+    #queueList {margin:0;max-height:230px;overflow:auto}
+    #queueSources {display:grid;gap:6px}
+    #queueError,#queueSources .warning {color:var(--danger)}
+    #queueError:empty,#queueList:empty,#queueSources:empty {display:none}
     #conversation,aside,form.card {margin:0 2vw}
     #error:empty {display:none}
     .layout {display:grid;grid-template-columns:clamp(224px,19vw,300px) minmax(0,1fr);gap:16px;align-items:start;margin-top:0}
@@ -335,6 +355,7 @@
   <h1 class="fill" id="title">Фабрики разработки</h1>
   <small id="live" role="status"></small>
   <button id="stopAll" title="Прервать работу агентов всех команд этого профиля и заблокировать новые запуски">Остановить всё</button>
+  <button id="dispatchToggle" aria-controls="dispatchBoard" aria-expanded="false">Очередь</button>
   <button id="navigation" aria-controls="sidebar" aria-expanded="false">Фабрики и задачи</button>
   <button id="new" class="primary">Создать фабрику</button>
   <a class="link" href="/opportunities">Оценка автоматизации</a>
@@ -350,9 +371,29 @@
 </header>
 <main class="wrap">
   <p id="error" role="alert"></p>
+  <section id="dispatchBoard" hidden class="card" aria-labelledby="dispatchTitle">
+    <div class="row"><h2 id="dispatchTitle" class="fill">Очередь фабрик</h2>
+      <label>Параллельно <select id="queueLimit" disabled></select></label>
+      <button id="dispatchClose">Свернуть</button>
+    </div>
+    <small id="queueError" role="alert"></small>
+    <div id="queueSources"></div>
+    <div id="routeList"></div>
+    <div class="lanes">
+      <section class="lane"><h3 id="waitingTitle">Ожидают</h3><div id="waitingTasks" class="items"></div></section>
+      <section class="lane"><h3 id="runningTitle">В работе</h3><div id="runningTasks" class="items"></div></section>
+      <section class="lane"><h3>События адаптера Jira</h3><div id="recentMoves" class="items"></div></section>
+    </div>
+  </section>
   <div class="layout">
 
     <aside id="sidebar"><div class="card"><h2>Фабрики</h2><div class="items" id="teams"></div></div>
+      <section id="queueCard" class="card" aria-labelledby="queueTitle">
+        <h2 id="queueTitle">Общая очередь</h2>
+        <button id="openQueue">Распределение и лимит</button>
+        <small id="queueCount"></small>
+        <div id="queueList" class="items"></div>
+      </section>
       <div id="jobsCard" class="card"><h2>Задачи</h2><div class="items" id="jobs"></div></div><div class="card" id="backgroundCard" hidden><h2>Улучшения в фоне</h2><div class="items" id="background"></div></div></aside>
     <div class="stack">
       <form class="card" id="create" hidden>

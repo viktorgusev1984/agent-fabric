@@ -15,10 +15,12 @@ pub(super) struct Entry {
     pub id: String,
     pub team: String,
     pub rev: u64,
+    admitted_rev: u64,
     pub stage: Stage,
     pub after: i64,
     pub state: String,
     title: String,
+    origin: Option<V>,
     project: Option<String>,
     destination: String,
     files: Vec<String>,
@@ -88,6 +90,7 @@ impl Entry {
             id: j.id,
             team: j.team,
             rev: j.rev,
+            admitted_rev: j.admitted_rev.max(1),
             stage: j.stage,
             state: j.state,
             after: j.after,
@@ -98,6 +101,7 @@ impl Entry {
             paused_since,
             pr: j.pr,
             project: j.project,
+            origin: j.origin.as_ref().map(intake::Origin::public),
             title: j
                 .messages
                 .first()
@@ -113,7 +117,7 @@ impl Entry {
     }
 
     fn fresh(&self) -> bool {
-        self.stage == Stage::Plan && self.rev == 1
+        self.stage == Stage::Plan && self.rev == self.admitted_rev
     }
 
     fn admission<'a>(&self, queue: &'a [Self]) -> Option<(&'a Self, &'static str)> {
@@ -246,6 +250,12 @@ impl Entry {
         if let Some(since) = &self.paused_since {
             v["paused_since"] = json!(since);
         }
+        if let Some(source) = &self.origin { v["origin"] = source.clone(); }
+        if self.state == "queued" {
+            if let Some(owner) = queue.iter().find(|e| e.running()) {
+                v["waiting_for"] = json!({"id":owner.id,"pr":owner.pr,"reason":"capacity"});
+            }
+        }
         if let Some((owner, reason, path)) = self.blocked(queue, now) {
             v["waiting_for"] = json!({"id":owner.id,"pr":owner.pr,"reason":reason,"path":path});
             // Only initial intake has an unambiguous start of waiting. Once
@@ -308,10 +318,12 @@ mod tests {
             id: id.into(),
             team: "team".into(),
             rev: 1,
+            admitted_rev: 1,
             stage,
             state: "running".into(),
             after: 0,
             title: id.into(),
+            origin: None,
             project: None,
             budget: Default::default(),
             destination: projects::project_key("Owner/Repo.git", "main"),

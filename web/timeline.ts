@@ -38,7 +38,7 @@ export function observed(o?:Observation){
   const names={healthy:'Работа подтверждена',deployed:'Выложено, наблюдений нет',incident:'Подтверждён инцидент',review:'Нужен разбор'};
   return o.environment+' · '+names[o.outcome];
 }
-export type Summary = {observation?:Observation;waiting_for?:{id:string;pr:number|null;reason?:'capacity'|'ci'|'review'|'resource'|'acceptance';path?:string|null;seconds?:number};activity?:Record<string,Signal>;paused_since?:string;id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
+export type Summary = {origin?:{adapter:string;external:string};observation?:Observation;waiting_for?:{id:string;pr:number|null;reason?:'capacity'|'ci'|'review'|'resource'|'acceptance';path?:string|null;seconds?:number};activity?:Record<string,Signal>;paused_since?:string;id:string;measurements?:number;project?:string;state:string;stage:string;title:string;rev:number};
 export type MergePolicy = {mode:'manual'|'local'} | {mode:'github';timeout_seconds:number;required:{name:string;app_id:number;paths:string[]}[]};
 export function deliveryTerms(policy?:MergePolicy){
   if(!policy||policy.mode==='manual')return 'L2 · После локальной проверки и ревью команда откроет PR. Открытие PR не меняет общую ветку: решение о слиянии принимает владелец в GitHub. Риск: без решения владельца изменения останутся в PR. Этим решением выкладка не разрешена.';
@@ -188,7 +188,7 @@ export function pausedRecommendation(teams:readonly RecommendationTeam[]):Paused
 }
 export const labels:Record<string,string> = {
   assess:'Оценка улучшения',ready:'Локальный коммит',skipped:'Изменений не требуется',
-  merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',
+  queued:'В очереди',merged:'Слито',stopped:'Остановлено',paused:'Пауза',plan:'Планирование',develop:'Разработка',
   check:'Запуск проверок',test:'Тестирование',critic:'Критика',publish:'Публикация',merge:'Слияние',done:'Готово'
 };
 function admissionLabel(reason:string,seconds?:number){
